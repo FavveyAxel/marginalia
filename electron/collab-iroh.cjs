@@ -71,6 +71,22 @@ function load() {
   return lib;
 }
 
+/**
+ * Le module natif est-il là ? Sans le charger : il pèse une vingtaine de Mo et ne sert qu'au moment
+ * d'ouvrir ou de rejoindre une session par Internet. Une fois chargé (ou refusé), c'est load() qui répond.
+ */
+function present() {
+  if (lib !== undefined) return !!lib;
+  const os = { darwin: 'mac', win32: 'win', linux: 'linux' }[process.platform] || process.platform;
+  try {
+    if (require('node:fs').existsSync(path.join(__dirname, 'native', `${os}-${process.arch}`, 'iroh.node'))) return true;
+    require.resolve('@number0/iroh');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Clé secrète du point d'accès (32 octets) tirée du code, pour une fenêtre donnée. */
 function secretFor(code, cost = SCRYPT, kind = 'collab', epoch = epochOf(Date.now())) {
   return new Promise((resolve, reject) => {
@@ -182,6 +198,7 @@ function createInternet(o = {}) {
 
   async function bind(secret, kind = 'collab') {
     const L = load();
+    if (!L) throw Object.assign(new Error('Collaboration par Internet indisponible sur cet ordinateur.'), { code: 'MG_NO_IROH' });
     const b = L.Endpoint.builder();
     if (o.local) {
       L.presetMinimal(b);
@@ -410,6 +427,7 @@ function createInternet(o = {}) {
   async function dial(code, kind = 'collab') {
     touch();
     const L = load();
+    if (!L) return null;
     const secret = await secretFor(code, o.scrypt, kind, epochOf(now(), epochMs));
     const id = L.SecretKey.fromBytes(Array.from(secret)).public();
     secret.fill(0);
@@ -453,9 +471,9 @@ function createInternet(o = {}) {
 
   return {
     /** Le module natif est-il là, et la collaboration par Internet permise (réglage) ? */
-    available: () => enabled && !!load(),
-    supported: () => !!load(),
-    reason: () => (load() ? null : 'Collaboration par Internet indisponible sur cet ordinateur.'),
+    available: () => enabled && present(),
+    supported: () => present(),
+    reason: () => (present() ? null : 'Collaboration par Internet indisponible sur cet ordinateur.'),
     setEnabled: (v) => {
       enabled = !!v;
     },

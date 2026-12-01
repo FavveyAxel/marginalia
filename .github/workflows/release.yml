@@ -101,6 +101,29 @@ jobs:
         if: runner.os == 'macOS'
         run: npx electron-builder --mac --arm64 --x64 --publish never
 
+      # Téléchargement plus léger : l'image disque est recompressée en LZMA (format ULMO, lisible par
+      # macOS 10.15 et suivants ; Marginalia demande macOS 12). electron-builder ne propose que zlib/bzip2.
+      # L'image d'origine est gardée si la conversion échoue, ne se vérifie pas ou ne gagne rien.
+      - name: Recompresser les images disque (Mac)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cd release/builder
+          for f in *.dmg; do
+            before=$(stat -f%z "$f")
+            if hdiutil convert "$f" -format ULMO -o "lzma-$f" >/dev/null && hdiutil verify "lzma-$f" >/dev/null; then
+              after=$(stat -f%z "lzma-$f")
+              if [ "$after" -lt "$before" ]; then
+                mv "lzma-$f" "$f"
+                echo "$f : $((before / 1048576)) Mo → $((after / 1048576)) Mo"
+              else
+                rm -f "lzma-$f"; echo "$f : pas de gain, image d'origine gardée"
+              fi
+            else
+              rm -f "lzma-$f"; echo "::warning::$f : recompression impossible, image d'origine gardée"
+            fi
+          done
+
       - name: Empaqueter (Windows)
         if: runner.os == 'Windows'
         shell: bash

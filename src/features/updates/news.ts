@@ -21,6 +21,16 @@ export interface NewsEntry {
 
 export const NEWS: NewsEntry[] = [
   {
+    version: '3.62',
+    items: [
+      {
+        icon: 'update',
+        title: 'Plus légère à télécharger',
+        text: 'Sur Mac, l’installateur pèse environ 25 Mo de moins. Marginalia démarre aussi sans charger le module de travail à plusieurs par Internet, qui n’est appelé qu’au besoin.',
+      },
+    ],
+  },
+  {
     version: '3.61',
     items: [
       {

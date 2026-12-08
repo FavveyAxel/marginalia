@@ -276,6 +276,53 @@ await withApp(5940, async (page, errors) => {
   ok('livre de 70 Mo : importé et relisible', share.import.created === 1 && share.stored === true, share);
   ok('texte de 60 Mo très compressible : encore accepté', !!share.text60.ratio, share.text60);
 
+  // Taux de compression du paquet entier : des entrées chacune juste sous le seuil par entrée (63 Mo de zéros)
+  // ne s'additionnent plus en Go ; des paquets de livres usuels restent reçus, à toutes les tailles admises.
+  const ratio = await page.evaluate(async () => {
+    const sp = await import('/src/features/share/sharePackage.ts');
+    const mb = 1024 * 1024;
+    const book = (id, fmt, name, size) => ({ id, title: 'Livre ' + id, author: '', format: fmt, fileName: name, originalName: name, size, addedAt: 1, lastOpenedAt: null, progress: 0, position: null, cover: null, edition: { publisher: '', year: '', translator: '', place: '', pageOffset: 0 } });
+    const mkPackage = async (list, level) => {
+      const books = [];
+      const files = {};
+      const entries = {};
+      const mbooks = [];
+      for (const [b, bytes] of list) {
+        const sha = await sp.sha256Hex(bytes);
+        books.push(b);
+        files['files/' + b.id + '/' + b.fileName] = sha;
+        entries['files/' + b.id + '/' + b.fileName] = bytes;
+        mbooks.push({ id: b.id, sha256: sha, size: bytes.length, title: b.title, author: '', format: b.format, included: true });
+      }
+      const data = JSON.stringify({ books, highlights: [], concepts: [], arguments: [], studies: [], plans: [], drafts: [], cards: [], workspaces: [], groups: [], wsItems: [], maps: {} });
+      const manifest = { format: 'marginalia-share', v: 1, createdAt: 1, title: 'Paquet', scope: 'items', shareId: 'sel-' + Math.random().toString(36).slice(2), counts: {}, booksIncluded: true, books: mbooks, integrity: { data: await sp.sha256Hex(data), files } };
+      return window.__zip({ 'manifest.json': JSON.stringify(manifest), 'data.json': data, ...entries }, level);
+    };
+    const out = {};
+    out.fn = sp.packageTooInflated ? { bomb: sp.packageTooInflated(1.45e9, 1.48e6), text60: sp.packageTooInflated(60 * mb, 62e3), books: sp.packageTooInflated(1.5 * 1024 * mb, 1024 * mb), text1g: sp.packageTooInflated(1024 * mb, 300 * mb) } : null;
+    // Reproducteur : 6 entrées de 63 Mo de zéros (378 Mo pour quelques centaines de Ko), chacune sous le seuil par entrée.
+    const zeros = new Uint8Array(63 * mb);
+    const bomb = await mkPackage([0, 1, 2, 3, 4, 5].map((i) => [book('z' + i, 'txt', 'source.txt', zeros.length), zeros]), 1);
+    const r1 = await window.__time(() => sp.readSharePackage(bomb));
+    out.bomb = { ok: r1.ok, msg: r1.msg, ms: r1.ms, zip: bomb.byteLength };
+    // Légitime : 12 livres EPUB/PDF incompressibles de 25 Mo (300 Mo, taux ~1).
+    const rnd = (n, seed) => { const u = new Uint8Array(n); for (let i = 0; i < n; i += 65536) crypto.getRandomValues(u.subarray(i, Math.min(n, i + 65536))); u[0] = seed; return u; };
+    const many = await mkPackage(Array.from({ length: 12 }, (_, i) => [book('e' + i, i % 2 ? 'pdf' : 'epub', i % 2 ? 'source.pdf' : 'source.epub', 25 * mb), rnd(25 * mb, i)]), 1);
+    const r2 = await window.__time(() => sp.readSharePackage(many));
+    out.many = { ok: r2.ok, books: r2.ok ? r2.value.books.length : 0, msg: r2.msg, ms: r2.ms, zip: many.byteLength };
+    // Légitime : bibliothèque de textes bruts (160 Mo, vocabulaire varié, taux ~3).
+    const vocab = Array.from({ length: 4000 }, (_, i) => Math.random().toString(36).slice(2, 4 + (i % 7)));
+    const mkText = (n) => { const parts = []; let len = 0; while (len < n) { const w = vocab[(Math.random() * vocab.length) | 0] + ' '; parts.push(w); len += w.length; } return new TextEncoder().encode(parts.join('')).slice(0, n); };
+    const texts = await mkPackage([0, 1, 2, 3].map((i) => [book('t' + i, 'txt', 'source.txt', 40 * mb), mkText(40 * mb)]), 6);
+    const r3 = await window.__time(() => sp.readSharePackage(texts));
+    out.texts = { ok: r3.ok, books: r3.ok ? r3.value.books.length : 0, msg: r3.msg, ms: r3.ms, zip: texts.byteLength, ratio: +((160 * mb) / texts.byteLength).toFixed(1) };
+    return out;
+  });
+  ok('paquet entier : seuil de taux de compression (fonction)', !!ratio.fn && ratio.fn.bomb === true && ratio.fn.text60 === false && ratio.fn.books === false && ratio.fn.text1g === false, ratio.fn);
+  ok('6 × 63 Mo de zéros (chacune sous le seuil par entrée) : refusé « trop volumineux » en < 2 s', !ratio.bomb.ok && /trop volumineux/.test(ratio.bomb.msg) && ratio.bomb.ms < 2000, ratio.bomb);
+  ok('12 livres EPUB/PDF de 25 Mo (300 Mo, taux ~1) : aperçu', ratio.many.ok && ratio.many.books === 12, ratio.many);
+  ok('4 livres texte de 40 Mo (160 Mo, taux ~3) : aperçu', ratio.texts.ok && ratio.texts.books === 4, ratio.texts);
+
   // ── F11 : marques de l'éditeur ─────────────────────────────
   console.log('F11 — marques');
   const mk = await page.evaluate(() => {

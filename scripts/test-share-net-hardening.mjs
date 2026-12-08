@@ -1,6 +1,7 @@
 // Durcissements du partage par code (electron/share-net.cjs), en Node pur, sur 127.0.0.1 :
 //  - l'indice de /open ne sert pas d'oracle : avec le « n » canonique il est toujours le même ;
-//    au-delà de 3 « n » libres (anciens destinataires ou attaquant), l'envoi est fermé ;
+//    un seul « n » libre à la fois (ancien destinataire), compté comme un essai ; les suivants sont refusés,
+//    sans fermer l'envoi (des « n » au hasard ne doivent pas suffire à fermer l'envoi d'un autre) ;
 //  - un en-tête Host qui n'est pas une adresse IP (page web en « DNS rebinding ») est refusé.
 // Lancer : node scripts/test-share-net-hardening.mjs
 import path from 'node:path';
@@ -60,7 +61,7 @@ for (let i = 1; i <= 6; i++) {
   const r = await req(st.port, 'POST', 'open', { id, n: crypto.randomBytes(16).toString('base64url') });
   if (r.status === 429) { closedAt = i; break; }
 }
-ok(closedAt === 4, '« n » libres : fermé au 4e', closedAt);
-ok(events.some((e) => e.type === 'stopped' && e.reason === 'tries'), 'envoi fermé (« tries »)');
+ok(closedAt === 2, '« n » libres : refusé dès le 2e (un seul indice de plus)', closedAt);
+ok(!events.some((e) => e.type === 'stopped') && sender.isOpen(), 'envoi toujours ouvert (des « n » au hasard ne le ferment pas)', events.map((e) => e.type));
 sender.stop && sender.stop();
 process.exit(process.exitCode || 0);

@@ -8,7 +8,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { ArrowLeftRight, CornerDownLeft, FileText, Repeat2, Search } from 'lucide-react';
-import { useStore } from '../../lib/store';
+import { sealedDraftSpaces, useStore } from '../../lib/store';
 import { host } from '../../lib/platform';
 import { Skeleton } from '../../components/ui';
 import type { DocModel } from './docx';
@@ -27,9 +27,24 @@ function ago(t: number): string {
   return new Date(t).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
 }
 
+/**
+ * Écrits qu'on peut lire à côté de l'écrit `current` : les écrits communs, et ceux du même espace chiffré
+ * que lui. Un écrit d'un espace chiffré n'est jamais proposé à côté d'un écrit commun (ni d'un autre
+ * espace) : « Insérer » ou un copier-coller le ferait sortir de son espace, en clair, sans rien demander.
+ */
+function useSideDrafts(current: string) {
+  const { drafts, unlocked, wsItems, workspaces, plans } = useStore(useShallow((s) => ({ drafts: s.drafts, unlocked: s.unlockedSpaces, wsItems: s.wsItems, workspaces: s.workspaces, plans: s.plans })));
+  return useMemo(() => {
+    if (!unlocked.length) return drafts;
+    const spaces = sealedDraftSpaces(useStore.getState());
+    const mine = spaces.get(current) ?? null;
+    return drafts.filter((d) => (spaces.get(d.id) ?? null) === null || spaces.get(d.id) === mine);
+  }, [drafts, unlocked, wsItems, workspaces, plans, current]); // eslint-disable-line react-hooks/exhaustive-deps
+}
+
 /** Choix d'un écrit (hors écrit courant) : recherche, les plus récemment modifiés en premier. */
 export function DraftPicker({ exclude, currentId, onPick, onCancel }: { exclude: string; currentId: string | null; onPick(id: string): void; onCancel?: () => void }) {
-  const drafts = useStore(useShallow((s) => s.drafts));
+  const drafts = useSideDrafts(exclude);
   const [q, setQ] = useState('');
   const [cursor, setCursor] = useState(0);
   const list = useMemo(() => {
@@ -128,12 +143,15 @@ export default function DraftPane({
   onPickDraft(id: string): void;
   onInsertText(text: string): void;
 }) {
-  const meta = useStore(
+  const found = useStore(
     useShallow((s) => {
       const d = draftId && draftId !== currentDraftId ? s.drafts.find((x) => x.id === draftId) : undefined;
       return d ? { id: d.id, title: d.title, fileName: d.fileName, updatedAt: d.updatedAt, wordCount: d.wordCount } : null;
     }),
   );
+  // Écrit gardé dans les préférences mais d'un autre espace chiffré que l'écrit courant : pas affiché.
+  const side = useSideDrafts(currentDraftId);
+  const meta = found && side.some((d) => d.id === found.id) ? found : null;
   const [picking, setPicking] = useState(false);
   const [load, setLoad] = useState<Load>({ state: 'loading' });
   const [sel, setSel] = useState('');

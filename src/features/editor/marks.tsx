@@ -102,15 +102,18 @@ function makeLayer(glyphs: Glyph[]): HTMLElement {
   const layer = document.createElement('span');
   layer.className = LAYER;
   layer.setAttribute('aria-hidden', 'true');
-  let html = '';
+  // Construit par le DOM (jamais par innerHTML) : la police vient du document ouvert (nom libre dans le .docx),
+  // et une apostrophe dans ce nom, une fois les guillemets remplacés, sortait de la chaîne CSS de l'attribut style.
   for (const g of glyphs) {
-    let st = `left:${g.x.toFixed(2)}px;font-size:${g.fs.toFixed(2)}px`;
-    if (g.ff) st += `;font-family:${g.ff.replace(/"/g, "'")}`;
-    if (g.w != null) st += `;width:${Math.max(0, g.w).toFixed(2)}px`;
-    if (g.top != null) st += `;top:${g.top.toFixed(2)}px`;
-    html += `<i class="ed-mk ed-mk-${g.cls}" style="${st}"></i>`;
+    const el = document.createElement('i');
+    el.className = `ed-mk ed-mk-${g.cls}`;
+    el.style.left = `${g.x.toFixed(2)}px`;
+    el.style.fontSize = `${g.fs.toFixed(2)}px`;
+    if (g.ff) el.style.fontFamily = g.ff;
+    if (g.w != null) el.style.width = `${Math.max(0, g.w).toFixed(2)}px`;
+    if (g.top != null) el.style.top = `${g.top.toFixed(2)}px`;
+    layer.appendChild(el);
   }
-  layer.innerHTML = html;
   return layer;
 }
 

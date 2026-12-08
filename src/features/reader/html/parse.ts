@@ -3,8 +3,9 @@
 // de blocs) dont le textContent sert de référence aux ancrages.
 import DOMPurify from 'dompurify';
 import type { Book, TocItem } from '../../../lib/types';
-import { isBlockEl, offsetOf } from './anchoring';
+import { isBlockEl } from './anchoring';
 import { looksBinary } from '../../../lib/sniff';
+import { bracesTooDeep, MAX_ELEMENTS, MAX_OPEN_DEPTH_XML, MAX_SOURCE_CHARS, sourceTooComplex, type GuardOptions } from './sourceGuard';
 
 export interface Chapter {
   /** Conteneur détaché (.html-chapter-text) prêt à être inséré. */
@@ -77,11 +78,16 @@ function sniffCharset(data: ArrayBuffer): string {
 const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 function parseXml(src: string, type: DOMParserSupportedType = 'application/xhtml+xml'): Document {
+  // (sommaire, OPF, NCX… n'ont pas d'autre garde avant l'analyse XML : un <style> XHTML aux milliers
+  // d'accolades imbriquées y figerait aussi l'onglet)
+  if (bracesTooDeep(src)) throw new ReaderError(TOO_DEEP);
   const p = new DOMParser();
   const doc = p.parseFromString(src, type);
   if (type !== 'text/html' && doc.getElementsByTagName('parsererror').length) {
-    // XML mal formé : relu par l'analyseur HTML, dont le coût dépend de la structure (voir sourceTooComplex)
-    checkSourceDepth(src, true);
+    // XML mal formé : relu par l'analyseur HTML, dont le coût dépend de la structure (voir sourceTooComplex).
+    // Fichier de description (OPF, NCX…) : ses <item …/> n'y seront pas fermés, d'où la profondeur
+    // tolérée plus grande (le travail de l'analyseur reste borné).
+    checkSourceDepth(src, true, type === 'application/xml' ? { maxDepth: MAX_OPEN_DEPTH_XML } : undefined);
     return p.parseFromString(src, 'text/html');
   }
   return doc;
@@ -150,187 +156,19 @@ interface PrepareCtx {
 }
 
 // ── Plafonds de structure (documents reçus) ──
-// Un document fabriqué peut figer l'onglet bien avant l'assainissement : 100 000 <b> non fermés
-// (300 Ko) coûtent 20 s au seul analyseur HTML de Chromium, 5 000 tableaux imbriqués 3,7 s, un élément
-// à 40 000 attributs 12 s (chaque retrait d'attribut reparcourt la liste). Les plafonds sont très
-// au-dessus des vrais livres : quelques dizaines de niveaux d'imbrication, une dizaine d'attributs par
-// élément, quelques dizaines de milliers d'éléments pour un très gros livre en un seul fichier.
-/** Niveaux d'éléments ouverts (non fermés) tolérés dans la source, avant l'analyse. */
-const MAX_OPEN_DEPTH = 1000;
-/** Éléments d'un document (ou d'un chapitre) analysé. */
-const MAX_ELEMENTS = 500_000;
+// Profondeur, travail estimé de l'analyseur et taille de la source : voir sourceGuard.ts. Un élément
+// à 40 000 attributs coûte 12 s (chaque retrait d'attribut reparcourt la liste) : on n'en garde que
+// MAX_ATTRS ; un vrai livre en a une dizaine par élément.
 /** Attributs gardés par élément (les suivants sont abandonnés). */
 const MAX_ATTRS = 100;
 const TOO_DEEP = 'Ce document a une structure anormale (des milliers d’éléments imbriqués ou non fermés) : Marginalia ne peut pas l’ouvrir.';
 const TOO_BIG = 'Ce document contient trop d’éléments pour être ouvert (plus de 500 000).';
+const TOO_LONG = 'Ce document est trop long pour être ouvert (plus de 50 millions de caractères).';
 
-const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr', 'keygen', 'basefont', 'bgsound', 'frame', 'isindex', 'image']);
-const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'noembed', 'noframes', 'plaintext', 'iframe', 'noscript']);
-/** Éléments de mise en forme, rouverts par l'analyseur HTML après chaque paragraphe tant qu'ils ne sont pas fermés. */
-const FORMATTING_TAGS = new Set(['a', 'b', 'big', 'code', 'em', 'font', 'i', 'nobr', 's', 'small', 'strike', 'strong', 'tt', 'u']);
-/** Balises de bloc qui ferment un <p> ouvert (et les mises en forme qu'il contient). */
-const P_CLOSERS = new Set(['address', 'article', 'aside', 'blockquote', 'center', 'details', 'dialog', 'dir', 'div', 'dl', 'fieldset', 'figcaption', 'figure', 'footer', 'header', 'hgroup', 'main', 'menu', 'nav', 'ol', 'p', 'section', 'summary', 'ul', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre', 'listing', 'form', 'table', 'hr', 'li', 'dd', 'dt']);
-/**
- * Fins implicites : une nouvelle balise du même groupe ferme la précédente, mais seulement dans sa
- * portée (un <li> d'une liste imbriquée ne ferme pas celui de la liste englobante, ni un <td> d'un
- * tableau imbriqué celui du tableau englobant) : [balises fermées, limites de portée].
- */
-const TABLE_SCOPE = ['table', 'template', 'html'];
-const BUTTON_SCOPE = ['table', 'td', 'th', 'caption', 'marquee', 'object', 'applet', 'template', 'button', 'html'];
-const SIBLING_CLOSE: Record<string, [string[], string[]]> = {
-  li: [['li'], ['ul', 'ol', ...BUTTON_SCOPE]],
-  dd: [['dd', 'dt'], ['dl', ...BUTTON_SCOPE]],
-  dt: [['dd', 'dt'], ['dl', ...BUTTON_SCOPE]],
-  td: [['td', 'th'], TABLE_SCOPE],
-  th: [['td', 'th'], TABLE_SCOPE],
-  tr: [['tr'], TABLE_SCOPE],
-  tbody: [['tbody', 'thead', 'tfoot'], TABLE_SCOPE],
-  thead: [['tbody', 'thead', 'tfoot'], TABLE_SCOPE],
-  tfoot: [['tbody', 'thead', 'tfoot'], TABLE_SCOPE],
-  option: [['option'], ['select', ...BUTTON_SCOPE]],
-};
-
-/**
- * Modèle simplifié, en une passe sur la source, de la pile d'éléments ouverts de l'analyseur HTML :
- * fins implicites (p, li, td…), balises fermantes orphelines ignorées, « /> » ignoré en HTML hors
- * SVG/MathML, mises en forme non fermées rouvertes à chaque paragraphe (au plus 3 identiques, comme
- * l'analyseur). Vrai si la source dépasse MAX_OPEN_DEPTH niveaux, ou si les réouvertures de mises en
- * forme produiraient plus de MAX_ELEMENTS éléments (« <p><b class="cN">x » × 4 000, 90 Ko : 8 millions
- * d'éléments, 5 s d'analyse). Un document mal fermé mais réel (<p><font size=3>… sans </font>) passe.
- */
-function sourceTooComplex(src: string, html: boolean): boolean {
-  const stack: string[] = [];
-  const open = new Map<string, number>();
-  const has = (n: string) => (open.get(n) ?? 0) > 0;
-  // Mises en forme actives (clé = balise complète ; au plus 3 entrées identiques comptées, comme l'analyseur)
-  const afe = new Map<string, number>();
-  const afeByName = new Map<string, string[]>();
-  let afeSize = 0;
-  // mises en forme sorties de la pile par une fin implicite, rouvertes au prochain texte ou élément en ligne
-  let out: string[] = [];
-  let reopened = 0;
-  const push = (n: string) => {
-    stack.push(n);
-    open.set(n, (open.get(n) ?? 0) + 1);
-    return stack.length > MAX_OPEN_DEPTH;
-  };
-  /** Ferme jusqu'à `n` compris ; les mises en forme fermées au passage (sauf `keep`) seront rouvertes. */
-  const popThrough = (n: string, keep?: string) => {
-    if (!has(n)) return;
-    let kept = false;
-    for (;;) {
-      const t = stack.pop()!;
-      open.set(t, open.get(t)! - 1);
-      if (t === keep && !kept) kept = true;
-      else if (FORMATTING_TAGS.has(t) && afeByName.get(t)?.length) out.push(t);
-      if (t === n) break;
-    }
-    if (out.length > afeSize) out = out.slice(out.length - afeSize);
-  };
-  /** Ferme la plus proche des balises `targets` si elle est dans sa portée (recherche bornée à 64 niveaux). */
-  const closeInScope = (targets: string[], limits: string[]) => {
-    for (let d = stack.length - 1; d >= 0 && d >= stack.length - 64; d--) {
-      if (targets.includes(stack[d])) return popThrough(stack[d]);
-      if (limits.includes(stack[d])) return;
-    }
-  };
-  const afeRemoveLast = (name: string) => {
-    const key = afeByName.get(name)?.pop();
-    if (key === undefined) return;
-    const c = afe.get(key)!;
-    afe.set(key, c - 1);
-    if (c <= 3) afeSize--;
-    const at = out.lastIndexOf(name);
-    if (at >= 0) out.splice(at, 1);
-    if (out.length > afeSize) out = out.slice(out.length - afeSize);
-  };
-  const afeClear = () => {
-    afe.clear();
-    afeByName.clear();
-    afeSize = 0;
-    out = [];
-  };
-  /** Réouverture des mises en forme (vrai si la profondeur ou le total d'éléments rouverts dépasse les plafonds). */
-  const reopen = () => {
-    if (!out.length) return false;
-    reopened += out.length;
-    const names = out;
-    out = [];
-    for (const n of names) if (push(n)) return true;
-    return reopened > MAX_ELEMENTS;
-  };
-  let textFrom = 0;
-  for (let i = src.indexOf('<'); i >= 0; i = src.indexOf('<', i + 1)) {
-    if (src.startsWith('<!--', i) || src.startsWith('<![CDATA[', i)) {
-      const end = src.indexOf(src[i + 2] === '-' ? '-->' : ']]>', i + 4);
-      if (end < 0) break;
-      if (/\S/.test(src.slice(textFrom, i)) && reopen()) return true;
-      i = end + 2;
-      textFrom = end + 3;
-      continue;
-    }
-    const closing = src[i + 1] === '/';
-    const j = i + (closing ? 2 : 1);
-    if (!/[A-Za-z]/.test(src[j] ?? '')) continue;
-    let k = j + 1;
-    while (k < src.length && /[\w:.-]/.test(src[k])) k++;
-    const gt = src.indexOf('>', k);
-    if (gt < 0) break;
-    // texte avant la balise : l'analyseur y rouvre les mises en forme fermées par un paragraphe
-    if (/\S/.test(src.slice(textFrom, i)) && reopen()) return true;
-    textFrom = gt + 1;
-    const name = src.slice(j, k).toLowerCase();
-    const local = name.slice(name.indexOf(':') + 1);
-    i = gt;
-    if (closing) {
-      if (local === 'td' || local === 'th' || local === 'caption' || local === 'table') afeClear();
-      if (FORMATTING_TAGS.has(local)) {
-        afeRemoveLast(local);
-        popThrough(local, local);
-      } else popThrough(local);
-      continue;
-    }
-    if (P_CLOSERS.has(local)) closeInScope(['p'], BUTTON_SCOPE);
-    const sib = SIBLING_CLOSE[local];
-    if (sib) closeInScope(sib[0], sib[1]);
-    if (local === 'td' || local === 'th' || local === 'caption') afeClear();
-    if (local === 'a') {
-      // un lien dans un lien ferme le premier (algorithme d'adoption)
-      afeRemoveLast('a');
-      popThrough('a', 'a');
-    }
-    // éléments en ligne : précédés de la réouverture des mises en forme
-    if (!P_CLOSERS.has(local) && !SIBLING_CLOSE[local] && local !== 'table' && local !== 'caption' && reopen()) return true;
-    if (VOID_TAGS.has(local) || local === 'html' || local === 'head' || local === 'body') continue;
-    if (src[gt - 1] === '/' && (!html || has('svg') || has('math') || local === 'svg' || local === 'math')) continue;
-    if (RAW_TEXT_TAGS.has(local)) {
-      // contenu brut (« if (a<b) » d'un script) : sauté jusqu'après la balise fermante
-      const re = new RegExp(`</${local}\\b[^>]*>`, 'ig');
-      re.lastIndex = gt;
-      const m = re.exec(src);
-      if (!m) break;
-      i = m.index + m[0].length - 1;
-      textFrom = i + 1;
-      continue;
-    }
-    if (push(local)) return true;
-    if (FORMATTING_TAGS.has(local)) {
-      const key = src.slice(j, gt).replace(/\s+/g, ' ').toLowerCase();
-      const c = afe.get(key) ?? 0;
-      afe.set(key, c + 1);
-      if (c < 3) afeSize++;
-      const l = afeByName.get(local);
-      if (l) l.push(key);
-      else afeByName.set(local, [key]);
-      if (afeSize > MAX_OPEN_DEPTH) return true;
-    }
-  }
-  return false;
-}
-
-/** Refuse (ReaderError lisible) une source trop profondément imbriquée, avant toute analyse. */
-function checkSourceDepth(src: string, html = true) {
-  if (sourceTooComplex(src, html)) throw new ReaderError(TOO_DEEP);
+/** Refuse (ReaderError lisible) une source trop longue ou trop complexe, avant toute analyse. */
+function checkSourceDepth(src: string, html = true, opts?: GuardOptions) {
+  if (src.length > MAX_SOURCE_CHARS) throw new ReaderError(TOO_LONG);
+  if (sourceTooComplex(src, html, opts)) throw new ReaderError(TOO_DEEP);
 }
 
 /** Refuse un document analysé qui a trop d'éléments. */
@@ -784,7 +622,63 @@ async function fromMarkdown(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
 
 // ── DOCX ─────────────────────────────────────────────────────
 
+const DOCX_UNREADABLE = 'Ce fichier Word est illisible (DOCX endommagé ou protégé par mot de passe).';
+const RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+const OFFICE_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
+
+/**
+ * Vérifie, avec l'analyseur XML natif (linéaire), les parties XML que mammoth va lire. Son analyseur
+ * (xmldom, en JavaScript) est quadratique sur du XML mal formé : 10 Ko de « <!-- » non fermés coûtaient
+ * 5 s, 32 000 <w:p> non fermés 21 s, avant qu'il ne rejette le fichier de toute façon (mammoth refuse
+ * toute partie où xmldom signale une erreur). Mêmes chemins que mammoth (lib/docx/docx-reader.js) :
+ * types de contenu, relations du paquet, document principal, styles, numérotation, notes, commentaires
+ * et leurs relations. Une partie mal formée : ReaderError, comme l'aurait donnée mammoth, sans attendre.
+ */
+async function checkDocxXml(data: ArrayBuffer) {
+  const { default: JSZip } = await import('jszip');
+  let zip: InstanceType<typeof JSZip>;
+  try {
+    zip = await JSZip.loadAsync(data);
+  } catch {
+    throw new ReaderError(DOCX_UNREADABLE);
+  }
+  const read = async (name: string): Promise<Document | null> => {
+    const f = zip.file(name);
+    if (!f) return null;
+    const xml = new TextDecoder('utf-8').decode(await f.async('uint8array')).replace(/^﻿/, '');
+    // (accolades : un <style> XHTML glissé dans la partie figerait l'analyse native, voir sourceGuard)
+    if (bracesTooDeep(xml)) throw new ReaderError(DOCX_UNREADABLE);
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length) throw new ReaderError(DOCX_UNREADABLE);
+    return doc;
+  };
+  // zipfile.joinPath de mammoth : concaténation (un chemin absolu repart de zéro), sans résoudre « .. »
+  const join = (base: string, target: string) => (target.startsWith('/') ? target : base ? `${base}/${target}` : target).replace(/^\//, '');
+  const dirOf = (p: string) => (p.lastIndexOf('/') < 0 ? '' : p.slice(0, p.lastIndexOf('/')));
+  const relsOf = (p: string) => join(dirOf(p), `_rels/${p.slice(p.lastIndexOf('/') + 1)}.rels`);
+  const partPath = (rels: Document | null, type: string, base: string, fallback: string) => {
+    if (rels) {
+      for (const r of Array.from(rels.documentElement.children)) {
+        if (r.namespaceURI !== RELS_NS || r.localName !== 'Relationship' || r.getAttribute('Type') !== type) continue;
+        const p = join(base, r.getAttribute('Target') ?? '');
+        if (zip.file(p)) return p;
+      }
+    }
+    return fallback;
+  };
+  await read('[Content_Types].xml');
+  const main = partPath(await read('_rels/.rels'), `${OFFICE_REL}officeDocument`, '', 'word/document.xml');
+  const docRels = await read(relsOf(main));
+  await read(main);
+  for (const name of ['comments', 'endnotes', 'footnotes', 'numbering', 'styles']) {
+    const p = partPath(docRels, OFFICE_REL + name, dirOf(main), `word/${name}.xml`);
+    await read(p);
+    if (name !== 'numbering' && name !== 'styles') await read(relsOf(p));
+  }
+}
+
 async function fromDocx(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
+  await checkDocxXml(data);
   const mod: any = await import('mammoth');
   const mammoth = mod.convertToHtml ? mod : mod.default;
   let res: { value: string };
@@ -802,7 +696,7 @@ async function fromDocx(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
       },
     );
   } catch (e) {
-    throw new ReaderError('Ce fichier Word est illisible (DOCX endommagé ou protégé par mot de passe).');
+    throw new ReaderError(DOCX_UNREADABLE);
   }
   return fromHtmlString(res.value, book);
 }
@@ -821,6 +715,18 @@ interface ManifestItem {
   type: string;
   props: string;
 }
+
+// Plafonds d'un EPUB, très au-dessus des vrais livres (quelques centaines de documents dans le spine,
+// quelques millions de caractères ; les plus grosses œuvres complètes en font une vingtaine de millions).
+/** Documents du spine. */
+const MAX_SPINE = 10_000;
+/** Caractères du livre entier (somme des chapitres). */
+const MAX_BOOK_CHARS = 100_000_000;
+/** Caractères des chapitres répétés (document cité plusieurs fois dans le spine, au-delà de la première). */
+const MAX_REPEATED_CHARS = 20_000_000;
+const SPINE_TOO_LONG = 'Ce livre a une structure anormale (plus de 10 000 chapitres) : Marginalia ne peut pas l’ouvrir.';
+const SPINE_REPEATED = 'Ce livre a une structure anormale (un même chapitre répété un très grand nombre de fois) : Marginalia ne peut pas l’ouvrir.';
+const BOOK_TOO_LONG = 'Ce livre est trop long pour être ouvert (plus de 100 millions de caractères).';
 
 function attrNS(el: Element, ns: string, name: string): string | null {
   return el.getAttributeNS(ns, name) ?? el.getAttribute(`epub:${name}`);
@@ -891,11 +797,36 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
     spine.push(m);
   }
   if (!spine.length) throw new ReaderError('Ce fichier EPUB ne contient aucun chapitre lisible.');
+  if (spine.length > MAX_SPINE) throw new ReaderError(SPINE_TOO_LONG);
 
+  // Un même document peut figurer plusieurs fois dans le spine (c'est permis, et le lecteur en fait
+  // autant de chapitres) : il n'est analysé qu'une fois, les occurrences suivantes sont des copies.
+  // 1 500 renvois vers un chapitre de 200 Ko coûtaient 13 s et 300 millions de caractères ; les copies
+  // sont bornées (MAX_REPEATED_CHARS), et le livre entier aussi (MAX_BOOK_CHARS).
+  const keyOf = (m: ManifestItem) => `${m.type.includes('html') && !m.type.includes('xhtml') ? 'h' : 'x'}:${m.path}`;
+  const uses = new Map<string, number>();
+  for (const m of spine) uses.set(keyOf(m), (uses.get(keyOf(m)) ?? 0) + 1);
+  const parsedOnce = new Map<string, { el: HTMLElement; text: string } | null>();
+  let bookChars = 0;
+  let repeatedChars = 0;
   const chapters: Chapter[] = [];
   for (const m of spine) {
+    const key = keyOf(m);
+    const known = parsedOnce.get(key);
+    if (known !== undefined) {
+      if (!known) continue;
+      repeatedChars += known.text.length;
+      bookChars += known.text.length;
+      if (repeatedChars > MAX_REPEATED_CHARS) throw new ReaderError(SPINE_REPEATED);
+      if (bookChars > MAX_BOOK_CHARS) throw new ReaderError(BOOK_TOO_LONG);
+      chapters.push({ el: known.el.cloneNode(true) as HTMLElement, text: known.text, label: '', path: m.path });
+      continue;
+    }
     const src = await readText(m.path);
-    if (src == null) continue;
+    if (src == null) {
+      parsedOnce.set(key, null);
+      continue;
+    }
     const asHtml = m.type.includes('html') && !m.type.includes('xhtml');
     // XHTML : « /> » ferme vraiment l'élément (repères de page <span id="p12"/>) ; HTML : non.
     checkSourceDepth(src, asHtml);
@@ -904,8 +835,16 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
     checkElementCount(body);
     const root = sanitize(prepareSource(body, { path: m.path, epub: true }));
     const el = makeChapterEl(Array.from(root.childNodes));
-    if (!hasContent(el)) continue;
-    chapters.push({ el, text: el.textContent ?? '', label: '', path: m.path });
+    if (!hasContent(el)) {
+      parsedOnce.set(key, null);
+      continue;
+    }
+    const text = el.textContent ?? '';
+    bookChars += text.length;
+    if (bookChars > MAX_BOOK_CHARS) throw new ReaderError(BOOK_TOO_LONG);
+    // modèle intact gardé pour les copies (le chapitre lui-même sera modifié : images, titres)
+    parsedOnce.set(key, (uses.get(key) ?? 0) > 1 ? { el: el.cloneNode(true) as HTMLElement, text } : null);
+    chapters.push({ el, text, label: '', path: m.path });
   }
   if (!chapters.length) throw new ReaderError('Ce fichier EPUB ne contient aucun texte lisible.');
   const chapterOf = new Map<string, number>();
@@ -1000,9 +939,17 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
   const minDepth = toc.reduce((m, t) => Math.min(m, t.depth), 0);
   toc.forEach((t) => (t.depth -= minDepth));
 
-  // Libellés de chapitres : entrée du sommaire, sinon premier titre.
+  // Libellés de chapitres : entrée du sommaire, sinon premier titre. (Entrées regroupées par chapitre
+  // en un passage : filtrer tout le sommaire pour chaque chapitre était quadratique.)
+  const tocOf = new Map<number, TocItem[]>();
+  for (const t of toc) {
+    if (t.target.kind !== 'html') continue;
+    const list = tocOf.get(t.target.chapter);
+    if (list) list.push(t);
+    else tocOf.set(t.target.chapter, [t]);
+  }
   chapters.forEach((c, i) => {
-    const entries = toc.filter((t) => t.target.kind === 'html' && t.target.chapter === i);
+    const entries = tocOf.get(i) ?? [];
     const whole = entries.find((t) => t.target.kind === 'html' && !t.target.fragment);
     c.label =
       (whole ?? entries[0])?.label ||
@@ -1010,32 +957,71 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
       (/\S/.test(c.text) ? squash(c.text).slice(0, 60) : i === 0 ? 'Couverture' : `Section ${i + 1}`);
   });
 
+  // Offsets des ancres (data-fid) et des repères pagebreak, relevés en un seul parcours par chapitre :
+  // une recherche et un calcul d'offset par repère étaient quadratiques (20 000 repères : 12 à 16 s).
+  const marks = new Map<number, ChapterMarks>();
+  const marksOf = (chapter: number) => {
+    let mk = marks.get(chapter);
+    if (!mk) marks.set(chapter, (mk = chapterMarks(chapters[chapter].el)));
+    return mk;
+  };
   const pages: PageMark[] = [];
   for (const e of pageEntries) {
     const chapter = chapterOf.get(e.path);
     if (chapter === undefined) continue;
-    const root = chapters[chapter].el;
     let offset = 0;
     if (e.frag) {
-      const target = root.querySelector(`[data-fid="${CSS.escape(e.frag)}"]`);
-      if (!target) continue;
-      offset = offsetOf(root, target, 0);
+      const at = marksOf(chapter).fid.get(selectorValue(e.frag));
+      if (at === undefined) continue;
+      offset = at;
     }
     pages.push({ chapter, offset, label: e.label });
   }
   // Sans page-list : les repères pagebreak du texte lui-même (EPUB 3 epub:type, ARIA doc-pagebreak).
   if (!pages.length) {
     chapters.forEach((c, chapter) => {
-      c.el.querySelectorAll('[data-pagebreak]').forEach((el) => {
-        const label = el.getAttribute('data-pagebreak') ?? '';
-        if (label) pages.push({ chapter, offset: offsetOf(c.el, el, 0), label });
-      });
+      for (const b of marksOf(chapter).breaks) if (b.label) pages.push({ chapter, offset: b.offset, label: b.label });
     });
   }
   pages.sort((a, b) => a.chapter - b.chapter || a.offset - b.offset);
 
   return { chapters, toc: toc.length ? toc : tocFromHeadings(chapters), pages, urls, lang };
 }
+
+interface ChapterMarks {
+  /** Offset (textContent) de la première ancre portant chaque data-fid. */
+  fid: Map<string, number>;
+  /** Repères pagebreak dans l'ordre du texte. */
+  breaks: { label: string; offset: number }[];
+}
+
+/**
+ * Un parcours du chapitre : offset de chaque élément = longueur du texte qui le précède (ce que donne
+ * offsetOf(root, el, 0) : les nœuds texte, sections CDATA comprises, situés avant lui).
+ */
+function chapterMarks(root: HTMLElement): ChapterMarks {
+  const fid = new Map<string, number>();
+  const breaks: { label: string; offset: number }[] = [];
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_CDATA_SECTION);
+  let pos = 0;
+  for (let n = w.nextNode(); n; n = w.nextNode()) {
+    if (n.nodeType !== 1) {
+      pos += (n as CharacterData).data.length;
+      continue;
+    }
+    const el = n as Element;
+    const f = el.getAttribute('data-fid');
+    if (f !== null && !fid.has(f)) fid.set(f, pos);
+    if (el.hasAttribute('data-pagebreak')) breaks.push({ label: el.getAttribute('data-pagebreak') ?? '', offset: pos });
+  }
+  return { fid, breaks };
+}
+
+/**
+ * Valeur d'attribut que retrouverait le sélecteur [data-fid="…"] construit avec CSS.escape : l'analyse
+ * CSS remplace le caractère nul et les demi-codets isolés par U+FFFD.
+ */
+const selectorValue = (s: string) => s.replace(/\0|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
 
 // ── Accès bas niveau pour la synchro avec Livres (CFI → offsets) ──
 

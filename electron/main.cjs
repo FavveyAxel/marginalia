@@ -2028,6 +2028,18 @@ async function refreshBackupKeys() {
   }, 'clés d’une copie de secours');
 }
 const ownedBy = (wsId) => [...sp.owners].filter(([, ws]) => ws === wsId).map(([id]) => id);
+/** Livres et écrits de la base commune (dernière base reçue de l'interface, ou lue sur le disque). */
+function mainFileIds() {
+  const out = new Set();
+  let db;
+  try {
+    db = sp.base == null ? null : JSON.parse(sp.base);
+  } catch {
+    return out;
+  }
+  for (const k of ['books', 'drafts']) for (const x of db && Array.isArray(db[k]) ? db[k] : []) if (x && typeof x.id === 'string') out.add(x.id);
+  return out;
+}
 async function filesOf(id) {
   return (await zipkit.listFiles(path.join(libraryRoot(), id)).catch(() => [])).filter((f) => !f.rel.endsWith('.tmp'));
 }
@@ -2080,23 +2092,31 @@ async function sealSpaceFiles(wsId, ids) {
 /**
  * Rend au format courant de l'app (en clair, ou chiffrement global) les fichiers de `ids` scellés par
  * l'espace : ils QUITTENT l'espace et redeviennent communs (la copie en clair d'ici est effacée).
+ * L'élément est retiré de l'espace (sp.owners) dans le verrou de son premier fichier rendu : une écriture
+ * qui suit (enregistrement automatique d'un écrit) est commune ; une écriture faite juste avant, scellée,
+ * est reprise par un second passage. Jamais un élément commun avec un fichier scellé.
  */
 async function releaseSpaceFiles(wsId, ids) {
   for (const id of ids) {
-    for (const f of await filesOf(id)) {
-      await withFileLock(f.full, async () => {
-        const buf = await fsp.readFile(f.full).catch(() => null);
-        if (!buf || !spacesKit.isSealed(buf)) return;
-        const plain = bufOf(await secretsCall('spOpenFile', { wsId, buf, ctx: fileCtx(id, f.rel), toMain: true }));
-        try {
-          const out = encodeOut(plain);
-          await writeAtomic(f.full, out);
-          if (out !== plain) out.fill(0);
-        } finally {
-          plain.fill(0);
-        }
-      });
+    for (let pass = 0; pass < 2; pass++) {
+      for (const f of await filesOf(id)) {
+        await withFileLock(f.full, async () => {
+          const buf = await fsp.readFile(f.full).catch(() => null);
+          if (buf && spacesKit.isSealed(buf)) {
+            const plain = bufOf(await secretsCall('spOpenFile', { wsId, buf, ctx: fileCtx(id, f.rel), toMain: true }));
+            try {
+              const out = encodeOut(plain);
+              await writeAtomic(f.full, out);
+              if (out !== plain) out.fill(0);
+            } finally {
+              plain.fill(0);
+            }
+          }
+          if (sp.owners.get(id) === wsId) sp.owners.delete(id);
+        });
+      }
     }
+    if (sp.owners.get(id) === wsId) sp.owners.delete(id);
     sp.pending.delete(id);
   }
 }
@@ -2238,20 +2258,22 @@ async function saveWithSpacesNow(json, meta, extra) {
         // il reste à l'espace, scellé, jusqu'à l'enregistrement qui le montre.
         if (sp.fresh.has(id) && !fileInMain(id)) continue;
         await releaseSpaceFiles(wsId, [id]);
-        sp.owners.delete(id);
       }
     }
   }
   // Éléments nouveaux scellés dès leur première écriture (storeFile { space }) : cités par la capsule de
   // leur espace, ils y sont adoptés ; rangés ailleurs (base commune, autre espace), ils le quittent, même
   // si la capsule de leur espace n'a pas changé ; cités nulle part encore, ils attendent, scellés.
+  // Leur espace verrouillé entre-temps : la clé maîtresse encore là (un autre espace ouvert), ils le quittent
+  // quand même (élément nouveau noté ici, l'espace ouvert : pas une liste venue de la base) ; sinon ils
+  // attendent, et quittent l'espace à son prochain déverrouillage (voir openSpaceContent).
   for (const id of [...sp.fresh]) {
     const ws = sp.owners.get(id);
     if (!ws || (got.has(ws) && got.get(ws).now.has(id))) {
       sp.fresh.delete(id);
       continue;
     }
-    if (!spaceReady(ws)) continue;
+    if (!spaceReady(ws) && !sp.skLoaded) continue;
     const next = [...got].find(([w, o]) => w !== ws && o.now.has(id));
     if (next) {
       await transferSpaceFiles(id, ws, next[0]);
@@ -2259,7 +2281,6 @@ async function saveWithSpacesNow(json, meta, extra) {
       sp.fresh.delete(id);
     } else if (fileInMain(id)) {
       await releaseSpaceFiles(ws, [id]);
-      sp.owners.delete(id);
       sp.fresh.delete(id);
     }
   }
@@ -2288,7 +2309,6 @@ async function saveWithSpacesNow(json, meta, extra) {
     if (!sp.blobs.has(wsId) && !ownedBy(wsId).length) continue;
     const ids = ownedBy(wsId);
     await releaseSpaceFiles(wsId, ids);
-    for (const id of ids) sp.owners.delete(id);
     sp.blobs.delete(wsId);
     sp.hashes.delete(wsId);
     sp.ids.delete(wsId);
@@ -2407,7 +2427,19 @@ async function openSpaceContent(wsId) {
   // est en clair, donc modifiable. Un fichier que la capsule cite et qui n'était plus noté est repris
   // (et scellé s'il était resté en clair) ; un fichier noté que la capsule ne cite pas est relâché.
   const cited = new Set(c.fileIds.filter(spacesKit.isSpaceId));
-  for (const id of ownedBy(wsId)) if (!cited.has(id)) sp.owners.delete(id);
+  // Noté à l'espace, cité par la base commune et pas par la capsule : élément nouveau rangé hors de
+  // l'espace pendant qu'il était verrouillé (ou juste avant un arrêt). Il redevient commun, lisible
+  // l'espace verrouillé ; ce que la capsule (authentifiée) cite n'est jamais rendu ainsi.
+  const common = mainFileIds();
+  const leaving = ownedBy(wsId).filter((id) => !cited.has(id) && common.has(id));
+  if (leaving.length) {
+    try {
+      await releaseSpaceFiles(wsId, leaving);
+    } catch (e) {
+      diag('espaces', 'éléments communs à rendre', e && e.message);
+    }
+  }
+  for (const id of ownedBy(wsId)) if (!cited.has(id) && !common.has(id)) sp.owners.delete(id);
   for (const id of cited) {
     const cur = sp.owners.get(id);
     if (cur === wsId) continue;
@@ -2600,15 +2632,23 @@ dataHandle('marginalia:spaces', async (event, op, args) => {
  * Élément NOUVEAU d'un espace ouvert (`space`, donné par le rendu) : il appartient à l'espace dès sa
  * première écriture, scellée, jamais en clair sur le disque (même après une coupure avant
  * l'enregistrement de la base). La capsule suivante décide ensuite (voir saveWithSpacesNow).
- * Déjà à un espace : il y reste.
+ * Déjà à un espace : il y reste. Rend true si l'élément vient d'être réclamé (à défaire si l'écriture échoue).
  */
 function claimForSpace(id, space) {
-  if (space === undefined) return;
+  if (space === undefined) return false;
   if (!spacesKit.isSpaceId(space) || !spaceReady(space)) throw new SpaceLockedError();
-  if (sp.owners.has(id)) return;
+  if (sp.owners.has(id)) return false;
   sp.owners.set(id, space);
   sp.pending.add(id); // un fichier de cet élément déjà écrit en clair reste lisible, et sera scellé
   sp.fresh.add(id);
+  return true;
+}
+/** Écriture échouée : l'élément réclamé à l'instant ne reste pas noté à l'espace (propriétaire fantôme). */
+function unclaim(id, space) {
+  if (sp.owners.get(id) !== space) return;
+  sp.owners.delete(id);
+  sp.pending.delete(id);
+  sp.fresh.delete(id);
 }
 const spaceOpt = (opts) => (opts && typeof opts === 'object' && opts.space !== undefined ? String(opts.space) : undefined);
 dataHandle('marginalia:fileSealed', async (_e, id, space) => {
@@ -2621,8 +2661,14 @@ dataHandle('marginalia:storeFile', async (_e, id, fileName, data, opts) => {
   const space = spaceOpt(opts);
   await secretsOp(() =>
     withFileLock(file, async () => {
-      claimForSpace(id, space);
-      return writeAtomic(file, await encodeFileFor(id, fileName, data));
+      const claimed = claimForSpace(id, space);
+      try {
+        return await writeAtomic(file, await encodeFileFor(id, fileName, data));
+      } catch (e) {
+        // Seulement si aucun fichier de l'élément n'a été écrit (scellé) : sinon il garde son espace.
+        if (claimed && !(await filesOf(id)).length) unclaim(id, space);
+        throw e;
+      }
     }),
   );
 });

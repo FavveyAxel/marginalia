@@ -9,6 +9,9 @@
 //      après un arrêt brutal avant l'enregistrement de la base) ; rangé aussi dans un espace commun, il
 //      redevient commun (lisible l'espace verrouillé : rien de perdu).
 //   4. Mémoire de travail à plusieurs d'un espace chiffré (library/collab/memoire-*.json) : retirée du disque.
+//   6. Élément nouveau réclamé par un espace, rangé dans la base commune après le verrouillage de l'espace :
+//      il redevient commun (clé encore là : tout de suite ; sinon au déverrouillage suivant), lisible après
+//      un redémarrage sans le mot de passe ; une écriture échouée ne laisse pas de propriétaire fantôme.
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-leaks.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -303,6 +306,68 @@ try {
   await page.waitForSelector('.ed-draftside', { timeout: 10000 });
   ok(!(await page.$(`.ed-draftside[data-draft="${newId}"]`)) && !!(await page.$('.ed-draftside .ed-bookpick')), 'écrit de l’espace mémorisé dans le panneau : non affiché à côté d’un écrit commun');
   await st(() => localStorage.removeItem('marginalia.ed.side'));
+
+  // ── 6. Élément réclamé par l'espace, rangé dans la base commune une fois l'espace verrouillé ──
+  const docx = await st(async (id) => Array.from(new Uint8Array(await window.marginalia.readFile(id, 'document.docx'))), commonId);
+  const claim = (id) => st(({ id, ws, bytes }) => window.marginalia.storeFile(id, 'document.docx', new Uint8Array(bytes).buffer, { space: ws }).then(() => 'ok', (e) => String(e && e.message)), { id, ws: seed.prive, bytes: docx });
+  const putCommon = (id) => st((id) => { const now = Date.now(); window.__store.getState().insert('drafts', { id, title: 'Rangé hors de l’espace ' + id, fileName: 'document.docx', externalPath: null, wordCount: 0, template: null, createdAt: now, updatedAt: now }); }, id);
+  const readDraft = (id) => st((id) => window.marginalia.readFile(id, 'document.docx').then((b) => (new Uint8Array(b)[0] === 0x50 ? 'ok' : 'illisible'), (e) => String(e && e.message)), id);
+  const ownersOnDisk = () => { try { return JSON.parse(fs.readFileSync(path.join(UD, 'db.json'), 'utf8')).spaceOwners || {}; } catch { return {}; } };
+  /** Verrouille un espace ; `left` espaces restent ouverts (le rendu neuf les rouvre). */
+  async function lockOne(wsId, left) {
+    await nav(wsId);
+    await page.waitForSelector('[data-testid="space-lock"]');
+    await st(() => { window.__mgOldRenderer = 1; });
+    await page.click('[data-testid="space-lock"]');
+    await page.waitForFunction((n) => !window.__mgOldRenderer && window.__store && window.__store.getState().ready && window.__store.getState().unlockedSpaces.length === n, left, { timeout: 60000 });
+  }
+  // Second espace chiffré, ouvert : la clé maîtresse reste en mémoire quand le premier se verrouille.
+  const second = await st(() => window.__store.getState().createWorkspace('Second').id);
+  await flush();
+  await page.click(`[data-ws-id="${second}"]`, { button: 'right' });
+  await page.getByRole('menuitem', { name: 'Chiffrer cet espace…' }).click();
+  await page.waitForSelector('[data-testid="space-encrypt-dialog"]');
+  if (await page.$('[data-testid="space-encrypt-dialog"] [data-testid="space-password"]')) await page.fill('[data-testid="space-encrypt-dialog"] [data-testid="space-password"]', PASSWORD);
+  await page.click('[data-testid="space-encrypt-go"]');
+  await page.waitForSelector('[data-testid="space-encrypt-dialog"]', { state: 'detached', timeout: 30000 });
+  await flush();
+  ok((await st(() => window.__store.getState().unlockedSpaces.length)) === 2, 'élément réclamé : deux espaces chiffrés ouverts');
+  // 6a. Clé encore là (second espace ouvert) : il redevient commun à l'enregistrement qui le montre.
+  const x1 = 'zzreclame1' + Date.now().toString(36);
+  ok((await claim(x1)) === 'ok' && plainLib(x1).length === 0 && libFiles(x1).length === 1, 'élément réclamé par l’espace : scellé dès sa première écriture');
+  await lockOne(seed.prive, 1);
+  await putCommon(x1);
+  await flush();
+  ok(libFiles(x1).length === 1 && plainLib(x1).length === 1 && !ownersOnDisk()[x1], 'rangé dans la base commune après le verrouillage (clé encore là) : redevenu commun', { plain: plainLib(x1).length, owner: ownersOnDisk()[x1] || null });
+  await lockOne(second, 0);
+  await quit();
+  await launch();
+  ok((await readDraft(x1)) === 'ok', 'après redémarrage : l’écrit commun est lisible sans le mot de passe', await readDraft(x1));
+  // 6b. Plus aucune clé (seul espace ouvert verrouillé) : scellé jusqu'au déverrouillage suivant, qui le rend commun.
+  await unlock(seed.prive);
+  const x2 = 'zzreclame2' + Date.now().toString(36);
+  ok((await claim(x2)) === 'ok' && plainLib(x2).length === 0, 'second élément réclamé : scellé');
+  await lockSpace(seed.prive);
+  await putCommon(x2);
+  await flush();
+  await quit();
+  await launch();
+  await unlock(seed.prive);
+  await flush();
+  ok(plainLib(x2).length === 1 && !ownersOnDisk()[x2], 'clé absente à l’enregistrement : redevenu commun au déverrouillage suivant', { plain: plainLib(x2).length, owner: ownersOnDisk()[x2] || null });
+  await lockSpace(seed.prive);
+  await quit();
+  await launch();
+  ok((await readDraft(x2)) === 'ok', 'après redémarrage : lisible sans le mot de passe', await readDraft(x2));
+  // 6c. Écriture échouée (dossier de l'élément impossible à créer) : pas de propriétaire fantôme.
+  await unlock(seed.prive);
+  const ghost = 'zzfantome' + Date.now().toString(36);
+  fs.writeFileSync(path.join(UD, 'library', ghost), 'pas un dossier');
+  const gr = await claim(ghost);
+  await st((id) => window.__store.getState().patch('drafts', id, { title: 'Commun (après l’écriture échouée)' }), commonId); // un enregistrement suit
+  await flush();
+  ok(gr !== 'ok' && !(ghost in ownersOnDisk()), 'écriture échouée : l’élément n’est pas noté à l’espace', { write: gr, owner: ownersOnDisk()[ghost] || null });
+  fs.rmSync(path.join(UD, 'library', ghost), { force: true });
   await lockSpace(seed.prive);
   await quit();
 

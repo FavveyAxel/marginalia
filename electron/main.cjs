@@ -2162,7 +2162,7 @@ async function releaseSpaceFiles(wsId, ids) {
         await withFileLock(f.full, async () => {
           const buf = await fsp.readFile(f.full).catch(() => null);
           if (buf && spacesKit.isSealed(buf)) {
-            const plain = bufOf(await secretsCall('spOpenFile', { wsId, buf, ctx: fileCtx(id, f.rel), toMain: true }));
+            const plain = bufOf(await secretsCall('spOpenFile', { wsId, buf, ctx: fileCtx(id, f.rel), toMain: true, v2only: sp.v2.has(wsId) }));
             try {
               const out = encodeOut(plain);
               await writeAtomic(f.full, out);
@@ -2186,7 +2186,7 @@ async function transferSpaceFiles(id, from, to) {
       const buf = await fsp.readFile(f.full).catch(() => null);
       if (!buf) return;
       const ctx = fileCtx(id, f.rel);
-      if (spacesKit.isSealed(buf)) return writeAtomic(f.full, await secretsCall('spTransferFile', { from, to, buf, ctx }));
+      if (spacesKit.isSealed(buf)) return writeAtomic(f.full, await secretsCall('spTransferFile', { from, to, buf, ctx, v2only: sp.v2.has(from) }));
       const plain = decodeIn(buf);
       try {
         const copy = exactBytes(plain);
@@ -2303,7 +2303,8 @@ async function decodeFile(id, fileName, buf) {
   if (!sp.skLoaded) throw new SpaceLockedError();
   const ws = owner || (await secretsCall('spOwnerOf', { head: exactBytes(buf.subarray(0, 64)), wsIds: [...new Set([...sp.blobs.keys(), ...sp.unlocked])] }));
   if (!ws || !sp.unlocked.has(ws)) throw new SpaceLockedError();
-  const r = await secretsCall('spOpenFile', { wsId: ws, buf, ctx: fileCtx(id, fileName) });
+  // Espace converti (FILES_V2) : seul un fichier scellé avec son emplacement (« id/nom ») est accepté.
+  const r = await secretsCall('spOpenFile', { wsId: ws, buf, ctx: fileCtx(id, fileName), v2only: sp.v2.has(ws) });
   return { ref: revealRef(r.rh) };
 }
 /** Un fichier d'un espace verrouillé ne se lit, ne s'écrit ni ne se supprime. */

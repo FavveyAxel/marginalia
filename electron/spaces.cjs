@@ -73,7 +73,10 @@ function seal(sk, wsId, plain, ctx) {
   }
 }
 
-/** `ctx` : emplacement attendu du fichier ; exigé pour un MGLSPC2, ignoré pour un MGLSPC1 (3.59). */
+/**
+ * `ctx` : emplacement attendu du fichier ; exigé pour un MGLSPC2, ignoré pour un MGLSPC1 (3.59). Un
+ * MGLSPC1 n'est lié à aucun emplacement : main.cjs le refuse dès que l'espace a été converti (FILES_V2).
+ */
 function open(sk, wsId, buf, ctx) {
   if (!isSealed(buf)) throw new Error('Fichier d’espace chiffré invalide');
   const v2 = hasMagic(buf, MAGIC2);

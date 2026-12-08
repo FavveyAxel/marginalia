@@ -157,6 +157,8 @@ export async function encryptSpace(wsId: string, secret?: string): Promise<Resul
       useStore.getState().applyExternal((s) => ({ workspaces: s.workspaces.map((w) => (w.id === wsId ? { ...w, encrypted: false } : w)) }));
       return { ok: false, error: 'Enregistrement impossible : l’espace n’a pas été chiffré.' };
     }
+    // Mémoire de travail à plusieurs (textes des écrits partagés) : plus sur le disque, en clair.
+    await import('../collab/memory').then((m) => m.sealSpaceMemories(wsId)).catch(() => undefined);
     return { ok: true };
   } catch (e) {
     return fail(e);

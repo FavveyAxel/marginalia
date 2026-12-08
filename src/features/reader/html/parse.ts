@@ -171,9 +171,21 @@ function checkSourceDepth(src: string, html = true, opts?: GuardOptions) {
   if (sourceTooComplex(src, html, opts)) throw new ReaderError(TOO_DEEP);
 }
 
-/** Refuse un document analysé qui a trop d'éléments. */
-function checkElementCount(root: Element) {
-  if (root.getElementsByTagName('*').length > MAX_ELEMENTS) throw new ReaderError(TOO_BIG);
+/** Balises ouvrantes d'une source (« < » suivi d'une lettre) : estimation de son nombre d'éléments. */
+function startTags(src: string): number {
+  let n = 0;
+  for (let i = src.indexOf('<'); i >= 0; i = src.indexOf('<', i + 1)) {
+    const c = src.charCodeAt(i + 1) | 32;
+    if (c >= 97 && c <= 122) n++;
+  }
+  return n;
+}
+
+/** Refuse un document analysé qui a trop d'éléments ; renvoie leur nombre. */
+function checkElementCount(root: Element): number {
+  const n = root.getElementsByTagName('*').length;
+  if (n > MAX_ELEMENTS) throw new ReaderError(TOO_BIG);
+  return n;
 }
 
 /**
@@ -724,9 +736,19 @@ const MAX_SPINE = 10_000;
 const MAX_BOOK_CHARS = 100_000_000;
 /** Caractères des chapitres répétés (document cité plusieurs fois dans le spine, au-delà de la première). */
 const MAX_REPEATED_CHARS = 20_000_000;
+/**
+ * Éléments du livre entier : chapitres analysés et copies des chapitres répétés. Le coût d'ouverture suit
+ * le nombre d'éléments, pas de caractères : un chapitre de 450 000 <i></i> vides (4 Ko compressé) cité
+ * 50 fois coûtait 11 s, 20 chapitres distincts de ce genre (97 Ko) 49 s. Les plus gros livres réels
+ * mesurés en ont moins de 300 000 (HTML de 20 Mo : 275 000, EPUB à grand tableau : 210 000), un
+ * dictionnaire de 5 000 pages 605 000. Au plafond, l'ouverture coûte encore une quinzaine de secondes
+ * (~5 µs par élément) : le livre est donc d'abord estimé sur ses sources, avant toute analyse.
+ */
+const MAX_BOOK_ELEMENTS = 3_000_000;
 const SPINE_TOO_LONG = 'Ce livre a une structure anormale (plus de 10 000 chapitres) : Marginalia ne peut pas l’ouvrir.';
 const SPINE_REPEATED = 'Ce livre a une structure anormale (un même chapitre répété un très grand nombre de fois) : Marginalia ne peut pas l’ouvrir.';
 const BOOK_TOO_LONG = 'Ce livre est trop long pour être ouvert (plus de 100 millions de caractères).';
+const BOOK_TOO_BIG = 'Ce livre contient trop d’éléments pour être ouvert (plus de 3 millions).';
 
 function attrNS(el: Element, ns: string, name: string): string | null {
   return el.getAttributeNS(ns, name) ?? el.getAttribute(`epub:${name}`);
@@ -806,9 +828,26 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
   const keyOf = (m: ManifestItem) => `${m.type.includes('html') && !m.type.includes('xhtml') ? 'h' : 'x'}:${m.path}`;
   const uses = new Map<string, number>();
   for (const m of spine) uses.set(keyOf(m), (uses.get(keyOf(m)) ?? 0) + 1);
-  const parsedOnce = new Map<string, { el: HTMLElement; text: string } | null>();
+  // Estimation avant toute analyse (balises ouvrantes de chaque source, autant de fois qu'elle est citée) :
+  // un livre piégé est refusé sans payer l'analyse de millions d'éléments. Le décompte exact suit.
+  {
+    let estimate = 0;
+    const pathOf = new Map(spine.map((m) => [keyOf(m), m.path]));
+    for (const [key, n] of uses) {
+      const src = await readText(pathOf.get(key)!);
+      if (src == null) continue;
+      estimate += startTags(src) * n;
+      if (estimate > MAX_BOOK_ELEMENTS) throw new ReaderError(BOOK_TOO_BIG);
+    }
+  }
+  const parsedOnce = new Map<string, { el: HTMLElement; text: string; elements: number } | null>();
   let bookChars = 0;
   let repeatedChars = 0;
+  let bookElements = 0;
+  const countElements = (n: number) => {
+    bookElements += n;
+    if (bookElements > MAX_BOOK_ELEMENTS) throw new ReaderError(BOOK_TOO_BIG);
+  };
   const chapters: Chapter[] = [];
   for (const m of spine) {
     const key = keyOf(m);
@@ -819,6 +858,7 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
       bookChars += known.text.length;
       if (repeatedChars > MAX_REPEATED_CHARS) throw new ReaderError(SPINE_REPEATED);
       if (bookChars > MAX_BOOK_CHARS) throw new ReaderError(BOOK_TOO_LONG);
+      countElements(known.elements);
       chapters.push({ el: known.el.cloneNode(true) as HTMLElement, text: known.text, label: '', path: m.path });
       continue;
     }
@@ -832,7 +872,8 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
     checkSourceDepth(src, asHtml);
     const doc = parseXml(src, asHtml ? 'text/html' : 'application/xhtml+xml');
     const body = bodyOf(doc);
-    checkElementCount(body);
+    // compté avant le traitement (préparation, assainissement), qui coûte à chaque élément
+    countElements(checkElementCount(body));
     const root = sanitize(prepareSource(body, { path: m.path, epub: true }));
     const el = makeChapterEl(Array.from(root.childNodes));
     if (!hasContent(el)) {
@@ -843,7 +884,7 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
     bookChars += text.length;
     if (bookChars > MAX_BOOK_CHARS) throw new ReaderError(BOOK_TOO_LONG);
     // modèle intact gardé pour les copies (le chapitre lui-même sera modifié : images, titres)
-    parsedOnce.set(key, (uses.get(key) ?? 0) > 1 ? { el: el.cloneNode(true) as HTMLElement, text } : null);
+    parsedOnce.set(key, (uses.get(key) ?? 0) > 1 ? { el: el.cloneNode(true) as HTMLElement, text, elements: el.getElementsByTagName('*').length + 1 } : null);
     chapters.push({ el, text, label: '', path: m.path });
   }
   if (!chapters.length) throw new ReaderError('Ce fichier EPUB ne contient aucun texte lisible.');

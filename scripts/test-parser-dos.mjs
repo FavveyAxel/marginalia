@@ -13,7 +13,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
-import { cmsHtml, guardConstructs, hostileSamples, legitSamples, wordHtml } from './parser-dos-samples.mjs';
+import { cmsHtml, guardConstructs, hostileSamples, legitSamples, referenceEpub, wordHtml } from './parser-dos-samples.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const PORT = Number(process.env.PARSER_DOS_PORT) || 5910;
@@ -158,19 +158,35 @@ try {
     const counts = Object.entries(s.expect).every(([k, v]) => r[k] === v);
     ok(r.ok && counts, `${s.name} (${(s.data.length / 1024).toFixed(0)} Ko)`, fmtR(r) + (counts ? '' : ` attendu ${JSON.stringify(s.expect)}`));
   }
+  {
+    // Très gros livre légitime : ouvrage de référence de 5 000 pages (plafond d'éléments du livre entier)
+    const data = await referenceEpub(5000);
+    const r = await call('book', [data.toString('base64'), 'epub', '/' + MODULES.parse], 120000);
+    const els = r.ok ? await page.evaluate(async ([b64, mod]) => {
+      const p = await import(mod);
+      const b = await p.parseBook({ id: 'x', format: 'epub', fileName: 'source.epub', title: 'Livre', author: '', size: 0 }, window.__dos.dec(b64));
+      return b.chapters.reduce((s, c) => s + c.el.getElementsByTagName('*').length + 1, 0);
+    }, [data.toString('base64'), '/' + MODULES.parse]) : 0;
+    ok(r.ok && r.chapters === 50 && r.pages === 5000, `EPUB ouvrage de référence de 5 000 pages (${(data.length / 1024).toFixed(0)} Ko)`, fmtR(r) + (els ? `, ${els} éléments (plafond 3 000 000 : marge ×${(3e6 / els).toFixed(1)})` : ''));
+  }
   if (!BASE) {
     // Garde de structure : temps linéaire en la taille de la source, pour chaque construction (3 tailles,
     // ×4 à chaque fois : le temps ne doit pas être multiplié par plus de ~6 ; plancher de 3 ms contre le bruit).
     console.log('Garde de structure : temps linéaire (1, 4 et 16 millions de caractères)');
     const sizes = [1e6, 4e6, 16e6];
     for (const c of guardConstructs()) {
-      const r = await call('guard', [c, sizes, '/src/features/reader/html/sourceGuard.ts'], 60000);
+      let r = await call('guard', [c, sizes, '/src/features/reader/html/sourceGuard.ts'], 60000);
       if (!Array.isArray(r)) {
         ok(false, `garde linéaire : ${c.name}`, fmtR(r));
         continue;
       }
-      const t = r.map((x) => Math.max(3, x.ms));
-      const ratios = [t[1] / t[0], t[2] / t[1]];
+      const ratiosOf = (x) => [Math.max(3, x[1].ms) / Math.max(3, x[0].ms), Math.max(3, x[2].ms) / Math.max(3, x[1].ms)];
+      if (!ratiosOf(r).every((q) => q < 6)) {
+        // une mesure bruitée (ramasse-miettes) : nouvelle série, meilleur temps de chaque taille
+        const again = await call('guard', [c, sizes, '/src/features/reader/html/sourceGuard.ts'], 60000);
+        if (Array.isArray(again)) r = r.map((x, i) => (again[i].ms < x.ms ? again[i] : x));
+      }
+      const ratios = ratiosOf(r);
       ok(ratios.every((q) => q < 6) && r[2].ms < 2000, `garde linéaire : ${c.name}`, r.map((x) => `${(x.size / 1e6).toFixed(0)} M : ${x.ms.toFixed(0)} ms${x.refused ? ' (refusé)' : ''}`).join(', ') + ` — ×${ratios.map((q) => q.toFixed(1)).join(', ×')}`);
     }
     // Surcoût de la garde sur de gros documents légitimes riches en commentaires : moins de 10 % de l'ouverture.

@@ -114,6 +114,23 @@ export async function hostileSamples() {
     add('R1', 'EPUB chapitre text/html à 100 000 commentaires', 'book', await epub(OPF('<item id="c" href="c.html" media-type="text/html"/>', '<itemref idref="c"/>'), { 'c.html': '<p>' + '<!-- c -->x'.repeat(100000) }), { format: 'epub', expect: { chapters: 1 } });
   }
 
+  // R2 : éléments du livre entier (chapitres répétés ou distincts à 450 000 éléments vides)
+  {
+    const heavy = (k) => XH(`<p id="h${k}"><hr/>` + '<i></i>'.repeat(450000) + '</p>');
+    add('R2', 'spine : 50 renvois vers un chapitre de 450 000 éléments', 'book', await epub(OPF(item('c', 'c.xhtml'), '<itemref idref="c"/>'.repeat(50)), { 'c.xhtml': heavy(0) }), { format: 'epub' });
+    add('R2', 'spine : 10 000 renvois vers un chapitre de 450 000 éléments', 'book', await epub(OPF(item('c', 'c.xhtml'), '<itemref idref="c"/>'.repeat(10000)), { 'c.xhtml': heavy(0) }), { format: 'epub' });
+    let items = '';
+    let spine = '';
+    const files = {};
+    for (let k = 0; k < 20; k++) {
+      items += item('c' + k, `c${k}.xhtml`);
+      spine += `<itemref idref="c${k}"/>`;
+      files[`c${k}.xhtml`] = heavy(k);
+    }
+    add('R2', '20 chapitres distincts de 450 000 éléments', 'book', await epub(OPF(items, spine), files), { format: 'epub' });
+    add('R2', 'spine : 9 000 renvois vers un chapitre de 400 éléments', 'book', await epub(OPF(item('c', 'c.xhtml'), '<itemref idref="c"/>'.repeat(9000)), { 'c.xhtml': XH('<p>x' + '<b>y</b>'.repeat(399) + '</p>') }), { format: 'epub' });
+  }
+
   // F5 : XML mal formé dans un DOCX ouvert comme livre (xmldom de mammoth)
   {
     const hdr = `<?xml version="1.0" encoding="UTF-8"?><w:document ${W}><w:body>`;
@@ -262,6 +279,32 @@ export function fixtureSamples() {
     ['discours-notes.md', 'md'],
     ['premiere-partie.txt', 'txt'],
   ].map(([n, format]) => ({ name: 'fixture ' + n, format, data: fx(n) }));
+}
+
+/**
+ * Ouvrage de référence de `pages` pages (dictionnaire) : 50 chapitres, une douzaine d'articles balisés
+ * par page (vedette, catégorie, numéros de sens, exemples, renvois), un repère pagebreak par page.
+ */
+export async function referenceEpub(pages = 5000) {
+  const files = {};
+  let items = '';
+  let spine = '';
+  const chapters = 50;
+  const per = Math.ceil(pages / chapters);
+  let n = 0;
+  for (let c = 0; c < chapters; c++) {
+    let body = `<h1>Lettre ${c + 1}</h1>`;
+    for (let pg = 0; pg < per && c * per + pg < pages; pg++) {
+      body += `<span epub:type="pagebreak" id="pg${c * per + pg + 1}" title="${c * per + pg + 1}"/>`;
+      for (let e = 0; e < 12; e++, n++) {
+        body += `<div class="entry" id="e${n}"><p class="hw"><b>${WORDS[n % WORDS.length]}${n}</b> <span class="pos">n. m.</span> <span class="pron">[mo]</span></p><p class="def"><span class="num">1.</span> ${words(18, n)} <i>${words(4, n + 1)}</i>. <span class="num">2.</span> ${words(10, n + 2)} <a href="ch${(c + 1) % chapters}.xhtml#e${n + 600}">voir</a>.</p></div>`;
+      }
+    }
+    files[`ch${c}.xhtml`] = XH(body, `<title>Lettre ${c + 1}</title>`);
+    items += item(`ch${c}`, `ch${c}.xhtml`);
+    spine += `<itemref idref="ch${c}"/>`;
+  }
+  return epub(OPF(items, spine, '<dc:title>Dictionnaire</dc:title><dc:language>fr</dc:language>'), files);
 }
 
 /** HTML de CMS d'environ `size` caractères : un commentaire d'ouverture et de fermeture par section. */

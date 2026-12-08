@@ -14,6 +14,7 @@
 // `checkDocxXml` vérifie ensuite que chaque partie est du XML bien formé (navigateur).
 // ─────────────────────────────────────────────────────────────
 import JSZip from 'jszip';
+import { ZipTooBigError } from '../../lib/zipLimits';
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
@@ -1027,6 +1028,16 @@ const XML_PART = /^(word\/(?:[^/]+|_rels\/[^/]+)\.(?:xml|rels)|\[Content_Types\]
 
 /** Normalise un .docx exporté. Renvoie les octets d'origine si rien n'est à corriger. */
 export async function normalizeDocx(data: ArrayBuffer): Promise<ArrayBuffer> {
+  try {
+    return await normalizeDocxUnsafe(data);
+  } catch (e) {
+    // Document démesuré ou piégé : message lisible au lieu d'une RangeError brute (« Invalid array length »).
+    if (e instanceof ZipTooBigError || e instanceof RangeError) throw new Error('Ce document Word est trop volumineux ou piégé (une partie XML démesurée) : il ne peut pas être traité.');
+    throw e;
+  }
+}
+
+async function normalizeDocxUnsafe(data: ArrayBuffer): Promise<ArrayBuffer> {
   const zip = await JSZip.loadAsync(data);
   const parts = new Map<string, string>();
   for (const n of Object.keys(zip.files)) if (!zip.files[n].dir && /^word\/[^/]+\.xml$/.test(n)) parts.set(n, await zip.file(n)!.async('string'));

@@ -511,3 +511,61 @@
 .ed-plan-linked { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: var(--fs-xs); color: var(--muted); }
 .ed-plan-linked .btn { margin-left: auto; }
 .ed-plan-node-head .st-dot { align-self: center; margin-right: 2px; }
+
+/* Contenu « Écrit » : un autre écrit lu à côté (DraftPane.tsx). */
+.ed-draftpick-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 32px;
+  border-radius: 3px;
+  background: var(--bg-page);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--muted);
+}
+.ed-draftside-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 14px 56px;
+  background: var(--bg-app);
+}
+.ed-draftside-paper {
+  padding: 24px 26px 30px;
+}
+.ed-draftside-skel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 8px;
+}
+.ver-notes {
+  margin-top: 1.6em;
+  padding-top: 0.8em;
+  border-top: 1px solid var(--border);
+  font-size: 0.86em;
+  color: var(--ink-2);
+}
+.ver-note-item {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 0.4em;
+}
+.ver-note-num {
+  flex: none;
+  color: var(--muted);
+}
+.ed-draftside-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 2;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+}

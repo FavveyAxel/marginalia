@@ -6,7 +6,7 @@ import { ArrowDown, ArrowUp, Bookmark, Copy, History, Pencil, Plus, RotateCcw, T
 import { useStore } from '../../lib/store';
 import type { Draft, DraftVersion } from '../../lib/types';
 import { Kbd, Skeleton } from '../../components/ui';
-import type { Block, DocModel } from './docx';
+import { DocPreview as Preview } from './DocPreview';
 import { fmtInt, words } from './save';
 import {
   computeDiff,
@@ -413,48 +413,4 @@ function Compare({
       </footer>
     </section>
   );
-}
-
-function Preview({ model }: { model: DocModel }) {
-  if (!model.blocks.length) return <p className="ver-empty-doc">Document vide.</p>;
-  return (
-    <>
-      {model.blocks.map((b, i) => (
-        <PreviewBlock key={i} b={b} />
-      ))}
-    </>
-  );
-}
-
-function PreviewBlock({ b }: { b: Block }) {
-  const content = b.inlines.map((x, i) =>
-    x.t === 'text' ? (
-      <span key={i} style={{ fontWeight: x.b ? 600 : undefined, fontStyle: x.i ? 'italic' : undefined, textDecoration: x.u ? 'underline' : undefined }}>
-        {x.text}
-      </span>
-    ) : x.t === 'br' ? (
-      <br key={i} />
-    ) : (
-      <sup key={i} className="ver-note">
-        *
-      </sup>
-    ),
-  );
-  switch (b.kind) {
-    case 'title':
-      return <h1 className="ver-p-title">{content}</h1>;
-    case 'h1':
-      return <h2>{content}</h2>;
-    case 'h2':
-      return <h3>{content}</h3>;
-    case 'h3':
-    case 'h4':
-      return <h4>{content}</h4>;
-    case 'quote':
-      return <blockquote>{content}</blockquote>;
-    case 'li':
-      return <p className="ver-li" style={{ paddingLeft: 18 + (b.level ?? 0) * 18 }}>{content}</p>;
-    default:
-      return <p>{content || ' '}</p>;
-  }
 }

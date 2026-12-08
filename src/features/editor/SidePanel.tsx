@@ -1,4 +1,4 @@
-// Panneau droit de l'éditeur à contenus multiples (vue partagée) : Livre, Extraits, Concepts, Plan.
+// Panneau droit de l'éditeur à contenus multiples (vue partagée) : Livre, Écrit, Extraits, Concepts, Plan.
 // Redimensionnable par une poignée (largeur mémorisée), 50/50 d'un clic. Le contenu et le livre
 // choisis sont restaurés à la réouverture (préférence locale).
 //
@@ -19,10 +19,12 @@ import { locatorOf } from '../../lib/citation';
 import './side-panel.css';
 
 const BookPane = lazy(() => import('./BookPane'));
+const DraftPane = lazy(() => import('./DraftPane'));
 
-export type SideContent = 'book' | 'extracts' | 'concepts' | 'plan';
+export type SideContent = 'book' | 'draft' | 'extracts' | 'concepts' | 'plan';
 const CONTENTS: { id: SideContent; label: string }[] = [
   { id: 'book', label: 'Livre' },
+  { id: 'draft', label: 'Écrit' },
   { id: 'extracts', label: 'Extraits' },
   { id: 'concepts', label: 'Concepts' },
   { id: 'plan', label: 'Plan' },
@@ -31,11 +33,13 @@ const CONTENTS: { id: SideContent; label: string }[] = [
 interface SidePrefs {
   content: SideContent;
   bookId: string | null;
+  /** Écrit lu à côté (contenu « Écrit »). */
+  draftId: string | null;
   width: number;
   half: boolean;
 }
 const PREFS_KEY = 'marginalia.ed.side';
-const DEFAULT_PREFS: SidePrefs = { content: 'extracts', bookId: null, width: 360, half: false };
+const DEFAULT_PREFS: SidePrefs = { content: 'extracts', bookId: null, draftId: null, width: 360, half: false };
 export const SIDE_MIN = 300;
 /** Largeur minimale laissée à l'écrit. */
 const EDITOR_MIN = 420;
@@ -48,6 +52,7 @@ function readPrefs(): SidePrefs {
     return {
       content: CONTENTS.some((c) => c.id === p.content) ? (p.content as SideContent) : DEFAULT_PREFS.content,
       bookId: typeof p.bookId === 'string' ? p.bookId : null,
+      draftId: typeof p.draftId === 'string' ? p.draftId : null,
       width: typeof p.width === 'number' && Number.isFinite(p.width) ? Math.max(SIDE_MIN, p.width) : DEFAULT_PREFS.width,
       half: !!p.half,
     };
@@ -197,6 +202,17 @@ export const SidePanel = memo(function SidePanel({ disabled, draftId, onClose, o
         {content === 'book' && (
           <Suspense fallback={<PageSkeleton />}>
             <BookPane bookId={prefs.bookId} onPickBook={(id) => setPrefs({ bookId: id })} onCite={onCite} />
+          </Suspense>
+        )}
+        {content === 'draft' && (
+          <Suspense fallback={<PageSkeleton />}>
+            <DraftPane
+              draftId={prefs.draftId}
+              currentDraftId={draftId}
+              disabled={disabled}
+              onPickDraft={(id) => setPrefs({ draftId: id })}
+              onInsertText={onInsertText}
+            />
           </Suspense>
         )}
         {content === 'extracts' && <ExtractsPane embedded disabled={disabled} onInsert={insertExtract} onClose={onClose} />}

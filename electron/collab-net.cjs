@@ -19,6 +19,10 @@
 //     preuve HMAC sur la transcription (préfixée « collab » : séparation des usages), prénom, couleur et
 //     nom d'appareil CHIFFRÉS ; 5 preuves fausses ferment le CODE (la session continue ; l'hôte peut
 //     afficher un nouveau code). Preuve juste → demande en attente : l'hôte ACCEPTE ou refuse.
+//     Le code est une invitation courte : il vaut 10 minutes, puis il est remplacé automatiquement (et
+//     aussitôt quand l'hôte retire quelqu'un). Les essais faux comptent pour toute la suite des codes
+//     remplacés ainsi : seul « Nouveau code » (l'hôte) les remet à zéro. Les présents ne sont pas
+//     concernés : ils reviennent par leur jeton de reconnexion, sans code (voir plus bas).
 //  4. GET /link (connexion HTTP « Upgrade ») authentifiée par HMAC de la clé de session : elle attend la
 //     décision de l'hôte ; acceptée → la connexion devient un canal chiffré dans les deux sens.
 //  Clés du canal : HKDF(X25519(éphémères) ‖ clé de mélange du code, transcription) — sessionKeys de
@@ -134,6 +138,7 @@ const clampPeople = (n) => Math.min(MAX_PEOPLE, Math.max(MIN_PEOPLE, Math.round(
 const MAX_TRIES = 5;
 const RETRY_WAIT_MS = 10 * 1000; // après un code faux ou introuvable : 10 s avant d'en essayer un autre
 const REQUEST_TTL_MS = 2 * 60 * 1000;
+const CODE_TTL_MS = 10 * 60 * 1000; // un code (invitation) vaut 10 minutes, puis il est remplacé
 const AWAY_GRACE_MS = 10 * 60 * 1000; // un invité coupé garde sa place 10 minutes
 const RETRY_FOR_MS = 10 * 60 * 1000; // l'invité coupé réessaie 10 minutes
 const PING_MS = 4000;
@@ -174,6 +179,7 @@ const cleanName = (s, d) =>
     .slice(0, 40) || d;
 const cleanColor = (c, i = 0) => (typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c) ? c.toLowerCase() : COLORS[i % COLORS.length]);
 const shortId = () => crypto.randomBytes(5).toString('hex');
+const isLoopback = (a) => /^(::ffff:)?127\./.test(String(a)) || a === '::1';
 
 // ── Clés de reconnexion (jeton aléatoire au lieu du code ; mêmes dérivations HKDF) ──
 const tokenKeys = (token, salt) => ({ auth: H.hkdf(token, salt, 'mg-collab v1 resume auth'), mix: H.hkdf(token, salt, 'mg-collab v1 resume mix') });
@@ -363,12 +369,14 @@ function rawReply(sock, code, obj) {
  * @param {number} [o.headersTimeoutMs]  tests : délai des en-têtes HTTP (20 s)
  * @param {number} [o.requestTimeoutMs]  tests : délai d'une requête HTTP complète (30 s)
  * @param {number} [o.httpCheckMs]  tests : fréquence de vérification de ces délais (5 s)
+ * @param {number} [o.codeTtlMs]  tests : validité d'un code avant son remplacement (10 minutes)
  */
 function createCollabHost(o) {
   const diag = o.diag || (() => {});
   const isLocked = o.isLocked || (() => false);
   const isLocal = o.isLocal || isLocalAddress;
   const awayMs = o.awayMs || AWAY_GRACE_MS;
+  const codeTtl = o.codeTtlMs || CODE_TTL_MS;
   let s = null;
   let starting = 0;
 
@@ -389,6 +397,7 @@ function createCollabHost(o) {
     clearTimeout(r.timer);
     r.state = why;
     for (const w of r.waiters.splice(0)) w(why);
+    pruneRv(cur);
   }
 
   function offer(cur) {
@@ -481,6 +490,8 @@ function createCollabHost(o) {
       name: cleanName(dev && dev.name, 'Invité'),
       color: cleanColor(dev && dev.color, cur.members.size + 1),
       address,
+      source: from,
+      rv: req.socket.mgRv || null, // point d'accès Internet par lequel la demande est venue
       state: 'pending',
       waiters: [],
       timer: null,
@@ -494,7 +505,9 @@ function createCollabHost(o) {
     r.timer.unref?.();
     cur.requests.set(r.id, r);
     diag('collab', 'demande', address);
-    r.wasRemoved = cur.removedWho.has(`${address}|${r.device}`);
+    // Même ordinateur qu'une personne retirée : même provenance (adresse IP sur le réseau local, que l'invité
+    // ne choisit pas), ou même adresse et même nom d'appareil (celui-ci, l'invité le choisit).
+    r.wasRemoved = cur.removedSrc.has(removedKey(from)) || cur.removedWho.has(`${address}|${r.device}`);
     o.emit({ type: 'request', reqId: r.id, device: r.device, name: r.name, color: r.color, address, wasRemoved: r.wasRemoved, at: Date.now() });
     return H.json(res, 200, { box: H.seal(k.s2r, 'META', { meta: cur.meta, name: H.hostName(), host: cur.profile.name, people: people(cur) - 1 }) });
   }
@@ -598,7 +611,7 @@ function createCollabHost(o) {
     cur.requests.delete(r.id);
     clearTimeout(r.timer);
     const token = crypto.randomBytes(32);
-    const m = { id: shortId(), name: r.name, color: r.color, device: r.device, address: r.address, token, tk: tokenKeys(token, cur.rsalt), link: null, awayTimer: null, resume: null };
+    const m = { id: shortId(), name: r.name, color: r.color, device: r.device, address: r.address, source: r.source, rv: r.rv, token, tk: tokenKeys(token, cur.rsalt), link: null, awayTimer: null, resume: null };
     cur.members.set(m.id, m);
     return openLink(cur, m, sock, r.k, head, false);
   }
@@ -623,12 +636,14 @@ function createCollabHost(o) {
           if (s !== cur) return;
           if (why === 'left') {
             cur.members.delete(m.id);
+            pruneRv(cur);
             diag('collab', 'départ', m.id);
           } else {
             diag('collab', 'invité coupé', m.id, why);
             m.awayTimer = setTimeout(() => {
               if (s === cur && !m.link && cur.members.get(m.id) === m) {
                 cur.members.delete(m.id);
+                pruneRv(cur);
                 pushMembers(cur);
               }
             }, awayMs);
@@ -658,6 +673,12 @@ function createCollabHost(o) {
 
   /** Provenance d'une requête : adresse locale, ou identifiant iroh du pair (Internet). */
   const sourceOf = (sock) => (sock.mgInternet ? `iroh:${sock.mgInternet}` : String(sock.remoteAddress || ''));
+  // Provenance retenue pour reconnaître une personne retirée. Sur l'ordinateur de l'hôte lui-même (boucle
+  // locale), tout le monde a la même adresse : elle ne dit rien, seul le nom d'appareil compte alors. Par
+  // Internet, l'identifiant iroh de l'invité change à chaque session : il ne sert que s'il revient aussitôt.
+  const removedKey = (src) => (isLoopback(src) ? null : src);
+  /** Flux venu par le point d'accès Internet d'un code remplacé. */
+  const staleRv = (cur, sock) => !!sock.mgRv && sock.mgRv !== cur.rvCur;
   // Réseau local : l'en-tête Host doit être une adresse IP (les invités se connectent toujours par adresse) ;
   // une page web qui ferait pointer un nom de domaine sur l'hôte (DNS rebinding) est refusée. Flux iroh : pas
   // de navigateur possible, pas de vérification.
@@ -681,6 +702,12 @@ function createCollabHost(o) {
       return H.json(res, 400, { error: 'request' });
     }
     const route = url.pathname.startsWith(PREFIX) ? url.pathname.slice(PREFIX.length) : '';
+    // Point d'accès Internet d'un code remplacé : seulement les reconnexions (jeton), plus de nouvelle
+    // demande (ni bonjour, ni indice, ni preuve) avec l'ancien code.
+    if (staleRv(cur, req.socket) && route !== 'resume') {
+      req.resume();
+      return H.json(res, 410, { error: 'gone' });
+    }
     const run = (fn) =>
       fn(cur, req, res).catch((e) => {
         diag('collab', 'requête', route, e && e.message);
@@ -790,9 +817,17 @@ function createCollabHost(o) {
       members: new Map(),
       removed: new Map(), // id retiré par l'hôte → clés de son jeton : la reconnexion lui est refusée
       removedWho: new Set(), // « adresse|appareil » retirés : une nouvelle demande est signalée
+      removedSrc: new Set(), // provenances (adresse IP) retirées : idem, sans dépendre du nom choisi par l'invité
       waits: new Map(), // provenance → fin de l'attente après un code faux
-      rv: [], // points d'accès Internet (un par code ; les anciens restent pour les reconnexions)
+      // Points d'accès Internet, un par code : { rv }. Celui du code en cours (rvCur) accepte tout ; ceux des
+      // codes remplacés ne servent qu'aux reconnexions des personnes venues par eux, et sont fermés dès qu'il
+      // n'en reste plus (pruneRv).
+      rv: [],
+      rvCur: null,
       internet: false,
+      codeTimer: null,
+      codeExpiresAt: 0,
+      renewing: Promise.resolve(),
     };
     try {
       const udp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -815,6 +850,7 @@ function createCollabHost(o) {
     }
     s = cur;
     diag('collab', 'session ouverte', cur.port);
+    armCode(cur);
     await openInternet(cur);
     return info();
   }
@@ -824,44 +860,98 @@ function createCollabHost(o) {
     const net = o.internet;
     if (!net || !net.available()) {
       cur.internet = false;
+      pruneRv(cur);
       return;
     }
     const code = cur.code;
+    const tag = { rv: null };
+    cur.rvCur = tag; // dès maintenant : un invité peut arriver avant la fin de l'ouverture
     try {
       const rv = await net.host(code, (sock) => {
-        if (s === cur) cur.server.emit('connection', sock);
-        else sock.destroy();
+        if (s !== cur) return void sock.destroy();
+        sock.mgRv = tag; // ce flux vient par le point d'accès de ce code (voir staleRv)
+        cur.server.emit('connection', sock);
       });
       if (s !== cur) return void rv.close();
-      cur.rv.push(rv);
-      // Le code précédent reste joignable (reconnexion de ceux venus avec lui) ; les plus anciens non.
-      while (cur.rv.length > 2) void cur.rv.shift().close();
+      tag.rv = rv;
+      cur.rv.push(tag);
+      // Les points d'accès des codes remplacés : fermés, sauf pour qui est venu par eux (reconnexion).
+      pruneRv(cur);
       cur.internet = cur.code === code;
       diag('collab', 'internet : point d’accès ouvert');
     } catch (e) {
       cur.internet = false;
+      if (cur.rvCur === tag) cur.rvCur = null;
+      pruneRv(cur);
       diag('collab', 'internet indisponible', e && e.message);
     }
+  }
+
+  /**
+   * Ferme les points d'accès Internet des codes remplacés par lesquels plus personne n'est venu (présent,
+   * absent dont la place est gardée, ou demande en cours) ; celui du code en cours reste.
+   */
+  function pruneRv(cur) {
+    if (s !== cur) return;
+    const used = new Set([cur.rvCur]);
+    for (const m of cur.members.values()) used.add(m.rv);
+    for (const r of cur.requests.values()) used.add(r.rv);
+    for (const t of cur.rv.filter((x) => !used.has(x))) {
+      cur.rv.splice(cur.rv.indexOf(t), 1);
+      void t.rv.close();
+      diag('collab', 'internet : point d’accès d’un ancien code fermé');
+    }
+  }
+
+  /** Échéance du code en cours : il sera remplacé automatiquement. */
+  function armCode(cur) {
+    clearTimeout(cur.codeTimer);
+    cur.codeExpiresAt = Date.now() + codeTtl;
+    cur.codeTimer = setTimeout(() => void renew(cur, 'expired').catch((e) => diag('collab', 'nouveau code', e && e.message)), codeTtl);
+    cur.codeTimer.unref?.();
+  }
+
+  const codeInfo = (cur) => ({ code: cur.codeState === 'open' ? cur.code : null, codeState: cur.codeState, internet: !!cur.internet, codeExpiresAt: cur.codeState === 'open' ? cur.codeExpiresAt : null });
+
+  /**
+   * Remplace le code ; les personnes présentes restent, les demandes déjà prouvées aussi. `why` :
+   * 'manual' (l'hôte : essais remis à zéro, code rouvert après « Trop d'essais »), 'expired' (échéance) ou
+   * 'removed' (quelqu'un a été retiré) : ces deux-là ne rouvrent pas un code fermé et gardent le compte des
+   * essais faux (sinon, 10 minutes d'attente rendraient 5 essais de plus). Un remplacement à la fois.
+   */
+  function renew(cur, why) {
+    const run = async () => {
+      if (s !== cur || (why !== 'manual' && cur.codeState !== 'open')) return;
+      const { code, salt, keys } = await newKeys(cur);
+      if (s !== cur || (why !== 'manual' && cur.codeState !== 'open')) return;
+      // Les jetons de reconnexion restent liés à l'identité de la session (rid, rsalt), qui ne change pas.
+      cur.code = code;
+      cur.salt = salt;
+      cur.keys = keys;
+      cur.id = crypto.randomBytes(12);
+      if (why === 'manual') {
+        cur.tries = 0;
+        cur.waits.clear();
+      }
+      cur.freeN = null;
+      cur.codeState = 'open';
+      cur.handshakes.clear();
+      cur.internet = false;
+      cur.rvCur = null; // l'ancien point d'accès ne prend plus de nouvelle demande dès maintenant
+      armCode(cur);
+      diag('collab', 'nouveau code', why);
+      await openInternet(cur);
+      if (s === cur) o.emit({ type: 'code', reason: why, ...codeInfo(cur) });
+    };
+    cur.renewing = cur.renewing.catch(() => {}).then(run);
+    return cur.renewing;
   }
 
   /** Nouveau code (après « Trop d’essais », ou à la demande) : les personnes présentes restent. */
   async function newCode() {
     const cur = s;
     if (!cur) return info();
-    const { code, salt, keys } = await newKeys(cur);
-    if (s !== cur) return info();
-    // Les jetons de reconnexion restent liés à l'identité de la session (rid, rsalt), qui ne change pas.
-    cur.code = code;
-    cur.salt = salt;
-    cur.keys = keys;
-    cur.id = crypto.randomBytes(12);
-    cur.tries = 0;
-    cur.freeN = null;
-    cur.codeState = 'open';
-    cur.handshakes.clear();
-    cur.waits.clear();
-    cur.internet = false;
-    await openInternet(cur);
+    await renew(cur, 'manual');
     return info();
   }
 
@@ -869,11 +959,9 @@ function createCollabHost(o) {
     if (!s) return { open: false };
     return {
       open: true,
-      code: s.codeState === 'open' ? s.code : null,
-      codeState: s.codeState,
+      ...codeInfo(s),
       port: s.port,
       discovery: !!s.udp,
-      internet: !!s.internet,
       maxPeople: s.max,
       perm: s.perm,
       addresses: lanAddresses().map((a) => `${a.address}:${s.port}`),
@@ -921,6 +1009,7 @@ function createCollabHost(o) {
     cur.members.delete(m.id);
     cur.removed.set(m.id, m.tk);
     cur.removedWho.add(`${m.address}|${m.device}`);
+    if (removedKey(m.source)) cur.removedSrc.add(removedKey(m.source));
     clearTimeout(m.awayTimer);
     m.resume = null;
     const link = m.link;
@@ -928,6 +1017,9 @@ function createCollabHost(o) {
     if (link) link.end({ t: 'bye', reason: 'removed' });
     diag('collab', 'invité retiré', m.id);
     pushMembers(cur);
+    pruneRv(cur);
+    // Le code qu'il connaît ne sert plus : nouveau code (les autres présents ne sont pas concernés).
+    void renew(cur, 'removed').catch((e) => diag('collab', 'nouveau code', e && e.message));
     return true;
   }
 
@@ -970,6 +1062,7 @@ function createCollabHost(o) {
 
   function close(cur, reason) {
     if (s === cur) s = null;
+    clearTimeout(cur.codeTimer);
     for (const r of [...cur.requests.values()]) closeRequest(cur, r, 'closed');
     for (const m of cur.members.values()) {
       clearTimeout(m.awayTimer);
@@ -990,7 +1083,8 @@ function createCollabHost(o) {
     } catch {
       /* déjà fermée */
     }
-    for (const rv of cur.rv.splice(0)) void rv.close();
+    cur.rvCur = null;
+    for (const t of cur.rv.splice(0)) void t.rv.close();
   }
 
   function stop(reason = 'closed') {

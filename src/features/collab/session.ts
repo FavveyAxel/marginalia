@@ -274,7 +274,7 @@ export async function startHost(workspaceId: string, profile: CollabProfile, max
     for (const [id, meta] of await rememberedAdopted(shareId)) if (useStore.getState().books.some((b) => b.id === id)) s.records.adopted.set(id, meta);
     s.records.start();
     plugCursors(s);
-    useCollab.setState({ phase: 'live', role: 'host', me: 'h', workspaceId, shareId, title: ws.name, members: info.members ?? [], requests: [], code: info.code ?? null, codeState: info.codeState ?? 'open', addresses: info.addresses ?? [], internet: !!info.internet, maxPeople: info.maxPeople ?? maxPeople, perm: info.perm ?? perm });
+    useCollab.setState({ phase: 'live', role: 'host', me: 'h', workspaceId, shareId, title: ws.name, members: info.members ?? [], requests: [], code: info.code ?? null, codeState: info.codeState ?? 'open', codeExpiresAt: info.codeExpiresAt ?? null, addresses: info.addresses ?? [], internet: !!info.internet, maxPeople: info.maxPeople ?? maxPeople, perm: info.perm ?? perm });
   } catch (e) {
     if (S === s) S = null;
     useCollab.setState({ phase: 'idle', role: null, workspaceId: null, error: errorMessage(e) });
@@ -315,7 +315,7 @@ export async function setMaxPeople(n: number) {
 export async function newCode() {
   await applyInternet();
   const info = await net().hostNewCode();
-  useCollab.setState({ code: info.code ?? null, codeState: info.codeState ?? 'open', internet: !!info.internet });
+  useCollab.setState({ code: info.code ?? null, codeState: info.codeState ?? 'open', codeExpiresAt: info.codeExpiresAt ?? null, internet: !!info.internet });
 }
 
 /** Hôte : l'état initial demandé par un invité. */
@@ -1064,7 +1064,10 @@ async function onEvent(e: CollabEvent) {
         else if (was && was.state === 'live' && m.state === 'away') toast(`${m.name} a perdu la connexion : sa place est gardée`, 'info');
       }
     } else if (e.type === 'code-closed') {
-      useCollab.setState({ codeState: 'tries', code: null });
+      useCollab.setState({ codeState: 'tries', code: null, codeExpiresAt: null });
+    } else if (e.type === 'code') {
+      // Code remplacé (échéance, ou quelqu'un a été retiré) : le nouveau s'affiche.
+      useCollab.setState({ code: e.code ?? null, codeState: e.codeState ?? 'open', codeExpiresAt: e.codeExpiresAt ?? null, internet: !!e.internet });
     } else if (e.type === 'stopped' && e.reason !== 'closed') {
       endLocal('stopped');
     }
@@ -1117,7 +1120,7 @@ function endLocal(_reason: string) {
   // Invité : garder l'espace reçu, ou non (il n'avait peut-être besoin de travailler ensemble qu'une fois).
   const ws = s.role === 'guest' && s.ready && s.workspaceId ? useStore.getState().workspaces.find((w) => w.id === s.workspaceId) : undefined;
   const afterSession = ws && s.before ? { workspaceId: ws.id, name: ws.name, hostName: s.hostName, targets: sessionTargets(ws.id, s.shareId, s.before) } : null;
-  useCollab.setState({ afterSession, role: null, phase: 'idle', workspaceId: null, shareId: null, me: null, members: [], requests: [], code: null, progress: null, rooms: {}, maxPeople: 6, perm: ALL_PERMS });
+  useCollab.setState({ afterSession, role: null, phase: 'idle', workspaceId: null, shareId: null, me: null, members: [], requests: [], code: null, progress: null, rooms: {}, maxPeople: 6, perm: ALL_PERMS, codeExpiresAt: null });
 }
 
 /** « Arrêter le partage » (hôte : pour tous, après le dernier enregistrement de chacun) ou « Quitter » (invité). */

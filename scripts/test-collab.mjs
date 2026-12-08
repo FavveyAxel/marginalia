@@ -192,6 +192,8 @@ try {
   const code = await A.page.getAttribute('[data-testid="collab-code"]', 'data-code');
   const codeText = (await A.page.textContent('[data-testid="collab-code"]')).trim();
   ok(/^\d{6}$/.test(code) && codeText === `${code.slice(0, 3)}-${code.slice(3)}`, 'Léa : code affiché d’un bloc « 735-700 »', codeText);
+  const expiry = (await A.page.textContent('[data-testid="collab-code-expiry"]')).replace(/\s+/g, ' ');
+  ok(/Valable jusqu’à \d\d:\d\d, puis remplacé automatiquement/.test(expiry), 'Léa : validité du code affichée (remplacé automatiquement)', expiry);
   await shotBoth(A.page, '[data-testid="collab-dialog"]', '02-hote-code');
 
   // ── Marc rejoint par une adresse saisie (relais d'écoute) ──

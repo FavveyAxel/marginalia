@@ -276,6 +276,8 @@ export interface CollabHostInfo {
   /** null : code fermé après trop d'essais (nouveau code possible). */
   code?: string | null;
   codeState?: 'open' | 'tries';
+  /** Fin de validité du code (il est alors remplacé automatiquement), ou null s'il est fermé. */
+  codeExpiresAt?: number | null;
   port?: number;
   discovery?: boolean;
   /** Joignable aussi par Internet (le code suffit). */
@@ -293,6 +295,7 @@ export type CollabEvent =
   | { side: 'host'; type: 'request-closed'; reqId: string; reason: string }
   | { side: 'host'; type: 'attempt'; ok: false; remaining: number }
   | { side: 'host'; type: 'code-closed'; reason: 'tries' }
+  | { side: 'host'; type: 'code'; reason: 'manual' | 'expired' | 'removed'; code: string | null; codeState: 'open' | 'tries'; internet: boolean; codeExpiresAt: number | null }
   | { side: 'host' | 'guest'; type: 'members'; members: CollabMember[]; max?: number; perm?: { notes: boolean; drafts: boolean; maps: boolean; organize: boolean } }
   | { side: 'host' | 'guest'; type: 'message'; from: string; bytes: Uint8Array }
   | { side: 'host'; type: 'stopped'; reason: string }

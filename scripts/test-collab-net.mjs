@@ -189,6 +189,9 @@ const zoe = more[1];
 const zoeId = host.info().members.find((m) => m.name === 'Zoé').id;
 const nBefore = host.info().members.length;
 ok(host.remove(zoeId) === true, 'hôte : retirer Zoé');
+// Le code qu'elle connaît ne sert plus : un nouveau code le remplace (les présents restent).
+ok(await until(() => host.info().code && host.info().code !== codes[codes.length - 1]), 'retirer Zoé : nouveau code', host.info().code);
+codes.push(host.info().code);
 await until(() => zoe.ev.some((e) => e.type === 'link' && e.state === 'closed'));
 ok(zoe.ev.some((e) => e.type === 'link' && e.state === 'closed' && e.reason === 'removed'), 'Zoé : la session se ferme avec « removed »', zoe.ev.filter((e) => e.type === 'link'));
 ok(host.info().members.length === nBefore - 1 && !host.info().members.some((m) => m.name === 'Zoé'), 'sa place est libérée');

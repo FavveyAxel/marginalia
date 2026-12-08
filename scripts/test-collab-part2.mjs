@@ -171,9 +171,11 @@ export async function run(ctx, h) {
     headless.push(x);
     return x;
   };
+  // Le code affiché chez Léa à cet instant (il est remplacé toutes les 10 minutes, et quand elle retire quelqu'un).
+  const liveCode = () => st(A.page, () => window.__collab.state.getState().code);
   // Refus.
   const refused = mk('Refusé');
-  const fr = await refused.g.find(code, { profile: { name: 'Refusé', color: '#be123c' } });
+  const fr = await refused.g.find(await liveCode(), { profile: { name: 'Refusé', color: '#be123c' } });
   const pr = refused.g.join(fr.ticket).then(() => null, (e) => e);
   await A.page.waitForSelector('[data-testid="collab-asks"] [data-testid="collab-request"]', { timeout: 20000 });
   await A.page.click('[data-testid="collab-asks"] [data-testid="collab-reject"]');
@@ -182,7 +184,7 @@ export async function run(ctx, h) {
   // Trois de plus : 6 personnes.
   for (const n of ['Paul', 'Zoé', 'Noé']) {
     const x = mk(n);
-    const f = await x.g.find(code, { profile: { name: n, color: '#7e22ce' } });
+    const f = await x.g.find(await liveCode(), { profile: { name: n, color: '#7e22ce' } });
     const p = x.g.join(f.ticket);
     await A.page.waitForSelector('[data-testid="collab-asks"] [data-testid="collab-request"]', { timeout: 20000 });
     await A.page.click('[data-testid="collab-asks"] [data-testid="collab-accept"]');
@@ -192,7 +194,7 @@ export async function run(ctx, h) {
   ok(six, 'six personnes (hôte compris)');
   ok(await until(B.page, () => document.querySelector('[data-testid="ws-collab-badge"]')?.textContent.trim() === '6', null, 10000), 'encadré chez Marc : « 6 »');
   const seventh = mk('Septième');
-  const e7 = await seventh.g.find(code, { profile: { name: 'Septième', color: '#0f766e' } }).then(() => null, (e) => e);
+  const e7 = await seventh.g.find(await liveCode(), { profile: { name: 'Septième', color: '#0f766e' } }).then(() => null, (e) => e);
   ok(e7 && /complet \(6 personnes au plus\)/.test(e7.message), '7e personne refusée : « Cet espace est complet (6 personnes au plus)… »', e7 && e7.message);
   // Léa retire Zoé depuis sa fenêtre : clic sur la place, confirmation sur place.
   const zoe = headless.find((x) => x.name === 'Zoé');
@@ -204,6 +206,7 @@ export async function run(ctx, h) {
   const conf = (await A.page.textContent('[data-testid="collab-remove-confirm"]')).replace(/\s+/g, ' ');
   ok(/Retirer Zoé de la session \?/.test(conf) && /reste sur son ordinateur/.test(conf), 'confirmation : « Retirer Zoé de la session ? »', conf);
   await shotBoth(A.page, '[data-testid="collab-dialog"]', '11-retirer-confirmation');
+  const codeBeforeRemove = await liveCode();
   await A.page.click('[data-testid="collab-remove-go"]');
   ok(await until(A.page, () => window.__collab.state.getState().members.length === 5 && !window.__collab.state.getState().members.some((m) => m.name === 'Zoé'), null, 10000), 'Zoé retirée : 5 personnes');
   await wait(300);
@@ -211,8 +214,14 @@ export async function run(ctx, h) {
   ok(await until(B.page, () => document.querySelector('[data-testid="ws-collab-badge"]')?.textContent.trim() === '5', null, 10000), 'encadré chez Marc : « 5 »');
   const tA = await st(A.page, () => [...document.querySelectorAll('.toast')].map((t) => t.textContent).join(' | '));
   ok(/Zoé ne fait plus partie de la session/.test(tA), 'Léa : « Zoé ne fait plus partie de la session »', tA.slice(0, 200));
-  // Elle redemande : Léa voit qu'elle a été retirée tout à l'heure, et refuse.
-  const fz = await zoe.g.find(code, { profile: { name: 'Zoé', color: '#7e22ce' } });
+  // Le code que Zoé connaissait est remplacé : le nouveau s'affiche chez Léa.
+  const codeAfter = (await until(A.page, (c) => { const x = window.__collab.state.getState().code; return x && x !== c; }, codeBeforeRemove, 15000)) ? await liveCode() : null;
+  ok(codeAfter && codeAfter !== codeBeforeRemove && (await A.page.getAttribute('[data-testid="collab-code"]', 'data-code')) === codeAfter, 'Zoé retirée : nouveau code affiché chez Léa', [codeBeforeRemove, codeAfter]);
+  const eOld = await zoe.g.find(codeBeforeRemove, { profile: { name: 'Zoé', color: '#7e22ce' } }).then(() => null, (e) => e);
+  ok(eOld && /Aucune session trouvée|Code incorrect/.test(eOld.message), 'l’ancien code ne mène plus à la session', eOld && eOld.message);
+  await wait(10500); // attente imposée après un code introuvable
+  // Elle redemande avec le nouveau code : Léa voit qu'elle a été retirée tout à l'heure, et refuse.
+  const fz = await zoe.g.find(codeAfter, { profile: { name: 'Zoé', color: '#7e22ce' } });
   const pz = zoe.g.join(fz.ticket).then(() => null, (e) => e);
   await A.page.waitForSelector('[data-testid="collab-dialog"] [data-testid="collab-request-removed"]', { timeout: 20000 });
   await shotBoth(A.page, '[data-testid="collab-dialog"]', '12-demande-apres-retrait');

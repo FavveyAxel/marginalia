@@ -461,6 +461,11 @@ function CollabPanel({ workspaceId, onClose }: { workspaceId: string; onClose: (
         {c.codeState === 'open' && c.code ? (
           <>
             <BigCode code={c.code} testid="collab-code" copy />
+            {c.codeExpiresAt && (
+              <p className="sh-small center" data-testid="collab-code-expiry">
+                Valable jusqu’à {new Date(c.codeExpiresAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}, puis remplacé automatiquement. Les présents restent.
+              </p>
+            )}
             {c.internet && (
               <p className="sh-small center cl-anywhere" data-testid="collab-internet">
                 Même sans être sur le même Wi-Fi : le code suffit, d’où que l’on soit.

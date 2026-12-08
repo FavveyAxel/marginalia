@@ -48,6 +48,8 @@ export interface CollabState {
   requests: CollabRequest[];
   code: string | null;
   codeState: 'open' | 'tries';
+  /** Hôte : fin de validité du code affiché (il est alors remplacé automatiquement), ou null. */
+  codeExpiresAt: number | null;
   addresses: string[];
   /** Hôte : joignable aussi par Internet (le code suffit). */
   internet: boolean;
@@ -108,6 +110,7 @@ export const useCollab = create<CollabState>(() => ({
   requests: [],
   code: null,
   codeState: 'open',
+  codeExpiresAt: null,
   addresses: [],
   internet: false,
   maxPeople: 6,

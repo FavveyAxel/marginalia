@@ -96,12 +96,29 @@ export type Chunk =
   | { kind: 'same'; blocks: Block[] }
   | { kind: 'conflict'; base: string[]; mine: Block[]; theirs: Block[] };
 
-/** Correspondances base → autre (indices des éléments communs, dans l'ordre). */
+// ── Plafonds (écrit reçu d'un pair) ──
+// diffArrays (Myers) coûte de l'ordre de (n + m) × d (d : nombre de différences) et l'alignement d'un
+// passage en conflit n × m comparaisons de paragraphes : deux versions de 2 000 paragraphes entièrement
+// différentes coûtaient 23 s. Au-delà des plafonds, la fusion reste juste mais plus grossière : pas de
+// correspondance trouvée, le passage entier est proposé en conflit (« Garder la mienne / la leur /
+// les deux »). Les écrits ordinaires (quelques centaines de paragraphes, quelques dizaines de
+// retouches de chaque côté) restent très en dessous : le résultat ne change pas.
+/** Travail de diffArrays : (n + m) × différences admises. */
+const DIFF_BUDGET = 20_000_000;
+/** Paires de paragraphes comparées pour aligner un passage en conflit. */
+const MAX_ALIGN_CELLS = 1_000_000;
+
+/** diffArrays, ou null si les deux listes diffèrent trop (au-delà de DIFF_BUDGET). */
+function diffOrNull(a: string[], b: string[]) {
+  return diffArrays(a, b, { maxEditLength: Math.floor(DIFF_BUDGET / Math.max(1, a.length + b.length)) }) ?? null;
+}
+
+/** Correspondances base → autre (indices des éléments communs, dans l'ordre ; aucune si trop différents). */
 function matches(base: string[], other: string[]): Map<number, number> {
   const out = new Map<number, number>();
   let i = 0;
   let j = 0;
-  for (const part of diffArrays(base, other)) {
+  for (const part of diffOrNull(base, other) ?? []) {
     const n = part.count ?? part.value.length;
     if (part.added) j += n;
     else if (part.removed) i += n;
@@ -127,7 +144,7 @@ export function merge3(base: string[] | null, mine: Block[], theirs: Block[]): C
   if (!B) {
     // Base inconnue : ce que les deux ont en commun.
     B = [];
-    for (const part of diffArrays(M, T)) if (!part.added && !part.removed) B.push(...part.value);
+    for (const part of diffOrNull(M, T) ?? []) if (!part.added && !part.removed) B.push(...part.value);
   }
   const bm = matches(B, M);
   const bt = matches(B, T);
@@ -173,28 +190,37 @@ export function merge3(base: string[] | null, mine: Block[], theirs: Block[]): C
   }, []);
 }
 
-/** Ressemblance de deux paragraphes (0 à 1) : mots en commun. */
-function sim(a: string, b: string): number {
-  if (a === b) return 1;
-  const wa = a.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  const wb = b.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  if (!wa.length || !wb.length) return 0;
-  const count = new Map<string, number>();
-  for (const w of wa) count.set(w, (count.get(w) ?? 0) + 1);
-  let common = 0;
-  for (const w of wb) {
-    const n = count.get(w) ?? 0;
-    if (n > 0) {
-      common++;
-      count.set(w, n - 1);
-    }
-  }
-  return (2 * common) / (wa.length + wb.length);
+/** Mots d'un paragraphe (nombre d'occurrences de chacun, total), découpés une seule fois. */
+interface Words {
+  text: string;
+  count: Map<string, number>;
+  total: number;
 }
-/** Alignement (ordre gardé) qui maximise la ressemblance des paires ; paires à 0,5 au moins. */
-function align(a: string[], b: string[]): Map<number, number> {
-  const n = a.length;
-  const m = b.length;
+function wordsOf(text: string): Words {
+  const count = new Map<string, number>();
+  const ws = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  for (const w of ws) count.set(w, (count.get(w) ?? 0) + 1);
+  return { text, count, total: ws.length };
+}
+/** Ressemblance de deux paragraphes (0 à 1) : mots en commun (comptés avec leurs répétitions). */
+function sim(a: Words, b: Words): number {
+  if (a.text === b.text) return 1;
+  if (!a.total || !b.total) return 0;
+  const [small, large] = a.count.size <= b.count.size ? [a.count, b.count] : [b.count, a.count];
+  let common = 0;
+  for (const [w, n] of small) common += Math.min(n, large.get(w) ?? 0);
+  return (2 * common) / (a.total + b.total);
+}
+/**
+ * Alignement (ordre gardé) qui maximise la ressemblance des paires ; paires à 0,5 au moins. Passage
+ * trop grand (plus de MAX_ALIGN_CELLS paires) : aucune paire, il reste un seul conflit.
+ */
+function align(a0: string[], b0: string[]): Map<number, number> {
+  const n = a0.length;
+  const m = b0.length;
+  if (n * m > MAX_ALIGN_CELLS) return new Map();
+  const a = a0.map(wordsOf);
+  const b = b0.map(wordsOf);
   const S: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
   for (let i = n - 1; i >= 0; i--)
     for (let j = m - 1; j >= 0; j--) {

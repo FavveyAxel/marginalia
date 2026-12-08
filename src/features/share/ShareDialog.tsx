@@ -1,6 +1,6 @@
 // Fenêtre « Partager » : ce qui part (résumé), les livres joints ou non, puis deux façons de le donner à
-// une autre Marginalia : un fichier « .marginalia » à enregistrer, ou un envoi direct par le Wi-Fi (code à
-// 6 chiffres valable deux minutes, sur le même Wi-Fi ou par Internet en pair à pair, chiffré de bout en bout). Partager = donner une copie : aucun lien ensuite.
+// une autre Marginalia : un fichier « .marginalia » à enregistrer, ou un envoi direct par le Wi-Fi (code de
+// 12 caractères valable deux minutes, sur le même Wi-Fi ou par Internet en pair à pair, chiffré de bout en bout). Partager = donner une copie : aucun lien ensuite.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { BookOpen, Check, Clock, Hash, Laptop, Lock, ShieldAlert, Upload, WifiOff, X } from 'lucide-react';
@@ -8,6 +8,7 @@ import { host } from '../../lib/platform';
 import { buildSharePackage, describeCounts, inspectSharePackage, SHARE_EXTENSION, type ShareSelection, type ShareSummary } from './sharePackage';
 import { applyP2p, errorMessage, fileNameFor, fmtSize, shareNetAvailable, useP2pOk, type WireMeta } from './shareUi';
 import { BigCode, Bridge, ContentChips, FileArt, Steps, Trouble } from './shareVisuals';
+import { groupCode, OLD_PEER_HOST_MESSAGE } from '../../lib/shareCode';
 import '../inbox/inbox.css';
 import './share.css';
 
@@ -97,6 +98,7 @@ export function ShareDialog({ selection, onClose }: { selection: ShareSelection;
         if (!w) return w;
         if (e.type === 'request' && (w.step === 'waiting' || w.step === 'request')) return { step: 'request', code: w.code, expiresAt: w.expiresAt, device: e.device, addresses: w.addresses };
         if (e.type === 'code-expired' && w.step === 'request') return { ...w, codeClosed: true };
+        if (e.type === 'old-peer' && w.step === 'waiting') return { ...w, note: OLD_PEER_HOST_MESSAGE };
         if (e.type === 'request-closed' && w.step === 'request') return { step: 'waiting', code: w.code, expiresAt: w.expiresAt, addresses: w.addresses, discovery: true, note: 'La demande est restée sans réponse et s’est fermée. Le code reste valable : le destinataire peut le saisir de nouveau.' };
         if (e.type === 'attempt' && w.step === 'waiting') return { ...w, note: `Quelqu’un a essayé un mauvais code${e.remaining > 0 ? ` (encore ${e.remaining} essai${e.remaining > 1 ? 's' : ''} avant la fermeture)` : ''}.` };
         if (e.type === 'progress' && (w.step === 'sending' || w.step === 'request')) return { step: 'sending', device: w.device, done: e.done, total: e.total };
@@ -375,7 +377,7 @@ function WifiBody({ wifi, mmss, left, title, p2p, onAnswer, onRetry, onNewCode }
             items={[
               { icon: <Upload size={18} />, label: 'Importer' },
               { icon: <Laptop size={18} />, label: 'Depuis un autre Marginalia' },
-              { icon: <Hash size={18} />, label: <>Saisir <strong>{wifi.code.slice(0, 3)}-{wifi.code.slice(3)}</strong></> },
+              { icon: <Hash size={18} />, label: <>Saisir <strong>{groupCode(wifi.code)}</strong></> },
             ]}
           />
           <span className="sr-only" aria-live="polite" data-testid="share-status">En attente…</span>

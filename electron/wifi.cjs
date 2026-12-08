@@ -96,6 +96,87 @@ function trackConnections(server, { perAddress = 24, total = 96 } = {}) {
   return sockets;
 }
 
+/**
+ * Comme trackConnections, avec des places équitables, pour les serveurs à code (envoi d'une copie,
+ * travail à plusieurs : share-net.cjs, collab-net.cjs).
+ *  - Connexions « avant l'accès » (bonjour, ouverture, preuve, en-têtes d'une demande de canal) :
+ *    `perAddress` par provenance (adresse IP, ou identifiant iroh) et `preTotal` en tout.
+ *  - Connexions authentifiées (canal de travail à plusieurs, transfert d'une copie : l'appelant les
+ *    déclare par sockets.grant(sock) une fois la preuve vérifiée) : hors de ces bornes, jamais évincées.
+ *  - `total` : plafond de toutes les connexions (descripteurs de fichiers).
+ * Une connexion de moins de `keepMs` n'est jamais évincée : une requête légitime aboutit en quelques
+ * millisecondes (quelques secondes par Internet). Provenance pleine : la nouvelle connexion prend la place
+ * de la plus ancienne de la même provenance si elle a passé `keepMs`, sinon elle est refusée. Places
+ * d'avant l'accès toutes prises : la nouvelle connexion prend la place de la plus ancienne (passé `keepMs`)
+ * de la provenance qui en a le plus, si celle-ci en a strictement plus qu'elle ; sinon elle est refusée.
+ * Une inondation (connexions muettes renouvelées toutes les 20 s, par vagues) depuis quelques adresses ne
+ * prend donc que ses propres places : un nouvel appareil passe toujours. Plusieurs appareils derrière une
+ * même adresse (box, NAT) ont `perAddress` places à eux tous.
+ * Renvoie l'ensemble des connexions ouvertes, avec grant(sock) et stats().
+ */
+function guardConnections(server, { perAddress = 16, preTotal = 64, total = 256, keepMs = 3000 } = {}) {
+  const sockets = new Set();
+  const info = new Map(); // connexion → { a, at, granted }
+  const pre = new Map(); // provenance → connexions d'avant l'accès
+  let preCount = 0;
+  const unPre = (sock, i) => {
+    const set = pre.get(i.a);
+    if (set && set.delete(sock)) {
+      preCount--;
+      if (!set.size) pre.delete(i.a);
+    }
+  };
+  const drop = (sock) => {
+    const i = info.get(sock);
+    if (!i) return;
+    info.delete(sock);
+    sockets.delete(sock);
+    if (!i.granted) unPre(sock, i);
+  };
+  /** Connexion d'avant l'accès la plus ancienne de la provenance, si elle peut céder sa place. */
+  const oldestOf = (a, now) => {
+    let best = null;
+    for (const s of pre.get(a) || []) {
+      const at = info.get(s).at;
+      if (now - at >= keepMs && (!best || at < info.get(best).at)) best = s;
+    }
+    return best;
+  };
+  server.on('connection', (sock) => {
+    // Flux iroh (Internet, pair à pair) : compté par pair distant, il n'a pas d'adresse IP.
+    const a = sock.mgInternet ? `iroh:${sock.mgInternet}` : String(sock.remoteAddress || '');
+    const now = Date.now();
+    const mine = pre.get(a)?.size || 0;
+    let victim = null;
+    if (mine >= perAddress) victim = oldestOf(a, now);
+    else if (preCount >= preTotal) {
+      const hogs = [...pre].filter(([, set]) => set.size > mine).sort((p, q) => q[1].size - p[1].size);
+      for (const [h] of hogs) if ((victim = oldestOf(h, now))) break;
+    }
+    if ((mine >= perAddress || preCount >= preTotal) && !victim) return void sock.destroy();
+    if (!victim && sockets.size >= total) return void sock.destroy();
+    if (victim) {
+      drop(victim);
+      victim.destroy();
+    }
+    sockets.add(sock);
+    info.set(sock, { a, at: now, granted: false });
+    if (!pre.has(a)) pre.set(a, new Set());
+    pre.get(a).add(sock);
+    preCount++;
+    sock.on('close', () => drop(sock));
+  });
+  /** Connexion authentifiée (preuve vérifiée) : elle quitte les places d'avant l'accès. */
+  sockets.grant = (sock) => {
+    const i = info.get(sock);
+    if (!i || i.granted) return;
+    i.granted = true;
+    unPre(sock, i);
+  };
+  sockets.stats = () => ({ total: sockets.size, pre: preCount, sources: pre.size });
+  return sockets;
+}
+
 // Interfaces virtuelles (machines virtuelles, conteneurs, VPN, AirDrop) : jamais proposées.
 const VIRTUAL_IFACE = /^(vEthernet|VirtualBox|VMware|vmnet|vboxnet|docker|br-|veth|virbr|utun|tun|tap|awdl|llw|bridge|ham|zt|tailscale|wg)/i;
 // Interfaces habituelles du Wi-Fi ou de l'Ethernet : proposées en premier.
@@ -774,4 +855,4 @@ function createSender(o) {
   return { start, stop, info, isOpen: () => !!s };
 }
 
-module.exports = { createReceiver, createSender, isLocalAddress, hostHeaderOk, trackConnections, lanAddresses, cleanName, ACCEPT_EXT };
+module.exports = { createReceiver, createSender, isLocalAddress, hostHeaderOk, trackConnections, guardConnections, lanAddresses, cleanName, ACCEPT_EXT };

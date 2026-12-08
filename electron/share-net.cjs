@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────
-// Partage entre deux Marginalia par le réseau local, avec un code à 6 chiffres.
+// Partage entre deux Marginalia par le réseau local, avec un code de 12 caractères (« ABCD-EFGH-JKMN »).
 //
 // L'ordinateur qui envoie ouvre une session (serveur HTTP sur le port 47802, ou un port libre ;
 // réponse à la découverte UDP sur le port 47803) et affiche un code. Celui qui reçoit saisit le code :
@@ -11,32 +11,42 @@
 // Réseau local d'abord : seules les adresses du réseau local (privées, lien local, boucle locale ;
 // isLocalAddress de wifi.cjs) sont contactées ou acceptées en TCP. Par Internet (réglage, activé par
 // défaut) : le même protocole passe par des flux iroh pair à pair (collab-iroh.cjs, usage « share ») ;
-// l'envoi est retrouvé grâce au code, sans serveur à nous. Le code ne vaut que deux minutes.
+// l'envoi est retrouvé grâce au même code, sans serveur à nous. Le code ne vaut que deux minutes.
 // Ces connexions partent du processus principal (Node), pas du rendu : le blocage des requêtes
 // sortantes du rendu (session.webRequest, main.cjs) reste entier.
 //
-// Protocole (version 1) :
-//  1. Découverte. Le destinataire diffuse { mg: 'share?', v: 1 } (UDP 47803) sur l'adresse de diffusion
+// Le code (version 2 du protocole) : 12 signes tirés au hasard (crypto.randomInt) dans un alphabet de
+// 31 signes sans confusion possible (chiffres 2 à 9, lettres sauf I, L et O : ni 0/O, ni 1/I/l), soit
+// 31^12 ≈ 2^59,4 possibilités. Affiché en trois groupes de 4 ; saisi sans tenir compte de la casse, avec
+// ou sans tirets ni espaces (parseCode). Le même code sert sur le réseau local et par Internet.
+// Pourquoi si long : tout ce qui entre dans la preuve passe en clair sur le réseau local ; une poignée de
+// main captée (simple écoute du Wi-Fi) permet donc d'éprouver des codes hors ligne, à un scrypt par
+// essai. Avec l'ancien code à 6 chiffres (10^6 possibilités, protocole v1), c'était une affaire
+// d'heures ; avec 2^59,4 possibilités à ≈ 0,3 s de scrypt par essai, des milliards d'années-cœur, pour
+// un code qui expire en deux minutes. Les primitives n'ont pas changé (scrypt, HKDF, X25519, AES-GCM).
+// Le protocole v1 (routes /mg-share/v1/, découverte v: 1) n'existe plus : aucun code à 6 chiffres n'est
+// accepté, aucun retour à l'ancien protocole n'est possible. Un ancien Marginalia qui cherche sur le
+// réseau est seulement signalé (événement « old-peer » : « mettez à jour Marginalia des deux côtés »).
+//
+// Protocole (version 2) :
+//  1. Découverte. Le destinataire diffuse { mg: 'share?', v: 2 } (UDP 47803) sur l'adresse de diffusion
 //     de chaque interface du réseau local et sur 255.255.255.255. Chaque émetteur répond
-//     { mg: 'share!', v: 1, id, port, salt } : identifiant de session aléatoire (opaque), port HTTP et
-//     sel. Ni le code ni rien qui en dérive ne circule dans la découverte (un HMAC du code serait
-//     éprouvé hors ligne en une seconde pour 10^6 codes : il donnerait le code à tout le réseau).
-//     Saisie de secours : GET /mg-share/v1/hello sur « adresse:port » donne la même réponse.
+//     { mg: 'share!', v: 2, id, port, salt } : identifiant de session aléatoire (opaque), port HTTP et
+//     sel. Ni le code ni rien qui en dérive ne circule dans la découverte.
+//     Saisie de secours : GET /mg-share/v2/hello sur « adresse:port » donne la même réponse.
 //  2. Clé du code. Chaque côté calcule Kc = scrypt(code, sel, N = 2^17, r = 8, p = 1) : 128 Mo de
 //     mémoire par essai. Mesuré dans le conteneur de test : 420 à 475 ms avec Node 22 (OpenSSL),
 //     ≈ 1 s dans le processus principal d'Electron 33 (BoringSSL) ; calcul asynchrone (fil de travail),
-//     l'interface ne gèle pas. Essayer les 10^6 codes hors ligne coûte ≈ 5 jours-cœur avec la
-//     meilleure implémentation (≈ 0,43 s par essai), et 128 Mo de mémoire par essai mené en parallèle.
-//     De Kc dérivent (HKDF-SHA256) une clé d'indice, une clé de preuve et une clé de mélange.
+//     l'interface ne gèle pas. De Kc dérivent (HKDF-SHA256) une clé d'indice, une clé de preuve et une
+//     clé de mélange.
 //  3. Ouverture. POST /open { id, n } → { hs, challenge, eph, hint } : défi aléatoire de 32 octets, clé
 //     publique X25519 éphémère de l'émetteur, et un indice de 4 bits (HMAC(clé d'indice, n)). L'indice
 //     sert à ne pas présenter de preuve à un AUTRE envoi du même réseau (sinon un destinataire
-//     consommerait les essais d'un voisin). Depuis la 3.57, le destinataire envoie le « n » canonique
-//     de l'envoi (canonicalN) : l'indice est fixe et ne livre que 4 bits en tout à qui a déjà payé les
-//     10^6 scrypt. Chaque autre « n » livrerait 4 bits de plus (oracle hors ligne) : un seul à la fois
-//     par envoi (ancien destinataire), compté comme un essai tant que sa preuve n'est pas arrivée juste ;
-//     les autres sont refusés, sans fermer l'envoi (qui fermerait n'importe qui sans aucune preuve).
-//     Poignées de main en attente : 4 au plus par provenance, une inondation n'évince pas les autres.
+//     consommerait les essais d'un voisin). Seul le « n » canonique de l'envoi (canonicalN) est accepté :
+//     l'indice est fixe et ne livre que 4 bits en tout sur le code (il en reste ≈ 55,4 à chercher, à un
+//     scrypt par essai). Tout autre « n » est refusé (400), sans indice.
+//     Poignées de main en attente : bornées par provenance et au total (keepHandshake) ; un défi récent
+//     n'est jamais évincé : une inondation n'efface pas celui d'un autre destinataire.
 //     Les requêtes dont l'en-tête Host n'est pas une adresse IP sont refusées (DNS rebinding).
 //  4. Preuve. POST /prove { hs, eph, proof, dev } : clé X25519 éphémère du destinataire,
 //     proof = HMAC(clé de preuve, transcription : id, sel, défi, deux clés publiques), nom d'appareil
@@ -51,28 +61,21 @@
 //     de l'eau. POST /done (HMAC) confirme la réception ; la session se ferme.
 //  Clés de session : HKDF(X25519(éphémères) ‖ clé de mélange du code, transcription). Il faut donc à
 //  la fois le code ET une clé éphémère privée : écouter le réseau ne suffit pas à déchiffrer le paquet,
-//  même si l'on retrouve le code plus tard. Mais le code, lui, n'est pas protégé contre l'écoute : tout
-//  ce qui entre dans la preuve passe en clair, une poignée de main captée permet donc d'éprouver les
-//  10^6 codes hors ligne (10^6 scrypt), d'où la validité courte du code (2 minutes).
+//  même si l'on retrouvait le code plus tard.
 //
 // Ce qu'un observateur du réseau local peut encore voir : que deux adresses échangent (découverte
 // UDP, puis connexion HTTP sur 47802), les horaires, la taille approximative du paquet (volume
 // chiffré : la dernière trame est complétée à 64 Ko, les petits messages à 256 octets), l'identifiant
 // de session aléatoire, le sel, les clés publiques éphémères, l'indice de 4 bits et le nombre
 // d'essais (taille et rythme des requêtes). Pas de TLS : le chiffrement est celui décrit ci-dessus.
-// Ce qu'il ne peut pas voir : le code (sauf à le chercher hors ligne, voir les limites), le titre, les
-// compteurs, la taille exacte, le nom des appareils, le contenu du paquet. Il ne peut pas non plus le
-// déchiffrer plus tard (clés éphémères).
+// Ce qu'il ne peut pas voir : le code, le titre, les compteurs, la taille exacte, le nom des appareils,
+// le contenu du paquet. Il ne peut pas non plus le déchiffrer plus tard (clés éphémères).
 //
 // Limites, honnêtement :
-//  - le code est court (10^6 possibilités) ; en ligne, 5 essais par session (risque 5 × 10^-6) ;
-//  - quelqu'un qui capte une poignée de main sur le même Wi-Fi (simple écoute), ou un attaquant ACTIF
-//    qui se fait passer pour l'émetteur (il répond à la découverte), obtient une preuve du destinataire
-//    et peut chercher le code hors ligne (≈ 5 jours-cœur et 128 Mo par essai en parallèle) ; il devrait
-//    le trouver puis s'en servir avant les 2 minutes de validité, et AVANT le vrai destinataire, et
-//    l'expéditeur doit encore accepter la demande en voyant le nom et l'adresse de l'appareil. Un vrai
-//    protocole PAKE (SPAKE2, CPace) supprimerait cette recherche hors ligne ; Node n'en fournit pas sans
-//    dépendance native ;
+//  - en ligne, 5 essais par session ; hors ligne (poignée de main captée, ou faux émetteur actif qui
+//    répond à la découverte et obtient une preuve), ≈ 2^59 scrypt : hors de portée. Un PAKE n'est plus
+//    nécessaire pour cela ; il le redeviendrait si le code était raccourci (chaque signe retiré divise
+//    la recherche par 31) ;
 //  - l'émetteur faux est démasqué au déchiffrement des métadonnées (il n'a pas le code), mais la
 //    preuve est déjà partie ;
 //  - IPv4 seulement ; la diffusion peut être bloquée (Wi-Fi d'école, isolation des clients) : il
@@ -84,7 +87,7 @@ const http = require('node:http');
 const dgram = require('node:dgram');
 const os = require('node:os');
 const crypto = require('node:crypto');
-const { isLocalAddress, lanAddresses, hostHeaderOk, trackConnections } = require('./wifi.cjs');
+const { isLocalAddress, lanAddresses, hostHeaderOk, guardConnections } = require('./wifi.cjs');
 
 const HTTP_PORT = 47802;
 const UDP_PORT = 47803;
@@ -97,12 +100,54 @@ const CHUNK = 1024 * 1024;
 const PAD = 64 * 1024; // la dernière trame est complétée à 64 Ko : la taille exacte ne se lit pas au volume
 const MAX_META = 16 * 1024;
 const SCRYPT = { N: 2 ** 17, r: 8, p: 1, maxmem: 256 * 1024 * 1024 };
-const PREFIX = '/mg-share/v1/';
+const PREFIX = '/mg-share/v2/';
+const PROTO = 2; // version de la découverte et des routes
+const OLD_PREFIX = '/mg-share/v1/'; // ancien protocole (code à 6 chiffres) : seulement reconnu, pour le signaler
 const X25519_SPKI = Buffer.from('302a300506032b656e032100', 'hex');
+
+// ── Code de 12 caractères (envoi d'une copie et travail à plusieurs, réseau local et Internet) ──
+// Même alphabet et même découpage dans le rendu (src/lib/shareCode.ts ; scripts/test-share-code.mjs
+// vérifie qu'ils ne divergent pas).
+/** 31 signes : chiffres 2 à 9 et lettres sauf I, L, O (ni 0/O, ni 1/I/l à confondre). */
+const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+const CODE_LEN = 12;
+/** Bits du code : 12 × log2(31) ≈ 59,4. */
+const CODE_BITS = CODE_LEN * Math.log2(CODE_ALPHABET.length);
+const CODE_MSG = {
+  format: 'Le code compte 12 caractères, par exemple « ABCD-EFGH-JKMN ».',
+  oldCode: 'Ce code à 6 chiffres vient d’une ancienne version de Marginalia : les codes comptent maintenant 12 caractères (par exemple « ABCD-EFGH-JKMN »). Mettez à jour Marginalia des deux côtés, puis demandez un nouveau code.',
+  badChars: 'Code invalide : un code ne contient jamais 0, 1, O, I ni L. Vérifiez la saisie.',
+  oldPeer: 'L’autre ordinateur a une ancienne version de Marginalia, qui ne connaît pas les codes de 12 caractères : mettez à jour Marginalia des deux côtés.',
+};
+/** Nouveau code : 12 signes uniformes (générateur cryptographique, sans biais). */
+function newCode() {
+  let c = '';
+  for (let i = 0; i < CODE_LEN; i++) c += CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)];
+  return c;
+}
+/** « ABCDEFGHJKMN » → « ABCD-EFGH-JKMN ». */
+const groupCode = (c) => (String(c).match(/.{1,4}/g) || []).join('-');
+/**
+ * Saisie → code canonique (12 signes, majuscules, sans séparateur) : { code } ; sinon { error } :
+ * 'old' (6 chiffres : ancien format, jamais accepté), 'chars' (0, 1, O, I ou L), 'format' (autre).
+ */
+function parseCode(input) {
+  const raw = String(input ?? '')
+    .toUpperCase()
+    .replace(/[\s\-_.·–—]/g, '');
+  if (/^\d{6}$/.test(raw)) return { error: 'old' };
+  if (raw.length === CODE_LEN && /^[0-9A-Z]+$/.test(raw) && /[01OIL]/.test(raw)) return { error: 'chars' };
+  if (raw.length !== CODE_LEN || ![...raw].every((ch) => CODE_ALPHABET.includes(ch))) return { error: 'format' };
+  return { code: raw };
+}
 
 // Messages montrés à l'utilisateur (le rendu retire le préfixe « Error invoking remote method »).
 const MSG = {
-  format: 'Le code doit compter 6 chiffres.',
+  format: CODE_MSG.format,
+  oldCode: CODE_MSG.oldCode,
+  badChars: CODE_MSG.badChars,
+  oldPeer: CODE_MSG.oldPeer,
+  busyOpen: 'L’ordinateur qui envoie reçoit trop de demandes en même temps : réessayez dans un instant.',
   notFound: 'Aucun envoi trouvé avec ce code sur ce réseau. Vérifiez le code et que les deux ordinateurs sont sur le même Wi-Fi ; sinon, saisissez l’adresse affichée par l’expéditeur.',
   notFoundAnywhere: 'Aucun envoi trouvé avec ce code, ni sur ce réseau ni par Internet. Vérifiez le code (il n’est valable que deux minutes).',
   badCode: (n) => `Code incorrect${n > 0 ? ` (encore ${n} essai${n > 1 ? 's' : ''})` : ''}.`,
@@ -153,7 +198,7 @@ const u64 = (n) => {
 };
 /** Transcription de la poignée de main : chaque élément préfixé de sa longueur. */
 function transcript(...parts) {
-  const h = crypto.createHash('sha256').update('mg-share v1');
+  const h = crypto.createHash('sha256').update('mg-share v2');
   for (const p of parts) h.update(u32(p.length)).update(p);
   return h.digest();
 }
@@ -163,63 +208,59 @@ function codeKeys(code, salt, cost = SCRYPT) {
   return new Promise((resolve, reject) => {
     crypto.scrypt(Buffer.from(code, 'utf8'), salt, 32, cost, (err, kc) => {
       if (err) return reject(err);
-      resolve({ hint: hkdf(kc, salt, 'mg-share v1 hint'), auth: hkdf(kc, salt, 'mg-share v1 auth'), mix: hkdf(kc, salt, 'mg-share v1 mix') });
+      resolve({ hint: hkdf(kc, salt, 'mg-share v2 hint'), auth: hkdf(kc, salt, 'mg-share v2 auth'), mix: hkdf(kc, salt, 'mg-share v2 mix') });
       kc.fill(0);
     });
   });
 }
 const hintOf = (keys, id, n) => hmac(keys.hint, 'hint', id, n)[0] & 0x0f;
-// Valeur « n » canonique de l'envoi (depuis la 3.57) : l'indice est alors toujours le même pour un envoi
-// et ne livre que 4 bits en tout. Un autre « n » (destinataire d'avant la 3.57, qui en tire un au hasard
-// à chaque essai) reste accepté, mais chacun livrerait 4 bits de plus : un seul à la fois, et il compte
-// comme un essai jusqu'à ce que la preuve qui le suit soit juste (voir openFreeN). Au-delà : refusé,
-// sans rien fermer (un « n » ne prouve rien : il ne doit pas suffire à fermer le code d'un autre).
-const canonicalN = (id) => crypto.createHash('sha256').update('mg-share v1 n').update(id).digest().subarray(0, 16);
-/**
- * « n » non canonique reçu par /open (`cur` : { freeN, tries }) : true si on peut répondre. Le défi qui le
- * porte est marqué (`h.charged`) : sa preuve juste rend l'essai (freeN libéré), fausse le compte pour de bon.
- * Jamais quand il ne reste qu'un essai : un « n » ne doit pas pouvoir épuiser les essais à lui seul.
- */
-const openFreeN = (cur, maxTries) => !cur.freeN && maxTries - cur.tries > 1;
-/** Essais restants : preuves fausses, plus l'indice supplémentaire encore en jeu. */
-const triesLeft = (cur, maxTries) => maxTries - cur.tries - (cur.freeN ? 1 : 0);
-// Poignées de main en attente (défis de /open) : 60 s chacune, 4 au plus par provenance (la plus ancienne
-// de la provenance cède sa place), 128 en tout (au-delà, la provenance qui en a le plus cède la sienne) :
-// une inondation de /open n'évince pas le défi d'un autre destinataire.
+// Valeur « n » canonique de l'envoi : l'indice est toujours le même pour un envoi et ne livre que 4 bits
+// en tout sur le code. Protocole v2 : aucun autre « n » n'est accepté (chacun livrerait 4 bits de plus).
+const canonicalN = (id) => crypto.createHash('sha256').update('mg-share v2 n').update(id).digest().subarray(0, 16);
+// Poignées de main en attente (défis de /open) : 60 s chacune au plus. Bornes : HS_PER_SOURCE par
+// provenance (adresse IP, ou identifiant iroh) et HS_TOTAL en tout. Un défi de moins de HS_KEEP_MS n'est
+// JAMAIS évincé : un destinataire légitime prouve dans la foulée (millisecondes sur le réseau local,
+// quelques secondes par Internet) ; quelqu'un qui partage son adresse (même box, même ordinateur) ou qui
+// inonde de /open ne peut donc pas effacer sa poignée de main en cours. Provenance pleine : son défi le plus
+// ancien, s'il a passé HS_KEEP_MS, cède sa place ; sinon le nouveau est refusé (« busy » : réessayer).
+// Total plein : la provenance qui en a le plus (strictement plus que le demandeur) cède son plus ancien défi
+// passé HS_KEEP_MS ; sinon refusé. Une inondation depuis quelques adresses ne prend que ses propres places ;
+// plusieurs appareils derrière une même adresse (HS_PER_SOURCE = 8) sont servis.
+// Limite qui demeure : deux appareils derrière la même adresse ne se distinguent pas ; l'un peut occuper
+// les 8 places de l'adresse (sans effacer le défi déjà donné à l'autre).
 const HS_TTL_MS = 60000;
-const HS_PER_SOURCE = 4;
+const HS_KEEP_MS = 15000;
+const HS_PER_SOURCE = 8;
 const HS_TOTAL = 128;
-function keepHandshake(map, key, h) {
-  const now = Date.now();
+/** Garde le défi `h` ({ at, from, … }) ; false s'il est refusé (trop de défis récents : réessayer plus tard). */
+function keepHandshake(map, key, h, now = Date.now()) {
   for (const [k, x] of map) if (now - x.at > HS_TTL_MS) map.delete(k);
   const count = new Map();
   for (const x of map.values()) count.set(x.from, (count.get(x.from) || 0) + 1);
-  let drop = (count.get(h.from) || 0) >= HS_PER_SOURCE ? h.from : null;
-  if (drop === null && map.size >= HS_TOTAL) for (const [f, c] of count) if (drop === null || c > count.get(drop)) drop = f;
-  if (drop !== null)
-    for (const [k, x] of map)
-      if (x.from === drop) {
-        map.delete(k);
-        break;
-      }
+  /** Défi le plus ancien de la provenance, s'il peut céder sa place (passé HS_KEEP_MS). */
+  const oldestOf = (from) => {
+    let best = null;
+    for (const [k, x] of map) if (x.from === from && now - x.at >= HS_KEEP_MS && (!best || x.at < best.x.at)) best = { k, x };
+    return best;
+  };
+  const mine = count.get(h.from) || 0;
+  let victim = null;
+  if (mine >= HS_PER_SOURCE) {
+    victim = oldestOf(h.from);
+    if (!victim) return false;
+  } else if (map.size >= HS_TOTAL) {
+    const hogs = [...count].filter(([, c]) => c > mine).sort((p, q) => q[1] - p[1]);
+    for (const [f] of hogs) if ((victim = oldestOf(f))) break;
+    if (!victim) return false;
+  }
+  if (victim) map.delete(victim.k);
   map.set(key, h);
-}
-/**
- * Défi qui porte l'indice d'un « n » non canonique (`cur.freeN`), perdu sans preuve : passé 60 s ou évincé
- * par keepHandshake. La place se libère (sinon plus aucun ancien destinataire ne serait servi), et l'indice
- * déjà livré compte pour de bon comme un essai : triesLeft ne change pas, 5 essais en tout comme avant.
- * À appeler avant openFreeN et avant triesLeft.
- */
-function settleFreeN(cur, now = Date.now()) {
-  if (!cur.freeN) return;
-  const h = cur.handshakes.get(cur.freeN);
-  if (h && now - h.at <= HS_TTL_MS) return;
-  cur.handshakes.delete(cur.freeN); // passé 60 s : plus de preuve possible avec ce défi
-  cur.freeN = null;
-  cur.tries++;
+  return true;
 }
 // Offres de découverte retenues (chacune coûte un scrypt de 128 Mo au destinataire).
 const MAX_OFFERS = 8;
+// Ouverture refusée faute de place (« busy », voir keepHandshake) : nouvelles tentatives du destinataire.
+const OPEN_RETRIES = 3;
 
 function x25519() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
@@ -234,7 +275,7 @@ function x25519Shared(privateKey, rawPub) {
 }
 /** Clés de session : émetteur → destinataire (métadonnées, paquet), destinataire → émetteur (nom), MAC. */
 function sessionKeys(keys, shared, T) {
-  const k = hkdf(Buffer.concat([shared, keys.mix]), T, 'mg-share v1 session', 96);
+  const k = hkdf(Buffer.concat([shared, keys.mix]), T, 'mg-share v2 session', 96);
   return { s2r: k.subarray(0, 32), r2s: k.subarray(32, 64), mac: k.subarray(64, 96) };
 }
 const nonceOf = (label, i) => Buffer.concat([Buffer.from(label, 'ascii'), u64(i)]); // 4 + 8 octets
@@ -408,7 +449,20 @@ function createShareSender(o) {
   const sourceOf = (sock) => (sock.mgInternet ? `iroh:${sock.mgInternet}` : String(sock.remoteAddress || ''));
 
   function offer(cur) {
-    return { mg: 'share!', v: 1, id: b64(cur.id), port: cur.port, salt: b64(cur.salt) };
+    return { mg: 'share!', v: PROTO, id: b64(cur.id), port: cur.port, salt: b64(cur.salt) };
+  }
+
+  /**
+   * Un ancien Marginalia (protocole v1, code à 6 chiffres) cherche sur le réseau ou frappe aux anciennes
+   * routes : il ne peut pas se connecter. Signalé à l'émetteur (une fois par minute au plus), pour qu'il
+   * sache quoi faire : mettre à jour Marginalia des deux côtés.
+   */
+  function oldPeer(cur, address) {
+    const now = Date.now();
+    if (now - (cur.oldPeerAt || 0) < 60000) return;
+    cur.oldPeerAt = now;
+    diag('partage', 'ancienne version sur le réseau');
+    o.emit({ type: 'old-peer', address: String(address || '').replace(/^::ffff:/, ''), at: now });
   }
 
   function onUdp(cur, msg, rinfo) {
@@ -425,7 +479,9 @@ function createShareSender(o) {
     } catch {
       return;
     }
-    if (!q || q.mg !== 'share?' || q.v !== 1) return;
+    if (!q || q.mg !== 'share?') return;
+    if (q.v === 1) return q.probe ? undefined : oldPeer(cur, rinfo.address); // ancien destinataire : pas de réponse, signalé
+    if (q.v !== PROTO) return;
     cur.udp.send(JSON.stringify(offer(cur)), rinfo.port, rinfo.address, () => {});
   }
 
@@ -433,19 +489,15 @@ function createShareSender(o) {
     const q = await readJson(req);
     const n = unb64(q && q.n, 16);
     if (!q || q.id !== b64(cur.id) || !n) return json(res, 400, { error: 'request' });
+    // Seul le « n » canonique : l'indice ne livre que 4 bits en tout sur le code, jamais d'autres.
+    if (!n.equals(canonicalN(cur.id))) return json(res, 400, { error: 'request' });
     const open = cur.state === 'open' && !cur.expiredPending;
-    // « n » non canonique (destinataire d'avant la 3.57) : un indice de plus, seulement contre un essai.
-    // Envoi fermé : l'indice canonique seul (déjà connu de tous), jamais un autre.
-    const charged = !n.equals(canonicalN(cur.id));
-    settleFreeN(cur);
-    if (charged && (!open || !openFreeN(cur, MAX_TRIES))) return json(res, 429, { error: 'tries' });
     const hint = hintOf(cur.keys, cur.id, n);
     if (!open) return json(res, 200, { state: cur.state !== 'open' ? cur.state : 'expired', hint });
     const hs = crypto.randomBytes(16);
     const challenge = crypto.randomBytes(32);
     const eph = x25519();
-    if (charged) cur.freeN = b64(hs);
-    keepHandshake(cur.handshakes, b64(hs), { hs, challenge, eph, at: Date.now(), from: sourceOf(req.socket), charged });
+    if (!keepHandshake(cur.handshakes, b64(hs), { hs, challenge, eph, at: Date.now(), from: sourceOf(req.socket) })) return json(res, 429, { error: 'busy', retryIn: 2 });
     return json(res, 200, { state: 'open', hs: b64(hs), challenge: b64(challenge), eph: b64(eph.pub), hint });
   }
 
@@ -453,18 +505,16 @@ function createShareSender(o) {
     const q = await readJson(req);
     if (cur.state === 'expired' || cur.expiredPending) return json(res, 410, { error: 'expired' });
     if (cur.state !== 'open') return json(res, 429, { error: 'tries' });
-    settleFreeN(cur);
     const h = q && typeof q.hs === 'string' ? cur.handshakes.get(q.hs) : null;
     const ephR = unb64(q && q.eph, 32);
     const proof = unb64(q && q.proof, 32);
     if (!h || !ephR || !proof) return json(res, 400, { error: 'handshake' });
     cur.handshakes.delete(q.hs); // un défi ne sert qu'une fois
-    if (h.charged && cur.freeN === q.hs) cur.freeN = null; // l'essai réservé par l'indice : rendu ou compté ci-dessous
     const T = transcript(cur.id, cur.salt, h.challenge, h.eph.pub, ephR);
     const good = hmac(cur.keys.auth, 'proof', T);
     if (!crypto.timingSafeEqual(good, proof)) {
       cur.tries++;
-      const remaining = triesLeft(cur, MAX_TRIES);
+      const remaining = MAX_TRIES - cur.tries;
       diag('partage', 'code faux', remaining);
       o.emit({ type: 'attempt', ok: false, remaining, at: Date.now() });
       if (remaining <= 0) {
@@ -513,6 +563,7 @@ function createShareSender(o) {
       return json(res, codeOf[why] || 404, { error: why });
     }
     if (!auth || !crypto.timingSafeEqual(auth, hmac(r.k.mac, 'data', Buffer.from(hs)))) return json(res, 403, { error: 'auth' });
+    cur.sockets.grant(req.socket); // preuve vérifiée : la connexion quitte les places d'avant l'accès (attente d'accord, transfert)
     req.socket.setTimeout(requestTtlMs + 30000);
     const verdict = await decision(cur, r);
     if (verdict !== 'accepted' || cur.request !== r) {
@@ -591,6 +642,12 @@ function createShareSender(o) {
     } catch {
       return json(res, 400, { error: 'request' });
     }
+    // Ancien protocole (code à 6 chiffres) : jamais servi ; l'émetteur est prévenu (mise à jour).
+    if (url.pathname.startsWith(OLD_PREFIX)) {
+      req.resume();
+      oldPeer(cur, req.socket.mgInternet ? 'Internet' : req.socket.remoteAddress);
+      return json(res, 426, { error: 'upgrade', v: PROTO });
+    }
     const route = url.pathname.startsWith(PREFIX) ? url.pathname.slice(PREFIX.length) : '';
     const run = (fn) =>
       fn(cur, req, res, url).catch((e) => {
@@ -626,7 +683,7 @@ function createShareSender(o) {
     if (data.length > MAX_BYTES) throw shareError('too-big', MSG.tooBig);
     const cleanMeta = JSON.parse(JSON.stringify(meta == null ? {} : meta));
     if (Buffer.byteLength(JSON.stringify(cleanMeta)) > MAX_META) throw shareError('meta', 'Description de l’envoi trop longue.');
-    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    const code = newCode();
     const salt = crypto.randomBytes(16);
     const t0 = Date.now();
     const keys = await codeKeys(code, salt, o.scrypt || SCRYPT);
@@ -636,7 +693,7 @@ function createShareSender(o) {
     server.headersTimeout = 20000;
     server.requestTimeout = 30000;
     server.keepAliveTimeout = 5000;
-    const sockets = trackConnections(server);
+    const sockets = guardConnections(server, o.connLimits);
     const listen = (port) =>
       new Promise((resolve, reject) => {
         const onErr = (e) => {
@@ -666,7 +723,7 @@ function createShareSender(o) {
       meta: cleanMeta,
       expiresAt: Date.now() + ttlMs,
       tries: 0,
-      freeN: null, // défi (hs) qui porte l'indice d'un « n » non canonique, compté comme un essai (openFreeN)
+      oldPeerAt: 0, // dernier signalement d'un ancien Marginalia (voir oldPeer)
       state: 'open',
       server,
       sockets,
@@ -816,9 +873,9 @@ function createShareReceiver(o = {}) {
   }
 
   /** Requête HTTP vers l'émetteur ; { status, json } ou erreur réseau. */
-  async function call(method, t, path, { body, headers = {}, timeout = 10000 } = {}) {
+  async function call(method, t, path, { body, headers = {}, timeout = 10000, prefix = PREFIX } = {}) {
     const payload = body ? Buffer.from(JSON.stringify(body)) : null;
-    const opts = await target(t, { path: PREFIX + path, method, headers: { ...headers, ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}) } });
+    const opts = await target(t, { path: prefix + path, method, headers: { ...headers, ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}) } });
     return new Promise((resolve, reject) => {
       const req = http.request(
         opts,
@@ -853,10 +910,15 @@ function createShareReceiver(o = {}) {
     });
   }
 
-  /** Diffusion UDP : offres { address, port, id, salt } des émetteurs du réseau local. */
+  /**
+   * Diffusion UDP : offres { address, port, id, salt } des émetteurs du réseau local (protocole v2).
+   * La question v1 part aussi, seulement pour repérer un ancien émetteur (code à 6 chiffres) et le dire :
+   * ses réponses ne servent jamais (`old` : nombre d'anciens émetteurs vus).
+   */
   function discover() {
     return new Promise((resolve) => {
       const found = new Map();
+      const old = new Set();
       const sock = dgram.createSocket({ type: 'udp4' });
       const timers = [];
       let done = false;
@@ -870,7 +932,7 @@ function createShareReceiver(o = {}) {
         } catch {
           /* déjà fermée */
         }
-        resolve([...found.values()]);
+        resolve(Object.assign([...found.values()], { old: old.size }));
       };
       sock.destroy = finish; // annulation (cancel)
       active.add(sock);
@@ -888,7 +950,11 @@ function createShareReceiver(o = {}) {
         }
         const id = unb64(r && r.id, 12);
         const salt = unb64(r && r.salt, 16);
-        if (!r || r.mg !== 'share!' || r.v !== 1 || !id || !salt || !Number.isInteger(r.port) || r.port <= 0 || r.port > 65535) return;
+        if (r && r.mg === 'share!' && r.v === 1) {
+          if (old.size < 64) old.add(rinfo.address);
+          return;
+        }
+        if (!r || r.mg !== 'share!' || r.v !== PROTO || !id || !salt || !Number.isInteger(r.port) || r.port <= 0 || r.port > 65535) return;
         const key = `${rinfo.address}|${r.id}`;
         if (found.has(key)) return;
         // Quelques offres au plus, une seule par adresse : chaque offre coûte un scrypt de 128 Mo.
@@ -902,11 +968,13 @@ function createShareReceiver(o = {}) {
           /* tant pis : la saisie d'adresse reste possible */
         }
         const targets = o.targets ? o.targets() : broadcastTargets();
-        const ask = Buffer.from(JSON.stringify({ mg: 'share?', v: 1 }));
+        const ask = Buffer.from(JSON.stringify({ mg: 'share?', v: PROTO }));
+        const askOld = Buffer.from(JSON.stringify({ mg: 'share?', v: 1, probe: PROTO })); // « probe » : un nouvel émetteur ne s'en alarme pas
         const send = () => {
           if (done) return;
           for (const t of targets) {
             sock.send(ask, o.udpPort ?? UDP_PORT, t, () => {});
+            sock.send(askOld, o.udpPort ?? UDP_PORT, t, () => {});
           }
         };
         send();
@@ -920,12 +988,16 @@ function createShareReceiver(o = {}) {
    * L'émetteur voit alors une demande en attente (nom de cet appareil, adresse).
    * @returns {Promise<{ id: string, meta: object, size: number, from: { address: string, port: number, name: string } }>}
    */
-  async function findShare(code, { manualAddress } = {}) {
-    code = String(code ?? '').replace(/[\s-]/g, '');
-    if (!/^\d{6}$/.test(code)) throw shareError('format', MSG.format);
+  async function findShare(input, { manualAddress } = {}) {
+    const parsed = parseCode(input);
+    if (parsed.error === 'old') throw shareError('old-code', MSG.oldCode);
+    if (parsed.error === 'chars') throw shareError('format', MSG.badChars);
+    if (parsed.error) throw shareError('format', MSG.format);
+    const code = parsed.code;
     const gen = generation;
     let offers;
     let viaInternet = false;
+    let oldSeen = false; // un ancien émetteur (v1) a répondu sur le réseau
     if (manualAddress) {
       const { address, port } = parseManualAddress(manualAddress);
       if (!isLocalAddress(address)) throw shareError('not-local', MSG.notLocal);
@@ -939,12 +1011,14 @@ function createShareReceiver(o = {}) {
       const id = unb64(r.json && r.json.id, 12);
       const salt = unb64(r.json && r.json.salt, 16);
       if (r.status === 423) throw shareError('locked', MSG.locked);
+      if (r.status === 404 && (await isOldSender({ address, port }))) throw shareError('old-peer', MSG.oldPeer);
       if (r.status !== 200 || !id || !salt) throw shareError('unreachable', MSG.unreachable);
       offers = [{ address, port, id, salt }];
     } else {
       // Réseau local et Internet en même temps ; le réseau local a la priorité.
       const far = o.internet && o.internet.available() ? internetOffer(code) : null;
       offers = await discover();
+      oldSeen = offers.old > 0;
       if (!offers.length && far) {
         const of = await far;
         viaInternet = true;
@@ -953,6 +1027,7 @@ function createShareReceiver(o = {}) {
       } else if (far) void far.then((of) => of && of.via && of.via.close());
     }
     if (gen !== generation) throw shareError('cancelled', MSG.cancelled);
+    if (!offers.length && oldSeen) throw shareError('old-peer', MSG.oldPeer);
     if (!offers.length) throw shareError('not-found', viaInternet ? MSG.notFoundAnywhere : MSG.notFound);
 
     offers = offers.slice(0, MAX_OFFERS);
@@ -974,7 +1049,13 @@ function createShareReceiver(o = {}) {
         try {
           const keys = await keysFor(of.salt);
           const n = canonicalN(of.id);
-          const r = await call('POST', of, 'open', { body: { id: b64(of.id), n: b64(n) } });
+          let r = await call('POST', of, 'open', { body: { id: b64(of.id), n: b64(n) } });
+          // Trop de défis récents chez l'émetteur (afflux, ou inondation) : quelques nouvelles tentatives.
+          for (let i = 0; i < OPEN_RETRIES && r.status === 429 && r.json && r.json.error === 'busy' && gen === generation; i++) {
+            await new Promise((ok) => setTimeout(ok, Math.min(5, Number(r.json.retryIn) || 2) * (o.busyWaitMs ?? 1000)));
+            r = await call('POST', of, 'open', { body: { id: b64(of.id), n: b64(n) } });
+          }
+          if (r.status === 429 && r.json && r.json.error === 'busy') return { of, error: shareError('busy', MSG.busyOpen) };
           if (r.status === 423) return { of, error: shareError('locked', MSG.locked) };
           if (r.status !== 200 || !r.json) return null;
           // Indice différent : un autre envoi, ou un code faux (adresse saisie : on le dit tout de suite).
@@ -1183,6 +1264,16 @@ function createShareReceiver(o = {}) {
     });
   }
 
+  /** Adresse saisie : répond-elle avec l'ancien protocole (v1, code à 6 chiffres) ? Rien n'en est utilisé. */
+  async function isOldSender(t) {
+    try {
+      const r = await call('GET', t, 'hello', { timeout: 3000, prefix: OLD_PREFIX });
+      return r.status === 200 && !!r.json && r.json.mg === 'share!' && r.json.v === 1;
+    } catch {
+      return false;
+    }
+  }
+
   /** Par Internet : point d'accès du code d'envoi ; offre comme celle de la découverte locale, ou null. */
   async function internetOffer(code) {
     let via;
@@ -1236,5 +1327,8 @@ module.exports = {
   SCRYPT,
   MSG,
   // Briques de la poignée de main, reprises telles quelles par le travail à plusieurs (collab-net.cjs).
-  handshake: { b64, unb64, hkdf, hmac, u32, u64, transcript, codeKeys, hintOf, canonicalN, openFreeN, triesLeft, keepHandshake, settleFreeN, x25519, x25519Shared, sessionKeys, seal, unseal, cleanDevice, hostName, json, readJson },
+  PROTO,
+  // Code de 12 caractères, commun aux deux usages.
+  code: { CODE_ALPHABET, CODE_LEN, CODE_BITS, CODE_MSG, newCode, groupCode, parseCode },
+  handshake: { b64, unb64, hkdf, hmac, u32, u64, transcript, codeKeys, hintOf, canonicalN, keepHandshake, HS_KEEP_MS, HS_PER_SOURCE, HS_TOTAL, OPEN_RETRIES, x25519, x25519Shared, sessionKeys, seal, unseal, cleanDevice, hostName, json, readJson },
 };

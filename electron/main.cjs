@@ -4099,7 +4099,7 @@ dataHandle('marginalia:sendStart', async (_e, files) => {
 });
 handle('marginalia:sendStop', () => wifiSender.stop('closed'));
 
-// ── Partage entre deux Marginalia par code à 6 chiffres (voir electron/share-net.cjs) ──
+// ── Partage entre deux Marginalia par code de 12 caractères (voir electron/share-net.cjs) ──
 // Le paquet est opaque ici (format : src/features/share). Événements 'marginalia:share' :
 // { side: 'send', type: 'request' | 'request-closed' | 'attempt' | 'progress' | 'done' | 'stopped', … }
 // et { side: 'receive', type: 'progress' | 'done', … }.
@@ -4115,15 +4115,20 @@ const collabInternet = require('./collab-iroh.cjs').createInternet({
   ...(E2E && process.env.MARGINALIA_E2E_IROH_REGISTRY ? { local: true, registryFile: process.env.MARGINALIA_E2E_IROH_REGISTRY, dialMs: 4000 } : {}),
 });
 if (E2E && process.env.MARGINALIA_E2E_INTERNET !== '1') collabInternet.setEnabled(false);
+// Tests de bout en bout : ports imposés (base, base + 1 : envoi HTTP et découverte ; base + 2, base + 3 :
+// travail à plusieurs), pour ne pas croiser une autre série de tests lancée en même temps sur la machine.
+const e2ePorts = E2E && Number(process.env.MARGINALIA_E2E_NET_PORTS) > 0 ? Number(process.env.MARGINALIA_E2E_NET_PORTS) : 0;
 const shareSender = shareNet.createShareSender({
   isLocked: () => isLocked(),
   diag: (...a) => diag(...a),
   emit: (evt) => shareEmit({ side: 'send', ...evt }),
   internet: collabInternet,
+  ...(e2ePorts ? { port: e2ePorts, udpPort: e2ePorts + 1 } : {}),
 });
 const shareReceiver = shareNet.createShareReceiver({
   diag: (...a) => diag(...a),
   internet: collabInternet,
+  ...(e2ePorts ? { udpPort: e2ePorts + 1 } : {}),
   ...(E2E && process.env.MARGINALIA_E2E_COLLAB_NO_LAN === '1' ? { targets: () => [], discoverMs: 300 } : {}),
 });
 const shareMessage = (e) => (e && e.code && typeof e.message === 'string' ? e.message : `Partage impossible (${(e && e.code) || (e && e.message) || e}).`);
@@ -4173,11 +4178,13 @@ const collabHost = collabNet.createCollabHost({
   diag: (...a) => diag(...a),
   emit: (evt) => collabEmit({ side: 'host', ...evt }),
   internet: collabInternet,
+  ...(e2ePorts ? { port: e2ePorts + 2, udpPort: e2ePorts + 3 } : {}),
 });
 const collabGuest = collabNet.createCollabGuest({
   diag: (...a) => diag(...a),
   emit: (evt) => collabEmit({ side: 'guest', ...evt }),
   internet: collabInternet,
+  ...(e2ePorts ? { udpPort: e2ePorts + 3 } : {}),
   // Tests : pas de réseau local commun (on ne trouve l'hôte que par Internet).
   ...(E2E && process.env.MARGINALIA_E2E_COLLAB_NO_LAN === '1' ? { targets: () => [], discoverMs: 300 } : {}),
 });

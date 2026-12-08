@@ -180,7 +180,7 @@ export function ImportView({ workspaceId, groupId = null }: { workspaceId?: stri
               <section className="imp-way" data-testid="import-share-card">
                 <Share2 size={22} strokeWidth={1.6} />
                 <h3>Depuis un autre Marginalia</h3>
-                <p>Un espace ou une sélection que quelqu’un vous envoie par le Wi-Fi, avec un code à 6 chiffres. Un fichier « .marginalia » se dépose simplement ci-dessus.</p>
+                <p>Un espace ou une sélection que quelqu’un vous envoie par le Wi-Fi, avec un code de 12 caractères (sur le même Wi-Fi ou par Internet). Un fichier « .marginalia » se dépose simplement ci-dessus.</p>
                 <button className="btn" onClick={() => openReceiveDialog()} data-testid="import-share-open">
                   Saisir un code…
                 </button>
@@ -190,7 +190,7 @@ export function ImportView({ workspaceId, groupId = null }: { workspaceId?: stri
               <section className="imp-way" data-testid="import-collab-card">
                 <Users size={22} strokeWidth={1.6} />
                 <h3>Rejoindre un espace partagé</h3>
-                <p>Travaillez en direct avec quelqu’un du même réseau, dans son espace : écrits, cartes et extraits, avec les curseurs de chacun. Il vous donne un code à 6 chiffres.</p>
+                <p>Travaillez en direct avec quelqu’un du même réseau, dans son espace : écrits, cartes et extraits, avec les curseurs de chacun. Il vous donne un code de 12 caractères, comme « ABCD-EFGH-JKMN ».</p>
                 <button className="btn" onClick={() => openJoinDialog()} data-testid="import-collab-open">
                   Rejoindre…
                 </button>

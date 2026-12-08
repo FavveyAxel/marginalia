@@ -21,6 +21,7 @@ import JSZip from 'jszip';
 import { bookExtraFiles, bookFingerprint, bookSourceFiles, buildSharePackage, fingerprintOf, findLocalBook, findLocalVideoBook, openSharePackage, safeVideoInfo, sha256Hex, shareableDocx, withoutFile } from '../share/sharePackage';
 import { importSharePackage } from '../share/shareMerge';
 import { errorMessage } from '../share/shareUi';
+import { OLD_PEER_HOST_MESSAGE } from '../../lib/shareCode';
 import { ALL_PERMS, permText, samePerm, useCollab, type CollabPerm, type CollabProfile } from './collabState';
 import { cleanAdopted, keyOf, newer, RecordSync, type AdoptedMeta, type Col, type Rec, type Tag } from './records';
 import { Rooms } from './rooms';
@@ -1073,6 +1074,8 @@ async function onEvent(e: CollabEvent) {
     } else if (e.type === 'code') {
       // Code remplacé (échéance, ou quelqu'un a été retiré) : le nouveau s'affiche.
       useCollab.setState({ code: e.code ?? null, codeState: e.codeState ?? 'open', codeExpiresAt: e.codeExpiresAt ?? null, internet: !!e.internet });
+    } else if (e.type === 'old-peer') {
+      toast(OLD_PEER_HOST_MESSAGE, 'info');
     } else if (e.type === 'stopped' && e.reason !== 'closed') {
       endLocal('stopped');
     }

@@ -666,11 +666,20 @@ async function checkDocxXml(data: ArrayBuffer) {
       // partie au-delà des plafonds de décompression (zipLimits) : message du lecteur, pas l'erreur brute
       throw new ReaderError(isSizeError(e) ? DOCX_TOO_BIG : DOCX_UNREADABLE);
     }
-    const xml = new TextDecoder('utf-8').decode(bytes).replace(/^﻿/, '');
+    const xml = xmlForCheck(new TextDecoder('utf-8').decode(bytes).replace(/^﻿/, ''));
     // (accolades : un <style> XHTML glissé dans la partie figerait l'analyse native, voir sourceGuard)
     if (bracesTooDeep(xml)) throw new ReaderError(DOCX_UNREADABLE);
-    const doc = new DOMParser().parseFromString(xml, 'application/xml');
-    if (doc.getElementsByTagName('parsererror').length) throw new ReaderError(DOCX_UNREADABLE);
+    const p = new DOMParser();
+    let doc = p.parseFromString(xml, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length) {
+      // Préfixe d'espace de noms non déclaré (toléré par mammoth) : la partie est relue avec une déclaration
+      // ajoutée sur l'élément racine pour chaque préfixe sans déclaration. Rien d'autre ne change : si cette
+      // copie est du XML bien formé, la structure lue par xmldom l'est aussi (commentaires, CDATA et
+      // instructions fermés, éléments équilibrés) ; sinon la partie reste refusée.
+      const declared = declareMissingPrefixes(xml);
+      if (declared !== null) doc = p.parseFromString(declared, 'application/xml');
+      if (doc.getElementsByTagName('parsererror').length) throw new ReaderError(DOCX_UNREADABLE);
+    }
     return doc;
   };
   // zipfile.joinPath de mammoth : concaténation (un chemin absolu repart de zéro), sans résoudre « .. »
@@ -696,6 +705,47 @@ async function checkDocxXml(data: ArrayBuffer) {
     await read(p);
     if (name !== 'numbering' && name !== 'styles') await read(relsOf(p));
   }
+}
+
+/** Caractères interdits en XML 1.0 (contrôles C0 hors tabulation et fins de ligne, U+FFFE, U+FFFF). */
+const XML_BAD_CHAR = /[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g;
+/** Références à ces caractères, décimales ou hexadécimales. */
+const XML_BAD_REF = /&#(?:x0*(?:[0-8bBcCeEfF]|1[0-9a-fA-F]|[fF]{3}[eEfF])|0*(?:[0-8]|1[1-24-9]|2[0-9]|3[01]|6553[45]));/g;
+
+/**
+ * Copie d'une partie XML de DOCX pour la seule vérification (mammoth lit, lui, la partie d'origine) :
+ * blancs avant la déclaration XML retirés ; caractères interdits en XML 1.0, et références à ces caractères,
+ * remplacés par U+FFFD. Le remplaçant n'est ni « < », ni « > », ni « - », ni « ? », ni un guillemet : il ne
+ * peut ni ouvrir ni fermer une balise, un commentaire ou une section CDATA, et il est valide dans un nom ;
+ * la structure vérifiée est donc celle de la partie d'origine.
+ */
+function xmlForCheck(xml: string): string {
+  return xml.replace(/^\s+(?=<\?xml[\s?])/, '').replace(XML_BAD_CHAR, '�').replace(XML_BAD_REF, '�');
+}
+
+/**
+ * Ajoute sur l'élément racine une déclaration pour chaque préfixe d'espace de noms employé (éléments ou
+ * attributs) mais déclaré nulle part. null si rien n'est à ajouter (ou trop). Recherches linéaires seulement.
+ */
+function declareMissingPrefixes(xml: string): string | null {
+  const used = new Set<string>();
+  const declared = new Set(['xml', 'xmlns']);
+  for (const m of xml.matchAll(/<\/?([A-Za-z_][\w.\-]*):[A-Za-z_]/g)) used.add(m[1]);
+  for (const m of xml.matchAll(/\s([A-Za-z_][\w.\-]*):([A-Za-z_][\w.\-]*)\s*=/g)) {
+    if (m[1] === 'xmlns') declared.add(m[2]);
+    else used.add(m[1]);
+  }
+  const missing = [...used].filter((p) => !declared.has(p));
+  // (un vrai document n'en a que quelques-uns ; des milliers d'attributs sur la racine coûteraient à l'analyse)
+  if (!missing.length || missing.length > 64) return null;
+  // racine : première balise ouvrante après le prologue (déclaration, commentaires, DOCTYPE)
+  const root = /<[A-Za-z_][\w.\-:]*/g;
+  const prolog = /^(?:\s|<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>]*>)*/.exec(xml);
+  root.lastIndex = prolog ? prolog[0].length : 0;
+  const r = root.exec(xml);
+  if (!r) return null;
+  const at = r.index + r[0].length;
+  return xml.slice(0, at) + missing.map((p) => ` xmlns:${p}="urn:marginalia:prefixe-non-declare:${p}"`).join('') + xml.slice(at);
 }
 
 async function fromDocx(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {

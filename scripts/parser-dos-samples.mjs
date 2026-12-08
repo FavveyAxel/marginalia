@@ -136,6 +136,13 @@ export async function hostileSamples() {
     const hdr = `<?xml version="1.0" encoding="UTF-8"?><w:document ${W}><w:body>`;
     add('F5', 'DOCX 32 000 « <!-- » non fermés', 'book', await docxWith(hdr + '<!--'.repeat(32000)), { format: 'docx' });
     add('F5', 'DOCX 32 000 <w:p> non fermés', 'book', await docxWith(hdr + '<w:p>'.repeat(32000)), { format: 'docx' });
+    // mêmes reproducteurs combinés aux écarts désormais tolérés (préfixe non déclaré, contrôles, blancs en tête)
+    const bare = `<?xml version="1.0" encoding="UTF-8"?><w:document><w:body>`;
+    add('F5', 'DOCX préfixe non déclaré + 32 000 « <!-- » non fermés', 'book', await docxWith(bare + '<!--'.repeat(32000)), { format: 'docx' });
+    add('F5', 'DOCX préfixe non déclaré + 32 000 <w:p> non fermés', 'book', await docxWith(bare + '<w:p>'.repeat(32000)), { format: 'docx' });
+    add('F5', 'DOCX contrôles + blancs en tête + 32 000 « <!-- »', 'book', await docxWith('\n ' + hdr + '<w:p><w:r><w:t>a\u000Bb&#x0B;</w:t></w:r></w:p>' + '<!--'.repeat(32000)), { format: 'docx' });
+    add('F5', 'DOCX « <!-\u000B- » × 32 000 (le remplaçant ne forme pas de commentaire)', 'book', await docxWith(hdr + '<!-\u000B-'.repeat(32000) + '</w:body></w:document>'), { format: 'docx' });
+    add('F5', 'DOCX 20 000 préfixes non déclarés distincts', 'book', await docxWith(bare + Array.from({ length: 20000 }, (_, i) => `<p${i}:x/>`).join('') + '</w:body></w:document>'), { format: 'docx' });
   }
 
   // F8 : page-list, pagebreak, sommaire × chapitres
@@ -266,6 +273,17 @@ export async function legitSamples() {
   add('HTML de CMS de 2 Mo (commentaires par section)', 'html', Buffer.from(cmsHtml(2e6)));
   add('HTML exporté de Word de 1 Mo (commentaires conditionnels mso)', 'html', Buffer.from(wordHtml(1e6)));
   add('DOCX discours (fixture)', 'docx', fx('discours.docx'));
+  {
+    // écarts au XML que mammoth tolère (ces DOCX s'ouvraient) : la prévalidation native doit les accepter
+    const doc = await (await JSZip.loadAsync(fx('discours.docx'))).file('word/document.xml').async('string');
+    const at = doc.indexOf('<w:body>') + '<w:body>'.length;
+    const ins = (x) => doc.slice(0, at) + x + doc.slice(at);
+    const P = (t) => `<w:p><w:r><w:t xml:space="preserve">${t}</w:t></w:r></w:p>`;
+    add('DOCX blancs avant la déclaration XML', 'docx', await docxWith('\n  ' + doc));
+    add('DOCX caractère de contrôle brut (U+000B)', 'docx', await docxWith(ins(P('a\u000Bb\u0001c'))));
+    add('DOCX références &#x0B; et &#11;', 'docx', await docxWith(ins(P('a&#x0B;b&#11;c&#x1F;d'))));
+    add('DOCX préfixe d’espace de noms non déclaré', 'docx', await docxWith(ins('<w:p><w14:foo/><w:r><w:t>x</w:t></w:r></w:p><w:p><w:r w99:rsid="1"><w:t>y</w:t></w:r></w:p>')));
+  }
   return out;
 }
 

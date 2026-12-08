@@ -5,6 +5,7 @@ import DOMPurify from 'dompurify';
 import type { Book, TocItem } from '../../../lib/types';
 import { isBlockEl } from './anchoring';
 import { looksBinary } from '../../../lib/sniff';
+import { isSizeError } from '../../../lib/zipLimits';
 import { bracesTooDeep, MAX_ELEMENTS, MAX_OPEN_DEPTH_XML, MAX_SOURCE_CHARS, sourceTooComplex, type GuardOptions } from './sourceGuard';
 
 export interface Chapter {
@@ -635,6 +636,7 @@ async function fromMarkdown(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
 // ── DOCX ─────────────────────────────────────────────────────
 
 const DOCX_UNREADABLE = 'Ce fichier Word est illisible (DOCX endommagé ou protégé par mot de passe).';
+const DOCX_TOO_BIG = 'Ce fichier Word est trop volumineux pour être ouvert (une partie de plus de 50 Mo une fois décompressée).';
 const RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const OFFICE_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
 
@@ -657,7 +659,14 @@ async function checkDocxXml(data: ArrayBuffer) {
   const read = async (name: string): Promise<Document | null> => {
     const f = zip.file(name);
     if (!f) return null;
-    const xml = new TextDecoder('utf-8').decode(await f.async('uint8array')).replace(/^﻿/, '');
+    let bytes: Uint8Array;
+    try {
+      bytes = await f.async('uint8array');
+    } catch (e) {
+      // partie au-delà des plafonds de décompression (zipLimits) : message du lecteur, pas l'erreur brute
+      throw new ReaderError(isSizeError(e) ? DOCX_TOO_BIG : DOCX_UNREADABLE);
+    }
+    const xml = new TextDecoder('utf-8').decode(bytes).replace(/^﻿/, '');
     // (accolades : un <style> XHTML glissé dans la partie figerait l'analyse native, voir sourceGuard)
     if (bracesTooDeep(xml)) throw new ReaderError(DOCX_UNREADABLE);
     const doc = new DOMParser().parseFromString(xml, 'application/xml');

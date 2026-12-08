@@ -14,7 +14,7 @@
 // `checkDocxXml` vérifie ensuite que chaque partie est du XML bien formé (navigateur).
 // ─────────────────────────────────────────────────────────────
 import JSZip from 'jszip';
-import { ZipTooBigError } from '../../lib/zipLimits';
+import { checkZipEntries, isSizeError, loadOwnZip } from '../../lib/zipLimits';
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
@@ -1006,7 +1006,7 @@ function splitRun(whole: string, attrs: string | undefined, inner: string): stri
 /** Prépare un .docx à l'ouverture dans l'éditeur. Renvoie les octets d'origine si rien n'est à faire. */
 export async function prepareDocxForEditor(data: ArrayBuffer): Promise<ArrayBuffer> {
   try {
-    const zip = await JSZip.loadAsync(data);
+    const zip = await loadOwnZip(data);
     let changed = false;
     for (const n of Object.keys(zip.files)) {
       if (zip.files[n].dir || !/^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(n)) continue;
@@ -1018,7 +1018,9 @@ export async function prepareDocxForEditor(data: ArrayBuffer): Promise<ArrayBuff
       }
     }
     return changed ? await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE', mimeType: DOCX_MIME }) : data;
-  } catch {
+  } catch (e) {
+    // Partie démesurée : refus lisible, jamais les octets d'origine (l'éditeur les décompresserait sans plafond).
+    if (isSizeError(e)) throw new Error(DOCX_TOO_BIG);
     return data;
   }
 }
@@ -1026,19 +1028,36 @@ export async function prepareDocxForEditor(data: ArrayBuffer): Promise<ArrayBuff
 // ── Point d'entrée ──
 const XML_PART = /^(word\/(?:[^/]+|_rels\/[^/]+)\.(?:xml|rels)|\[Content_Types\]\.xml|docProps\/[^/]+\.xml|_rels\/\.rels|customXml\/[^/]+\.xml)$/;
 
+const DOCX_TOO_BIG = 'Ce document Word est trop volumineux ou piégé (une partie XML démesurée) : il ne peut pas être traité.';
+
+/**
+ * DOCX venu de l'extérieur (import d'un fichier, ouverture d'un fichier du disque) : chaque partie est
+ * décompressée sous les plafonds ordinaires avant d'entrer dans la bibliothèque, y compris celles que
+ * Marginalia ne lit pas (styles.xml…) mais que l'éditeur décompresserait sans plafond. Une archive
+ * illisible est laissée aux étapes suivantes (même erreur qu'avant).
+ */
+export async function checkImportedDocx(data: ArrayBuffer): Promise<void> {
+  try {
+    await checkZipEntries(data);
+  } catch (e) {
+    if (isSizeError(e)) throw new Error('Ce document Word est trop volumineux ou piégé (une partie démesurée) : import refusé.');
+  }
+}
+
 /** Normalise un .docx exporté. Renvoie les octets d'origine si rien n'est à corriger. */
 export async function normalizeDocx(data: ArrayBuffer): Promise<ArrayBuffer> {
   try {
     return await normalizeDocxUnsafe(data);
   } catch (e) {
     // Document démesuré ou piégé : message lisible au lieu d'une RangeError brute (« Invalid array length »).
-    if (e instanceof ZipTooBigError || e instanceof RangeError) throw new Error('Ce document Word est trop volumineux ou piégé (une partie XML démesurée) : il ne peut pas être traité.');
+    // Seules les erreurs de taille : une autre RangeError (pile dépassée…) reste une erreur à corriger.
+    if (isSizeError(e)) throw new Error(DOCX_TOO_BIG);
     throw e;
   }
 }
 
 async function normalizeDocxUnsafe(data: ArrayBuffer): Promise<ArrayBuffer> {
-  const zip = await JSZip.loadAsync(data);
+  const zip = await loadOwnZip(data);
   const parts = new Map<string, string>();
   for (const n of Object.keys(zip.files)) if (!zip.files[n].dir && /^word\/[^/]+\.xml$/.test(n)) parts.set(n, await zip.file(n)!.async('string'));
   const orig = new Map(parts);
@@ -1079,7 +1098,7 @@ async function normalizeDocxUnsafe(data: ArrayBuffer): Promise<ArrayBuffer> {
 
 /** Parties XML mal formées (vide = tout est lisible). Navigateur uniquement (DOMParser). */
 export async function checkDocxXml(data: ArrayBuffer): Promise<string[]> {
-  const zip = await JSZip.loadAsync(data);
+  const zip = await loadOwnZip(data);
   const bad: string[] = [];
   for (const n of Object.keys(zip.files)) {
     if (zip.files[n].dir || !XML_PART.test(n)) continue;
@@ -1255,7 +1274,7 @@ export function ensureStylesXml(stylesXml: string, defs: Record<string, string>)
 
 /** Applique `fn` à word/styles.xml d'un paquet .docx. */
 export async function transformStyles(data: ArrayBuffer, fn: (stylesXml: string) => string): Promise<ArrayBuffer> {
-  const zip = await JSZip.loadAsync(data);
+  const zip = await loadOwnZip(data);
   const f = zip.file('word/styles.xml');
   if (!f) throw new Error('styles.xml absent');
   const x = await f.async('string');
@@ -1398,7 +1417,7 @@ export function defaultParagraphStyle(stylesXml: string): string | null {
 
 /** Lit word/styles.xml d'un paquet. */
 export async function readStylesXml(data: ArrayBuffer): Promise<string> {
-  const zip = await JSZip.loadAsync(data);
+  const zip = await loadOwnZip(data);
   return (await zip.file('word/styles.xml')?.async('string')) ?? '';
 }
 

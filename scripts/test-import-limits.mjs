@@ -1,6 +1,7 @@
 // Fichiers reçus piégés (audit des importeurs) : bornes de taille et de champs.
 //  - F1  ODT : <text:s text:c="…"/> en masse → refus clair (et plus de document vide en silence) ; content.xml plafonné ;
 //  - F6  bombes de décompression : parties XML plafonnées (50 Mo), total par archive, normalizeDocx sans RangeError brute ;
+//        plafond XML pour les fichiers importés ou reçus seulement (un long écrit de l'utilisateur s'ouvre et s'enregistre) ;
 //        les médias (image, police, audio) et les livres joints d'un paquet ne sont PAS soumis au plafond XML ;
 //  - F7  paquet de partage : bombe refusée avant décompression, aperçu sans garder les fichiers en mémoire,
 //        gros paquet légitime encore reçu ;
@@ -27,6 +28,7 @@ const ok = (name, cond, extra = '') => {
   console.log('  ok', name, typeof extra === 'string' || extra === '' ? (extra ? '— ' + extra : '') : '— ' + JSON.stringify(extra));
 };
 const b64 = (f) => fs.readFileSync(path.join(ROOT, f)).toString('base64');
+const fixDocxLen = fs.statSync(path.join(ROOT, 'fixtures/discours.docx')).size;
 const dump = (name, text) => OUT && fs.writeFileSync(path.join(OUT, name), text);
 
 // Aides communes injectées dans la page : JSZip (la même instance que l'application, lue dans le code servi
@@ -127,16 +129,17 @@ await withApp(5940, async (page, errors) => {
   });
   ok('plafonds : entrée 512 Mo, partie XML 50 Mo, total 2 Go', lim.entry === 512 * 1024 ** 2 && lim.xml === 50 * 1024 ** 2 && lim.total === 2 * 1024 ** 3, lim);
 
-  // DOCX dont document.xml fait 120 Mo : normalizeDocx échoue proprement (plus de RangeError « Invalid array length »).
+  // DOCX dont document.xml fait 300 Mo : normalizeDocx échoue proprement (plus de RangeError « Invalid array length »).
+  // (normalizeDocx enregistre les écrits de l'utilisateur : plafond XML des écrits, 128 Mo, au lieu de 50 Mo.)
   const docxBomb = await page.evaluate(async () => {
     const { normalizeDocx } = await import('/src/features/editor/ooxml.ts');
     const buf = await window.__zip({
       '[Content_Types].xml': '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
-      'word/document.xml': '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>' + 'a'.repeat(120 * 1024 * 1024) + '</w:t></w:r></w:p></w:body></w:document>',
+      'word/document.xml': '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>' + 'a'.repeat(300 * 1024 * 1024) + '</w:t></w:r></w:p></w:body></w:document>',
     });
     return { ...(await window.__time(() => normalizeDocx(buf))), zip: buf.byteLength };
   });
-  ok('normalizeDocx, document.xml de 120 Mo : erreur lisible, pas de RangeError brute', !docxBomb.ok && docxBomb.name !== 'RangeError' && /trop volumineux/.test(docxBomb.msg), docxBomb);
+  ok('normalizeDocx, document.xml de 300 Mo : erreur lisible, pas de RangeError brute', !docxBomb.ok && docxBomb.name !== 'RangeError' && /trop volumineux/.test(docxBomb.msg), docxBomb);
   ok('… en moins de 2 s', docxBomb.ms < 2000, `${docxBomb.ms} ms`);
   // Un XML de 40 Mo (sous le plafond) ne plante pas en RangeError : soit traité, soit message lisible.
   const docx40 = await page.evaluate(async () => {
@@ -148,6 +151,72 @@ await withApp(5940, async (page, errors) => {
     return window.__time(async () => (await normalizeDocx(buf)).byteLength);
   });
   ok('document.xml de 40 Mo (sous le plafond) : pas de RangeError brute', docx40.ok || (docx40.name !== 'RangeError' && !/Invalid array length/.test(docx40.msg)), docx40);
+  // Plafond XML (50 Mo) : fichiers importés ou reçus seulement. Les écrits de l'utilisateur s'ouvrent et
+  // s'enregistrent au-delà ; le lecteur refuse proprement ; une bombe dans styles.xml est refusée à l'import.
+  const own = await page.evaluate(async () => {
+    const ox = await import('/src/features/editor/ooxml.ts');
+    const dx = await import('/src/features/editor/docx.ts');
+    const zl = await import('/src/lib/zipLimits.ts');
+    const { draftOptionsFromFile } = await import('/src/lib/draftImport.ts');
+    const { parseBook, ReaderError } = await import('/src/features/reader/html/parse.ts');
+    const fix = (await (await fetch('/fixtures/discours.docx')).arrayBuffer());
+    const JSZip = await window.__jszip();
+    const withPart = async (name, xml) => {
+      const z = await JSZip.loadAsync(fix);
+      z.file(name, xml);
+      return z.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE', compressionOptions: { level: 1 } });
+    };
+    const out = {};
+    // Long écrit : document.xml de 60 Mo de vrais paragraphes.
+    const z0 = await JSZip.loadAsync(fix);
+    const docXml = await z0.file('word/document.xml').async('string');
+    const para = (i) => `<w:p><w:r><w:t xml:space="preserve">Paragraphe ${i} : la raison et le jugement conduisent l’esprit vers la vérité, une idée claire et distincte après l’autre. </w:t></w:r></w:p>`;
+    const parts = [];
+    let len = 0;
+    for (let i = 0; len < 60 * 1024 * 1024; i++) { const p = para(i); parts.push(p); len += p.length; }
+    const at = docXml.indexOf('<w:body>') + '<w:body>'.length;
+    const big = await withPart('word/document.xml', docXml.slice(0, at) + parts.join('') + docXml.slice(at));
+    out.bigZip = big.byteLength;
+    const step = async (name, fn) => { const r = await window.__time(fn); out[name] = r.ok ? { ok: true, ms: r.ms } : r; };
+    await step('ouverture : ensureA4SectPr', async () => (await dx.ensureA4SectPr(big)).data.byteLength);
+    await step('ouverture : parseDocx', async () => (await dx.parseDocx(big)).bodyWords);
+    await step('ouverture : prepareDocxForEditor', async () => (await ox.prepareDocxForEditor(big)).byteLength);
+    await step('enregistrement : normalizeDocx', async () => (await ox.normalizeDocx(big)).byteLength);
+    await step('enregistrement : checkDocxXml', async () => (await ox.checkDocxXml(big)).length);
+    // Le même fichier venu de l'extérieur : plafond XML ordinaire (import refusé, lecteur refusé proprement).
+    out.import60 = await window.__time(() => draftOptionsFromFile('long.docx', big));
+    const rb = await window.__time(() => parseBook({ id: 'x', title: 't', author: '', format: 'docx', fileName: 'source.docx', originalName: 'x.docx', size: big.byteLength }, big));
+    let isReader = false;
+    try { await parseBook({ id: 'x', title: 't', author: '', format: 'docx', fileName: 'source.docx', originalName: 'x.docx', size: big.byteLength }, big); } catch (e) { isReader = e instanceof ReaderError; }
+    out.reader60 = { ...rb, isReader };
+    // Bombe dans word/styles.xml (partie que Marginalia ne lit pas, mais que l'éditeur décompresserait).
+    const bomb = await withPart('word/styles.xml', '<?xml version="1.0"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><!--' + 'z'.repeat(120 * 1024 * 1024) + '--></w:styles>');
+    out.stylesBomb = await window.__time(() => draftOptionsFromFile('piege.docx', bomb));
+    const before = window.__store.getState().drafts.length;
+    await window.__store.getState().importFiles([{ name: 'piege.docx', data: bomb }]);
+    out.stylesBombDrafts = window.__store.getState().drafts.length - before;
+    // L'import d'un DOCX ordinaire n'est pas changé.
+    out.importLegit = await window.__time(async () => (await draftOptionsFromFile('discours.docx', fix)).docx.byteLength);
+    // prepareDocxForEditor : une partie au-delà des plafonds n'est plus passée telle quelle à l'éditeur.
+    zl.installZipLimits(4 * 1024 * 1024);
+    try {
+      out.prepareOver = await window.__time(() => ox.prepareDocxForEditor(big));
+    } finally {
+      zl.installZipLimits();
+    }
+    // Seules les erreurs de taille deviennent « trop volumineux ».
+    out.sizeErr = { stack: zl.isSizeError(new RangeError('Maximum call stack size exceeded')), str: zl.isSizeError(new RangeError('Invalid string length')), arr: zl.isSizeError(new RangeError('Invalid array length')), zip: zl.isSizeError(new zl.ZipTooBigError()) };
+    return out;
+  });
+  for (const k of ['ouverture : ensureA4SectPr', 'ouverture : parseDocx', 'ouverture : prepareDocxForEditor', 'enregistrement : normalizeDocx', 'enregistrement : checkDocxXml']) ok(`écrit de 60 Mo de document.xml (${(own.bigZip / 1024 / 1024).toFixed(1)} Mo compressé) — ${k}`, own[k].ok === true, own[k]);
+  ok('… le même fichier importé : refusé (plafond XML des fichiers reçus), message lisible', !own.import60.ok && /trop volumineux/.test(own.import60.msg), own.import60);
+  ok('lecteur : DOCX à document.xml de 60 Mo → ReaderError en français, pas ZipTooBigError', !own.reader60.ok && own.reader60.isReader && own.reader60.name !== 'ZipTooBigError' && /trop volumineux/.test(own.reader60.msg), own.reader60);
+  ok('bombe de 120 Mo dans word/styles.xml : import refusé en < 2 s', !own.stylesBomb.ok && /trop volumineux/.test(own.stylesBomb.msg) && own.stylesBomb.ms < 2000, own.stylesBomb);
+  ok('… importFiles : aucun écrit créé', own.stylesBombDrafts === 0, String(own.stylesBombDrafts));
+  ok('import d’un DOCX ordinaire : inchangé', own.importLegit.ok && own.importLegit.value === fixDocxLen, own.importLegit);
+  ok('prepareDocxForEditor au-delà des plafonds : refus lisible, pas les octets d’origine', !own.prepareOver.ok && /trop volumineux/.test(own.prepareOver.msg), own.prepareOver);
+  ok('erreurs de taille seulement (pas une pile dépassée)', own.sizeErr.stack === false && own.sizeErr.str && own.sizeErr.arr && own.sizeErr.zip, own.sizeErr);
+
   // DOCX légitime : normalizeDocx rend la même chose.
   const docxLegit = await page.evaluate(async (fix) => {
     const { normalizeDocx } = await import('/src/features/editor/ooxml.ts');

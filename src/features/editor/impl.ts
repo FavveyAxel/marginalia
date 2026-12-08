@@ -7,6 +7,7 @@ import type { CreateDraftOptions } from './api';
 import { countDocxWords, ensureA4SectPr, htmlToDocx } from './docx';
 import { templateByKey, templateInfo, type TemplateKey } from './templates';
 import { hasPrivateNotes, isExportOf } from './privateNotes';
+import { checkImportedDocx } from './ooxml';
 import { newDraftFontName } from './view';
 
 export const DRAFT_FILE = 'document.docx';
@@ -72,6 +73,8 @@ export async function openDocxFromDiskImpl(): Promise<Draft | null> {
   if (!f) return null;
   const s = useStore.getState();
   try {
+    // Fichier du disque : parties piégées refusées avant d'entrer dans la bibliothèque (voir draftImport).
+    await checkImportedDocx(f.data);
     // Fichier déjà ouvert comme écrit : on réutilise cet écrit plutôt que d'en créer un second
     // (deux copies de travail réécrivant le même fichier finiraient par s'écraser l'une l'autre).
     const existing = f.path ? s.drafts.find((d) => d.externalPath === f.path) : undefined;

@@ -9,7 +9,7 @@
 //
 // Le même nettoyage retire les signets techniques des citations (`_mglHl_…`, lien
 // citation → extrait) : ils n'ont pas de sens hors de Marginalia.
-import JSZip from 'jszip';
+import { loadOwnZip } from '../../lib/zipLimits';
 
 export const PRIVATE_STYLE_ID = 'MarginaliaNotePrivee';
 /** Préfixe des signets qui relient une citation à son extrait (Highlight). */
@@ -131,7 +131,7 @@ export interface ExportStrip {
  * de citation. Octets d'origine renvoyés s'il n'y a rien à retirer.
  */
 export async function stripForExport(data: ArrayBuffer): Promise<ExportStrip> {
-  const zip = await JSZip.loadAsync(data);
+  const zip = await loadOwnZip(data);
   const f = zip.file('word/document.xml');
   if (!f) throw new Error('Fichier .docx invalide (word/document.xml absent)');
   const r = stripDocumentXml(await f.async('string'));
@@ -150,7 +150,7 @@ export async function stripForExport(data: ArrayBuffer): Promise<ExportStrip> {
 
 /** Le paquet contient-il des notes privées ? */
 export async function hasPrivateNotes(data: ArrayBuffer): Promise<boolean> {
-  const zip = await JSZip.loadAsync(data);
+  const zip = await loadOwnZip(data);
   const xml = (await zip.file('word/document.xml')?.async('string')) ?? '';
   return new RegExp(`<w:pStyle\\s+w:val="${PRIVATE_STYLE_ID}"`).test(xml);
 }
@@ -361,7 +361,7 @@ export function stripClipboard(ed: Any, ev: ClipboardEvent): boolean {
  */
 export async function isExportOf(lib: ArrayBuffer, disk: ArrayBuffer): Promise<boolean> {
   try {
-    const [a, b] = await Promise.all([JSZip.loadAsync(lib), JSZip.loadAsync(disk)]);
+    const [a, b] = await Promise.all([loadOwnZip(lib), loadOwnZip(disk)]);
     const xa = (await a.file('word/document.xml')?.async('string')) ?? '';
     const xb = (await b.file('word/document.xml')?.async('string')) ?? null;
     if (xb === null) return false;

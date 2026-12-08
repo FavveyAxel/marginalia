@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { BookOpen, Check, Clock, Hash, Laptop, Lock, ShieldAlert, Upload, WifiOff, X } from 'lucide-react';
 import { host } from '../../lib/platform';
-import { buildSharePackage, describeCounts, openSharePackage, SHARE_EXTENSION, type ShareSelection, type ShareSummary } from './sharePackage';
+import { buildSharePackage, describeCounts, inspectSharePackage, SHARE_EXTENSION, type ShareSelection, type ShareSummary } from './sharePackage';
 import { applyP2p, errorMessage, fileNameFor, fmtSize, shareNetAvailable, useP2pOk, type WireMeta } from './shareUi';
 import { BigCode, Bridge, ContentChips, FileArt, Steps, Trouble } from './shareVisuals';
 import '../inbox/inbox.css';
@@ -57,7 +57,7 @@ export function ShareDialog({ selection, onClose }: { selection: ShareSelection;
     let alive = true;
     (async () => {
       const { bytes, summary } = await buildSharePackage(selection, { includeBooks: false });
-      const { manifest } = await openSharePackage(bytes);
+      const { manifest } = await inspectSharePackage(bytes);
       if (!alive) return;
       const books = manifest.books.map((b) => ({ title: b.title.slice(0, 90), size: b.size, included: false, sha256: b.sha256, ...(b.format === 'paper' || b.format === 'video' ? { format: b.format } : {}) }));
       setBase({ bytes, summary, books, booksSize: manifest.books.reduce((n, b) => n + (b.sha256 ? b.size : 0), 0) });

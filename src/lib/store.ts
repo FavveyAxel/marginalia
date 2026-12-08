@@ -3,7 +3,7 @@
 // Pour sélectionner un tableau / objet dérivé : useStore(useShallow(sel)).
 // ─────────────────────────────────────────────────────────────
 import { create, type StateCreator } from 'zustand';
-import { mergeCapsule, parseCapsule, rememberCapsule, splitDb, withoutCapsule, type Capsule, type SpaceMemory } from './spaces';
+import { MAX_SPACE_WORDS, mergeCapsule, parseCapsule, rememberCapsule, splitDb, withoutCapsule, type Capsule, type SpaceMemory } from './spaces';
 import { diagError } from './diagScrub';
 import type {
   ActivityEntry,
@@ -1600,6 +1600,7 @@ async function saveIfChanged(force = false): Promise<boolean> {
     return writeDb(full, json);
   }
   const { main, capsules } = splitDb(full, ids, spaceMemory);
+  withSpaceWords(capsules);
   const json = serializeDb(main);
   const spaces: Record<string, string> = {};
   for (const id of ids) {
@@ -1665,6 +1666,44 @@ const dropSpaces = new Set<string>();
 const lastCapsules = new Map<string, string>();
 /** Ce qui a été dans chaque espace ouvert pendant cette session (voir SpaceMemory). */
 const spaceMemory = new Map<string, SpaceMemory>();
+/**
+ * Dictionnaire personnel de chaque espace chiffré ouvert (mots ajoutés au correcteur en rédigeant un de
+ * ses écrits) : écrit dans sa capsule, jamais dans le dictionnaire commun (localStorage, en clair).
+ */
+const spaceWords = new Map<string, string[]>();
+/** Les capsules avec le dictionnaire de leur espace (dernier champ, s'il y a des mots). */
+function withSpaceWords(capsules: Record<string, Capsule>): Record<string, Capsule> {
+  for (const [id, c] of Object.entries(capsules)) {
+    const words = spaceWords.get(id);
+    if (words?.length) capsules[id] = { ...c, dictionary: [...words] };
+  }
+  return capsules;
+}
+/** Mots des dictionnaires des espaces chiffrés ouverts (correcteur). */
+export function openSpaceWords(): string[] {
+  const out = new Set<string>();
+  for (const [id, words] of spaceWords) if (openSpaces.has(id)) for (const w of words) out.add(w);
+  return [...out];
+}
+/** Ajoute un mot au dictionnaire de l'espace `wsId` (ouvert) ; false si l'espace n'est pas ouvert. */
+export function addSpaceWord(wsId: string, word: string): boolean {
+  if (!openSpaces.has(wsId)) return false;
+  const words = spaceWords.get(wsId) ?? [];
+  if (!words.includes(word) && words.length < MAX_SPACE_WORDS) {
+    spaceWords.set(wsId, [...words, word]);
+    scheduleSave();
+  }
+  return true;
+}
+/** Écrits des espaces chiffrés ouverts : id d'écrit → id de l'espace (ce que leurs capsules contiennent). */
+export function sealedDraftSpaces(s: State = useStore.getState()): Map<string, string> {
+  const out = new Map<string, string>();
+  const db = pickDb(s);
+  const ids = openSpaceIds(db);
+  if (!ids.length) return out;
+  for (const [ws, c] of Object.entries(splitDb(db, ids, spaceMemory).capsules)) for (const d of c.drafts) out.set(d.id, ws);
+  return out;
+}
 /** Espaces chiffrés ouverts, dans l'ordre où l'enregistrement les traite. */
 const openSpaceIds = (db: Database) => db.workspaces.filter((w) => w.encrypted && openSpaces.has(w.id)).map((w) => w.id).sort();
 /** Ce que l'enregistrement met dans la capsule de `wsId` (un élément rangé dans deux espaces chiffrés n'est que dans une). */
@@ -1694,6 +1733,7 @@ export const isSpaceLocked = (s: State, wsId: string) => !!s.workspaces.find((w)
 export function spaceOpened(wsId: string, capsule: Capsule | null): void {
   openSpaces.add(wsId);
   if (capsule) spaceMemory.set(wsId, rememberCapsule(capsule));
+  if (capsule?.dictionary?.length) spaceWords.set(wsId, [...capsule.dictionary]);
   const s = useStore.getState();
   rawSet({ ...(capsule ? dbPatch(mergeCapsule(pickDb(s), capsule)) : {}), unlockedSpaces: [...openSpaces] });
 }
@@ -1710,7 +1750,7 @@ export async function spaceClosing(wsId: string): Promise<void> {
   for (let turn = 0; ; turn++) {
     if (!(await saveNow())) throw new Error('Enregistrement impossible : l’espace reste ouvert pour ne rien perdre.');
     const db = pickDb(useStore.getState());
-    const capsule = splitDb(db, openSpaceIds(db), spaceMemory).capsules[wsId];
+    const capsule = withSpaceWords(splitDb(db, openSpaceIds(db), spaceMemory).capsules)[wsId];
     if (!capsule) throw new Error('Cet espace n’est pas ouvert.');
     if (JSON.stringify(capsule) !== lastCapsules.get(wsId)) {
       if (turn >= 5) throw new Error('L’espace change encore : réessayez dans un instant.');
@@ -1722,6 +1762,7 @@ export async function spaceClosing(wsId: string): Promise<void> {
     openSpaces.delete(wsId);
     lastCapsules.delete(wsId);
     spaceMemory.delete(wsId);
+    spaceWords.delete(wsId);
     // Les notifications encore affichées peuvent citer ce contenu, ou proposer de l'ouvrir : retirées.
     rawSet({ ...dbPatch(withoutCapsule(db, capsule)), unlockedSpaces: [...openSpaces], toasts: [] });
     lastSaved = '';
@@ -1735,6 +1776,10 @@ export async function spaceUnsealed(wsId: string): Promise<boolean> {
   if (ok) {
     openSpaces.delete(wsId);
     spaceMemory.delete(wsId);
+    // Plus chiffré : ses mots rejoignent le dictionnaire commun (comme son contenu, la base commune).
+    const words = spaceWords.get(wsId);
+    spaceWords.delete(wsId);
+    if (words?.length) void import('../features/editor/spell/client').then((m) => m.addPersonalWords(words)).catch(() => undefined);
     rawSet({ unlockedSpaces: [...openSpaces] });
   } else dropSpaces.delete(wsId);
   return ok;

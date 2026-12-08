@@ -1086,7 +1086,7 @@ function Editor({ draft }: { draft: Draft }) {
         : 'Enregistrement automatique dans Marginalia';
 
   const editable = phase === 'ready' && !loadGuard;
-  const spell = useSpellcheck(() => engineRef.current, phase === 'ready', editable);
+  const spell = useSpellcheck(() => engineRef.current, phase === 'ready', editable, draft.id);
   // Teinte de la page selon le thème ou le réglage « Page » (affichage seulement, view.ts).
   const [pageTint, setPageTint] = usePageTint(hostRef, phase === 'ready');
   // Mode concentration (focus.tsx) : interface effacée pendant la frappe, paragraphes estompés,

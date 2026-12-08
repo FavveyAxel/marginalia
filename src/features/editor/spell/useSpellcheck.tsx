@@ -7,6 +7,7 @@ import { BookPlus, ChevronDown, EyeOff, SpellCheck } from 'lucide-react';
 import type { DocEngine } from '../engine';
 import { Popover, usePop } from '../Popover';
 import { readIgnoreProper, readSpellEnabled, spellClient, spellProofingConfig, writeIgnoreProper, writeSpellEnabled } from './client';
+import { sealedDraftSpaces } from '../../../lib/store';
 import './spell.css';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -36,7 +37,10 @@ export interface Spellcheck {
   addToDictionary: () => void;
 }
 
-export function useSpellcheck(engine: () => DocEngine | null, ready: boolean, editable: boolean): Spellcheck {
+/** `draftId` : écrit rédigé (ses mots ajoutés au dictionnaire vont dans celui de son espace chiffré, s'il en a un). */
+export function useSpellcheck(engine: () => DocEngine | null, ready: boolean, editable: boolean, draftId?: string): Spellcheck {
+  const draftRef = useRef(draftId);
+  draftRef.current = draftId;
   const [enabled, setEnabled] = useState(readSpellEnabled);
   const [ignoreProper, setIgnoreProperState] = useState(readIgnoreProper);
   const [status, setStatus] = useState('idle');
@@ -166,7 +170,8 @@ export function useSpellcheck(engine: () => DocEngine | null, ready: boolean, ed
     const m = menuRef.current;
     setMenu(null);
     if (!m) return;
-    spellClient().addToDictionary(m.word);
+    const id = draftRef.current;
+    spellClient().addToDictionary(m.word, id ? (sealedDraftSpaces().get(id) ?? null) : null);
     // effacement immédiat ; le worker ne le signalera plus
     pres()?.proofingManager?.ignoreWord(m.word);
     pres()?.editor?.view?.focus();

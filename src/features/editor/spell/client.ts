@@ -6,6 +6,7 @@ import affAsset from '../../../../node_modules/dictionary-fr/index.aff?url';
 import dicAsset from '../../../../node_modules/dictionary-fr/index.dic?url';
 import type { Miss } from './core';
 import type { SpellRequest, SpellResponse } from './protocol';
+import { addSpaceWord, openSpaceWords } from '../../../lib/store';
 
 // ── Préférences (localStorage, tolérant aux erreurs) ──
 const ENABLED_KEY = 'marginalia.ed.spellcheck';
@@ -55,6 +56,12 @@ function savePersonal(words: string[]): void {
   } catch {
     /* indisponible : le mot reste ajouté pour la session */
   }
+}
+/** Mots ajoutés au dictionnaire commun (espace dont on retire le chiffrement : ses mots y passent). */
+export function addPersonalWords(words: string[]): void {
+  const list = personalWords();
+  const add = words.filter((w) => !list.includes(w));
+  if (add.length) savePersonal([...list, ...add]);
 }
 
 // ── Worker ──
@@ -122,7 +129,9 @@ class SpellClient {
       };
       w.onerror = (e) => reject(new Error(e.message || 'Correcteur indisponible'));
       const abs = (u: string) => new URL(u, document.baseURI).href;
-      this.post({ type: 'init', affUrl: abs(affAsset), dicUrl: abs(dicAsset), personal: personalWords() });
+      const personal = [...new Set([...personalWords(), ...openSpaceWords()])];
+      this.sent = new Set(personal);
+      this.post({ type: 'init', affUrl: abs(affAsset), dicUrl: abs(dicAsset), personal });
     });
     this.readyP.catch(() => {
       // nouvel essai possible plus tard
@@ -169,8 +178,23 @@ class SpellClient {
     });
   }
 
+  /** Mots déjà confiés au worker (dictionnaire commun + dictionnaires des espaces ouverts). */
+  private sent = new Set<string>();
+  /** Espace ouvert depuis le chargement du dictionnaire : ses mots rejoignent le worker (en mémoire). */
+  private syncSpaceWords(): void {
+    let added = false;
+    for (const w of openSpaceWords()) {
+      if (this.sent.has(w)) continue;
+      this.sent.add(w);
+      this.post({ type: 'add', word: w });
+      added = true;
+    }
+    if (added) this.cache.clear();
+  }
+
   async check(segments: { id: string; text: string }[]) {
     await this.ready();
+    this.syncSpaceWords();
     const r = await this.call({ type: 'check', segments, ignoreProper: this.ignoreProper });
     if (r.type !== 'checked') return [];
     this.timings.lastCheckMs = Math.round(r.ms * 10) / 10;
@@ -191,14 +215,23 @@ class SpellClient {
     return r.suggestions;
   }
 
-  /** Ajoute `word` au dictionnaire personnel (persistant). */
-  addToDictionary(word: string): void {
-    const list = personalWords();
-    if (!list.includes(word)) {
-      list.push(word);
-      savePersonal(list);
+  /**
+   * Ajoute `word` au dictionnaire personnel (persistant). `spaceId` : l'écrit appartient à cet espace
+   * chiffré (ouvert) ; le mot va dans le dictionnaire de l'espace (sa capsule, chiffrée), pas dans le
+   * dictionnaire commun (localStorage, en clair).
+   */
+  addToDictionary(word: string, spaceId?: string | null): void {
+    // Espace fermé entre-temps : le mot reste ajouté pour la session seulement (jamais en clair).
+    if (spaceId) addSpaceWord(spaceId, word);
+    else {
+      const list = personalWords();
+      if (!list.includes(word)) {
+        list.push(word);
+        savePersonal(list);
+      }
     }
     this.cache.clear();
+    this.sent.add(word);
     this.post({ type: 'add', word });
   }
 }

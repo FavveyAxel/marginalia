@@ -161,9 +161,11 @@ const api = {
   },
 
   // Fichier d'un espace chiffré ouvert : contenu déposé dans (ou retiré du) processus des secrets.
-  storeFile: async (bookId, fileName, data) => {
-    const sealed = await ipcRenderer.invoke('marginalia:fileSealed', bookId);
-    return ipcRenderer.invoke('marginalia:storeFile', bookId, fileName, sealed ? await deposit(data) : data);
+  // `opts.space` : élément nouveau d'un espace chiffré ouvert, scellé dès sa première écriture.
+  storeFile: async (bookId, fileName, data, opts) => {
+    const space = opts && typeof opts === 'object' && typeof opts.space === 'string' ? opts.space : undefined;
+    const sealed = await ipcRenderer.invoke('marginalia:fileSealed', bookId, space);
+    return ipcRenderer.invoke('marginalia:storeFile', bookId, fileName, sealed ? await deposit(data) : data, space ? { space } : undefined);
   },
   readFile: async (bookId, fileName) => {
     const r = await ipcRenderer.invoke('marginalia:readFile', bookId, fileName);

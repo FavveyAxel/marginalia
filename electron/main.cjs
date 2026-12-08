@@ -1556,6 +1556,7 @@ const sp = {
   owners: new Map(), // id de fichier (livre, écrit) → id d'espace
   ids: new Map(), // id d'espace → éléments de sa capsule (« collection:id »), pour repérer ce qui y entre
   pending: new Set(), // fichiers entrés dans un espace, pas encore scellés (écrit dans la base : reprise après coupure)
+  fresh: new Set(), // éléments nouveaux scellés dès leur première écriture (storeFile { space }), pas encore cités par une capsule
   keysLost: false, // des capsules sans clés (base modifiée, ou restauration partielle) : aucun nouveau mot de passe
   base: null, // dernière base reçue de l'interface (sans les champs ci-dessus)
   meta: { version: null, items: null },
@@ -1849,6 +1850,7 @@ function absorbSpaces(data) {
   sp.owners.clear();
   sp.ids.clear();
   sp.pending.clear();
+  sp.fresh.clear();
   sp.keysLost = false;
   sp.ks = null;
   sp.base = null;
@@ -2135,14 +2137,39 @@ async function saveWithSpacesNow(json, meta, extra) {
         await transferSpaceFiles(id, wsId, next[0]);
         sp.owners.set(id, next[0]);
       } else {
+        // Élément nouveau que rien ne cite encore (la base envoyée précède son arrivée dans le store) :
+        // il reste à l'espace, scellé, jusqu'à l'enregistrement qui le montre.
+        if (sp.fresh.has(id) && !fileInMain(id)) continue;
         await releaseSpaceFiles(wsId, [id]);
         sp.owners.delete(id);
       }
     }
   }
+  // Éléments nouveaux scellés dès leur première écriture (storeFile { space }) : cités par la capsule de
+  // leur espace, ils y sont adoptés ; rangés ailleurs (base commune, autre espace), ils le quittent, même
+  // si la capsule de leur espace n'a pas changé ; cités nulle part encore, ils attendent, scellés.
+  for (const id of [...sp.fresh]) {
+    const ws = sp.owners.get(id);
+    if (!ws || (got.has(ws) && got.get(ws).now.has(id))) {
+      sp.fresh.delete(id);
+      continue;
+    }
+    if (!spaceReady(ws)) continue;
+    const next = [...got].find(([w, o]) => w !== ws && o.now.has(id));
+    if (next) {
+      await transferSpaceFiles(id, ws, next[0]);
+      sp.owners.set(id, next[0]);
+      sp.fresh.delete(id);
+    } else if (fileInMain(id)) {
+      await releaseSpaceFiles(ws, [id]);
+      sp.owners.delete(id);
+      sp.fresh.delete(id);
+    }
+  }
   // 3. Ce qui entre dans un espace.
   const toSeal = [];
   const entered = new Set();
+  const enteredFiles = new Set(); // fichiers communs jusqu'ici (peut-être aussi dans une copie de côté)
   for (const [wsId, g] of got) {
     for (const id of g.now) {
       const cur = sp.owners.get(id);
@@ -2467,14 +2494,35 @@ dataHandle('marginalia:spaces', async (event, op, args) => {
 // Fichiers d'un espace chiffré : le contenu en clair va du rendu au processus des secrets (et retour)
 // par leur canal direct ; ce processus-ci ne lit et n'écrit que le chiffré, et garde toutes les
 // vérifications (chemin, espace propriétaire, espace verrouillé).
-dataHandle('marginalia:fileSealed', async (_e, id) => {
+/**
+ * Élément NOUVEAU d'un espace ouvert (`space`, donné par le rendu) : il appartient à l'espace dès sa
+ * première écriture, scellée, jamais en clair sur le disque (même après une coupure avant
+ * l'enregistrement de la base). La capsule suivante décide ensuite (voir saveWithSpacesNow).
+ * Déjà à un espace : il y reste.
+ */
+function claimForSpace(id, space) {
+  if (space === undefined) return;
+  if (!spacesKit.isSpaceId(space) || !spaceReady(space)) throw new SpaceLockedError();
+  if (sp.owners.has(id)) return;
+  sp.owners.set(id, space);
+  sp.pending.add(id); // un fichier de cet élément déjà écrit en clair reste lisible, et sera scellé
+  sp.fresh.add(id);
+}
+const spaceOpt = (opts) => (opts && typeof opts === 'object' && opts.space !== undefined ? String(opts.space) : undefined);
+dataHandle('marginalia:fileSealed', async (_e, id, space) => {
   libraryPath(id, 'x'); // identifiant vérifié
-  const ws = sp.owners.get(id);
+  const ws = sp.owners.get(id) || (typeof space === 'string' && spacesKit.isSpaceId(space) ? space : null);
   return !!ws && spaceReady(ws);
 });
-dataHandle('marginalia:storeFile', async (_e, id, fileName, data) => {
+dataHandle('marginalia:storeFile', async (_e, id, fileName, data, opts) => {
   const file = libraryPath(id, fileName);
-  await secretsOp(() => withFileLock(file, async () => writeAtomic(file, await encodeFileFor(id, fileName, data))));
+  const space = spaceOpt(opts);
+  await secretsOp(() =>
+    withFileLock(file, async () => {
+      claimForSpace(id, space);
+      return writeAtomic(file, await encodeFileFor(id, fileName, data));
+    }),
+  );
 });
 dataHandle('marginalia:readFile', async (_e, id, fileName) => {
   const r = await secretsOp(async () => decodeFile(id, fileName, await fsp.readFile(libraryPath(id, fileName))));

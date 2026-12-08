@@ -2,7 +2,7 @@
 // Aucune dépendance au moteur d'édition : génération et contrôle des .docx par JSZip.
 import type { Draft } from '../../lib/types';
 import { host } from '../../lib/platform';
-import { uid, useStore } from '../../lib/store';
+import { newItemSpace, uid, useStore } from '../../lib/store';
 import type { CreateDraftOptions } from './api';
 import { countDocxWords, ensureA4SectPr, htmlToDocx } from './docx';
 import { templateByKey, templateInfo, type TemplateKey } from './templates';
@@ -33,7 +33,12 @@ export async function createDraftImpl(opts: CreateDraftOptions): Promise<Draft> 
   } catch {
     /* comptage indicatif */
   }
-  await host.storeFile(id, DRAFT_FILE, data);
+  // Écrit créé dans un espace chiffré ouvert (il y est rangé plus bas, ou par l'import lancé depuis
+  // l'espace) : scellé dès sa première écriture. Rangé finalement ailleurs, il redevient commun.
+  const s0 = useStore.getState();
+  const r0 = s0.route;
+  const space = newItemSpace(s0.settings.activeWorkspaceId) ?? newItemSpace(r0.name === 'workspace' || r0.name === 'import' ? r0.workspaceId : null);
+  await host.storeFile(id, DRAFT_FILE, data, space ? { space } : undefined);
   const now = Date.now();
   const draft: Draft = {
     id,

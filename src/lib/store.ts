@@ -814,7 +814,9 @@ export const useStore = create<State>()(tracked((set, get) => ({
         // pourrait porter « /../ » ou un octet nul (« x./../../evil » → « source./evil »).
         const safeExt = (sniffedExt ?? ext).toLowerCase();
         const fileName = `source.${/^[a-z0-9]{1,8}$/.test(safeExt) ? safeExt : 'bin'}`;
-        await host.storeFile(id, fileName, f.data);
+        // Import dans un espace chiffré ouvert : le fichier est scellé dès sa première écriture.
+        const space = target && newItemSpace(target.workspaceId);
+        await host.storeFile(id, fileName, f.data, space ? { space } : undefined);
         const book: Book = {
           id,
           title: meta.title,
@@ -1723,6 +1725,13 @@ export function sealedBookIds(s: State = useStore.getState()): Set<string> {
   const ids = openSpaceIds(db);
   if (!ids.length) return new Set();
   return new Set(Object.values(splitDb(db, ids, spaceMemory).capsules).flatMap((c) => c.books.map((b) => b.id)));
+}
+/**
+ * Élément nouveau rangé dans `wsId` : l'espace, s'il est chiffré et ouvert (ses fichiers sont alors
+ * scellés dès leur première écriture, voir HostApi.storeFile) ; sinon undefined.
+ */
+export function newItemSpace(wsId: string | null | undefined, s: State = useStore.getState()): string | undefined {
+  return wsId && openSpaces.has(wsId) && s.workspaces.some((w) => w.id === wsId && w.encrypted) ? wsId : undefined;
 }
 /** Espace chiffré dont le contenu n'est pas chargé. */
 export const isSpaceLocked = (s: State, wsId: string) => !!s.workspaces.find((w) => w.id === wsId)?.encrypted && !s.unlockedSpaces.includes(wsId);

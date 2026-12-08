@@ -534,8 +534,11 @@ export interface HostApi {
   pickFiles(): Promise<PickedFile[]>;
   /** Sélecteur de dossier : son contenu compatible, sous-dossiers compris ; null si annulé. */
   pickFolder?(): Promise<PickedFolder | null>;
-  /** Copie le fichier source dans la bibliothèque de l'app. */
-  storeFile(bookId: string, fileName: string, data: ArrayBuffer): Promise<void>;
+  /**
+   * Copie le fichier source dans la bibliothèque de l'app. `opts.space` : élément NOUVEAU d'un espace
+   * chiffré ouvert (app de bureau) : le fichier est scellé dès sa première écriture, jamais en clair.
+   */
+  storeFile(bookId: string, fileName: string, data: ArrayBuffer, opts?: { space?: string }): Promise<void>;
   readFile(bookId: string, fileName: string): Promise<ArrayBuffer>;
   deleteFile(bookId: string, fileName: string): Promise<void>;
   /** Boîte « Enregistrer sous » ; renvoie false si annulé. */

@@ -321,12 +321,13 @@ try {
   fs.writeFileSync(path.join(collab, 'index.json'), JSON.stringify(['partage-chiffre', 'partage-commun']));
   await launch();
   await page.waitForFunction(() => true);
+  const readIdx = () => { try { return JSON.parse(fs.readFileSync(path.join(collab, 'index.json'), 'utf8')); } catch { return []; } };
   const t0 = Date.now();
-  while (Date.now() - t0 < 15000 && fs.existsSync(path.join(collab, 'memoire-partage-chiffre.json'))) await wait(300);
+  // Le fichier est retiré, puis l'index réécrit : on attend les deux.
+  while (Date.now() - t0 < 15000 && (fs.existsSync(path.join(collab, 'memoire-partage-chiffre.json')) || readIdx().includes('partage-chiffre'))) await wait(300);
   ok(!fs.existsSync(path.join(collab, 'memoire-partage-chiffre.json')), 'mémoire de travail à plusieurs d’un espace chiffré : retirée du disque');
   ok(fs.existsSync(path.join(collab, 'memoire-partage-commun.json')), 'mémoire d’un espace commun : gardée');
-  let idx = [];
-  try { idx = JSON.parse(fs.readFileSync(path.join(collab, 'index.json'), 'utf8')); } catch {}
+  const idx = readIdx();
   ok(!idx.includes('partage-chiffre') && idx.includes('partage-commun'), 'index des mémoires mis à jour', idx);
   await quit();
   const finalLeak = diskHas(SECRET);

@@ -19,7 +19,14 @@
 //   • ses fichiers (library/<id>/…) : MGLSPC2\0 (8) | marque de l'espace (8) | IV (12) | AES-256-GCM |
 //     étiquette (16). L'en-tête (avec la marque) ET l'emplacement du fichier (« id/nom ») sont
 //     authentifiés : un fichier scellé ne peut pas être mis à la place d'un autre. Les fichiers écrits
-//     par la 3.59 (MGLSPC1, sans l'emplacement) restent lisibles.
+//     par la 3.59 (MGLSPC1, sans l'emplacement) restent lisibles jusqu'à leur conversion (au
+//     déverrouillage, voir main.cjs) ; ensuite, la capsule de l'espace le note (drapeau FILES_V2) et un
+//     fichier MGLSPC1 est refusé.
+//   • capsule (depuis la 3.63) : MGLCAP2\0 (8) | marque (8) | génération (8, entier non signé) |
+//     drapeaux (1) | IV (12) | AES-256-GCM | étiquette (16), tout l'en-tête authentifié. La génération
+//     croît à chaque scellement : comparée à un repère gardé hors de la base (spaces-anchor.json), elle
+//     révèle une capsule plus ancienne remise à la place de la dernière. Les capsules MGLSPC1 (sans
+//     génération) restent lisibles (génération 0) et sont rescellées au format courant.
 'use strict';
 
 const crypto = require('node:crypto');
@@ -99,27 +106,104 @@ function ownerOf(sk, buf, wsIds) {
 }
 
 // ── Capsule d'un espace (dans la base) ──
-/** `json` : texte ou octets UTF-8 (mêmes octets sur le disque dans les deux cas). */
-function sealCapsule(sk, wsId, json) {
+const CAP_MAGIC = Buffer.from('MGLCAP2\0', 'latin1');
+const CAP_HEAD = CAP_MAGIC.length + MARK_LEN + 8 + 1; // magie | marque | génération | drapeaux
+/** Drapeau de capsule : tous les fichiers de l'espace sont au format MGLSPC2 (MGLSPC1 refusé). */
+const FILES_V2 = 1;
+const MAX_GEN = Number.MAX_SAFE_INTEGER;
+const isGen = (n) => Number.isSafeInteger(n) && n >= 0 && n <= MAX_GEN;
+const isCapsule2 = (buf) => !!buf && buf.length >= CAP_HEAD + IV_LEN + TAG_LEN && Buffer.compare(buf.subarray(0, CAP_MAGIC.length), CAP_MAGIC) === 0;
+
+/**
+ * `json` : texte ou octets UTF-8 (mêmes octets sur le disque dans les deux cas). `opts.gen` :
+ * génération (entier ≥ 0), `opts.flags` : drapeaux (FILES_V2). Toujours au format MGLCAP2.
+ */
+function sealCapsule(sk, wsId, json, opts = {}) {
+  const gen = opts.gen === undefined ? 0 : opts.gen;
+  const flags = opts.flags === undefined ? 0 : opts.flags;
+  if (!isGen(gen)) throw new Error('Génération de capsule invalide');
+  if (!Number.isInteger(flags) || flags < 0 || flags > 255) throw new Error('Drapeaux de capsule invalides');
   const bytes = Buffer.isBuffer(json) ? json : Buffer.from(String(json), 'utf8');
   const packed = zlib.deflateRawSync(bytes, { level: 6 });
+  const key = spaceKey(sk, wsId);
   try {
-    return seal(sk, wsId, packed).toString('base64');
+    const g = Buffer.alloc(8);
+    g.writeBigUInt64BE(BigInt(gen));
+    const head = Buffer.concat([CAP_MAGIC, markOf(sk, wsId), g, Buffer.from([flags])]);
+    const iv = crypto.randomBytes(IV_LEN);
+    const c = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_LEN });
+    c.setAAD(head);
+    const body = [c.update(packed), c.final()];
+    return Buffer.concat([head, iv, ...body, c.getAuthTag()]).toString('base64');
   } finally {
     packed.fill(0);
+    key.fill(0);
   }
 }
-/** Capsule ouverte, en octets UTF-8 (effaçables, contrairement à une chaîne). */
-function openCapsuleBytes(sk, wsId, b64) {
-  const plain = open(sk, wsId, Buffer.from(String(b64 || ''), 'base64'));
+/**
+ * Capsule ouverte : { bytes (JSON en octets UTF-8, effaçables), gen, flags, legacy }. Une capsule
+ * MGLSPC1 (3.59 à 3.62) s'ouvre encore : génération 0, aucun drapeau, legacy = true.
+ */
+function openCapsuleInfo(sk, wsId, b64) {
+  const buf = Buffer.from(String(b64 || ''), 'base64');
+  let plain;
+  let gen = 0;
+  let flags = 0;
+  let legacy = false;
+  if (isCapsule2(buf)) {
+    const bad = () => {
+      const e = new Error('Capsule illisible (autre espace, autre clé ou base endommagée)');
+      e.code = 'MG_BADKEY';
+      return e;
+    };
+    if (!crypto.timingSafeEqual(buf.subarray(CAP_MAGIC.length, CAP_MAGIC.length + MARK_LEN), markOf(sk, wsId))) throw bad();
+    const g = buf.readBigUInt64BE(CAP_MAGIC.length + MARK_LEN);
+    if (g > BigInt(MAX_GEN)) throw bad();
+    const key = spaceKey(sk, wsId);
+    try {
+      const d = crypto.createDecipheriv('aes-256-gcm', key, buf.subarray(CAP_HEAD, CAP_HEAD + IV_LEN), { authTagLength: TAG_LEN });
+      d.setAAD(buf.subarray(0, CAP_HEAD));
+      d.setAuthTag(buf.subarray(buf.length - TAG_LEN));
+      plain = Buffer.concat([d.update(buf.subarray(CAP_HEAD + IV_LEN, buf.length - TAG_LEN)), d.final()]);
+    } catch {
+      throw bad();
+    } finally {
+      key.fill(0);
+    }
+    gen = Number(g);
+    flags = buf[CAP_MAGIC.length + MARK_LEN + 8];
+  } else {
+    // Ancien format : seulement MGLSPC1 (un fichier MGLSPC2 n'est jamais une capsule) ; le reste est
+    // refusé par open() comme avant (« invalide », ou MG_BADKEY).
+    if (hasMagic(buf, MAGIC2)) {
+      const e = new Error('Capsule illisible (autre espace, autre clé ou base endommagée)');
+      e.code = 'MG_BADKEY';
+      throw e;
+    }
+    plain = open(sk, wsId, buf);
+    legacy = true;
+  }
   try {
-    return zlib.inflateRawSync(plain, { maxOutputLength: MAX_CAPSULE });
+    return { bytes: zlib.inflateRawSync(plain, { maxOutputLength: MAX_CAPSULE }), gen, flags, legacy };
   } finally {
     plain.fill(0);
   }
 }
+/** Capsule ouverte, en octets UTF-8 (effaçables, contrairement à une chaîne). */
+function openCapsuleBytes(sk, wsId, b64) {
+  return openCapsuleInfo(sk, wsId, b64).bytes;
+}
 function openCapsule(sk, wsId, b64) {
   return openCapsuleBytes(sk, wsId, b64).toString('utf8');
+}
+/**
+ * Repère de génération d'un espace (spaces-anchor.json) : HMAC de la clé maîtresse sur l'espace et la
+ * génération. Le repère n'est pas secret ; il ne peut pas être fabriqué sans la clé, ni passer d'un
+ * espace à l'autre.
+ */
+function genMac(sk, wsId, gen) {
+  if (!isGen(gen)) throw new Error('Génération invalide');
+  return crypto.createHmac('sha256', sk).update(`marginalia:space-gen:${wsId}:${gen}`).digest('hex');
 }
 
 // ── Fichier de clés (spaces.json) ──
@@ -179,4 +263,4 @@ function capsuleIds(capsule) {
 }
 
 const isLegacyFile = (buf) => hasMagic(buf, MAGIC);
-module.exports = { MAGIC, MAGIC2, isLegacyFile, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleIds };
+module.exports = { MAGIC, MAGIC2, CAP_MAGIC, FILES_V2, isLegacyFile, isCapsule2, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleIds };

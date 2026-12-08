@@ -200,6 +200,18 @@ const sec = {
 const needsKey = () => !!sec.ks && (!!sec.ks.enabled || !!sec.ks.migration);
 const isLocked = () => sec.orphan || (needsKey() && !sec.dek);
 const writeSealed = () => !!sec.ks && !!sec.ks.enabled;
+// Tests de reprise (mode e2e seulement ; variables MARGINALIA_* retirées de l'app empaquetée) : arrêt
+// brutal du processus à un point nommé d'une conversion, MARGINALIA_E2E_CRASH_AT=<point>[#<n>] (n-ième passage).
+const CRASH_AT = E2E ? String(process.env.MARGINALIA_E2E_CRASH_AT || '') : '';
+const crashHits = new Map();
+function crashPoint(name) {
+  if (!CRASH_AT) return;
+  const [point, nth] = CRASH_AT.split('#');
+  if (point !== name) return;
+  const n = (crashHits.get(name) || 0) + 1;
+  crashHits.set(name, n);
+  if (n >= (Number(nth) || 1)) process.kill(process.pid, 'SIGKILL');
+}
 function encodeOut(buf) {
   if (!writeSealed()) return buf;
   if (!sec.dek) throw new vault.LockedError();
@@ -1557,6 +1569,7 @@ const sp = {
   ids: new Map(), // id d'espace → éléments de sa capsule (« collection:id »), pour repérer ce qui y entre
   pending: new Set(), // fichiers entrés dans un espace, pas encore scellés (écrit dans la base : reprise après coupure)
   fresh: new Set(), // éléments nouveaux scellés dès leur première écriture (storeFile { space }), pas encore cités par une capsule
+  gens: new Map(), // id d'espace ouvert → génération de sa dernière capsule (voir le repère, spaces-anchor.json)
   keysLost: false, // des capsules sans clés (base modifiée, ou restauration partielle) : aucun nouveau mot de passe
   base: null, // dernière base reçue de l'interface (sans les champs ci-dessus)
   meta: { version: null, items: null },
@@ -1878,6 +1891,7 @@ function absorbSpaces(data) {
   sp.ids.clear();
   sp.pending.clear();
   sp.fresh.clear();
+  sp.gens.clear();
   sp.keysLost = false;
   sp.ks = null;
   sp.base = null;
@@ -2028,6 +2042,49 @@ async function refreshBackupKeys() {
   }, 'clés d’une copie de secours');
 }
 const ownedBy = (wsId) => [...sp.owners].filter(([, ws]) => ws === wsId).map(([id]) => id);
+
+// ── Repère des générations de capsules (spaces-anchor.json) ──
+// Chaque capsule porte une génération authentifiée, qui croît à chaque scellement. Le repère garde, HORS
+// de la base, la dernière génération écrite de chaque espace, avec un HMAC de la clé maîtresse (calculé
+// par le processus des secrets) : une capsule plus ancienne remise dans db.json (copie de la base,
+// sauvegarde, synchronisation) se voit au déverrouillage. Ordre : la base d'abord, le repère ensuite ;
+// une coupure entre les deux laisse un repère en retard (sans effet), jamais en avance.
+// Limites : remettre aussi un ancien repère, ou le supprimer, n'est pas détecté (rien sur le disque ne
+// résiste à un retour en arrière de tout le dossier) ; une restauration le met de côté.
+const anchorFile = () => path.join(userData(), 'spaces-anchor.json');
+async function readAnchor() {
+  const out = new Map();
+  let j;
+  try {
+    j = JSON.parse(await fsp.readFile(anchorFile(), 'utf8'));
+  } catch {
+    return out; // absent (jamais écrit, ou mis de côté par une restauration) ou illisible
+  }
+  const gens = j && j.v === 1 && j.gens && typeof j.gens === 'object' && !Array.isArray(j.gens) ? j.gens : {};
+  for (const [ws, e] of Object.entries(gens)) {
+    if (spacesKit.isSpaceId(ws) && e && spacesKit.isGen(e.n) && typeof e.mac === 'string' && /^[0-9a-f]{64}$/.test(e.mac)) out.set(ws, { n: e.n, mac: e.mac });
+  }
+  return out;
+}
+const macEq = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+let anchorChain = Promise.resolve();
+/** Repère mis à jour pour les espaces `set` (génération de sp.gens) ; `remove` : espaces qui ne sont plus chiffrés. */
+function updateAnchor(set, remove = []) {
+  const run = anchorChain
+    .catch(() => {})
+    .then(async () => {
+      const gens = await readAnchor();
+      const ids = set.filter((ws) => sp.gens.has(ws));
+      if (ids.length) {
+        const macs = await secretsCall('spGenMac', { pairs: ids.map((ws) => [ws, sp.gens.get(ws)]) });
+        ids.forEach((ws, i) => macs[i] && gens.set(ws, { n: sp.gens.get(ws), mac: macs[i] }));
+      }
+      for (const ws of remove) gens.delete(ws);
+      await writeAtomic(anchorFile(), Buffer.from(JSON.stringify({ v: 1, gens: Object.fromEntries(gens) }), 'utf8'));
+    });
+  anchorChain = run.catch((e) => diag('espaces', 'repère des générations', e && e.message));
+  return anchorChain;
+}
 /** Livres et écrits de la base commune (dernière base reçue de l'interface, ou lue sur le disque). */
 function mainFileIds() {
   const out = new Set();
@@ -2238,10 +2295,11 @@ async function saveWithSpacesNow(json, meta, extra) {
     const h = handleOf(ref);
     if (!spacesKit.isSpaceId(wsId) || !h) throw new Error('Espace invalide');
     if (!spaceReady(wsId)) throw new SpaceLockedError();
-    const r = await secretsCall('spSealCapsule', { wsId, h });
+    const gen = (sp.gens.get(wsId) || 0) + 1;
+    const r = await secretsCall('spSealCapsule', { wsId, h, gen, flags: 0 });
     if (sp.hashes.get(wsId) === r.hash && sp.blobs.has(wsId)) continue;
     const now = new Set(r.fileIds.filter((id) => spacesKit.isSpaceId(id) && !fileInMain(id)));
-    got.set(wsId, { hash: r.hash, blob: r.blob, ids: new Set(r.ids), now });
+    got.set(wsId, { hash: r.hash, blob: r.blob, gen, ids: new Set(r.ids), now });
   }
   for (const wsId of drop) if ((sp.blobs.has(wsId) || ownedBy(wsId).length) && !spaceReady(wsId)) throw new SpaceLockedError();
 
@@ -2300,11 +2358,13 @@ async function saveWithSpacesNow(json, meta, extra) {
     }
     sp.blobs.set(wsId, g.blob);
     sp.hashes.set(wsId, g.hash);
+    sp.gens.set(wsId, g.gen);
     toSeal.push([wsId, [...g.now].filter((id) => sp.owners.get(id) === wsId)]);
     const known = sp.ids.get(wsId) || new Set();
     for (const k of g.ids) if (!known.has(k) && !inMain.has(k)) entered.add(k);
     sp.ids.set(wsId, g.ids);
   }
+  const dropped = [];
   for (const wsId of drop) {
     if (!sp.blobs.has(wsId) && !ownedBy(wsId).length) continue;
     const ids = ownedBy(wsId);
@@ -2312,11 +2372,15 @@ async function saveWithSpacesNow(json, meta, extra) {
     sp.blobs.delete(wsId);
     sp.hashes.delete(wsId);
     sp.ids.delete(wsId);
+    sp.gens.delete(wsId);
     sp.unlocked.delete(wsId);
+    dropped.push(wsId);
   }
   sp.base = json;
   sp.meta = meta;
   await queueSave(composeDb(json), meta);
+  // Base écrite (capsules comprises) : le repère suit, jamais avant.
+  if (got.size || dropped.length) await updateAnchor([...got.keys()], dropped);
   let sealed = false;
   for (const [wsId, ids] of toSeal) {
     if (!spaceReady(wsId)) continue;
@@ -2423,6 +2487,41 @@ async function openSpaceContent(wsId) {
   sp.hashes.set(wsId, c.hash);
   sp.ids.set(wsId, new Set(c.ids));
   sp.unlocked.add(wsId);
+  // Génération de la capsule comparée au repère (hors de la base) : une capsule plus ancienne que la
+  // dernière écrite a été remise à sa place.
+  let warning = null;
+  let gen = c.gen;
+  const mark = (await readAnchor()).get(wsId);
+  let anchorOk = false;
+  if (mark) {
+    const [mac] = await secretsCall('spGenMac', { pairs: [[wsId, mark.n]] }).catch(() => [null]);
+    if (!macEq(mac, mark.mac)) {
+      warning = 'Impossible de vérifier que le contenu de cet espace est le plus récent : son repère de version a été modifié.';
+      diag('espaces', 'repère de génération invalide');
+    } else if (mark.n > c.gen) {
+      warning =
+        'Le contenu de cet espace est plus ancien que la dernière version enregistrée sur cet ordinateur (une copie plus ancienne de la base a été remise en place). ' +
+        'Si vous ne l’avez pas fait vous-même, restaurez une sauvegarde récente.';
+      diag('espaces', 'capsule plus ancienne que le repère', { capsule: c.gen, repere: mark.n });
+      gen = mark.n;
+    } else anchorOk = mark.n === c.gen;
+  }
+  sp.gens.set(wsId, gen);
+  // Ancien format (sans génération), ou capsule plus ancienne que le repère : rescellée au format courant,
+  // avec une génération au-dessus du repère (l'avertissement est donné une fois, pas à chaque ouverture).
+  let resealed = false;
+  if ((c.legacy || gen > c.gen) && sp.base != null) {
+    try {
+      const r = await secretsCall('spResealCapsule', { wsId, blob: sp.blobs.get(wsId), gen: gen + 1, flags: 0 });
+      if (r.hash !== c.hash) throw new Error('empreinte différente');
+      sp.blobs.set(wsId, r.blob);
+      sp.gens.set(wsId, gen + 1);
+      resealed = true;
+      crashPoint('capsule-reseal');
+    } catch (e) {
+      diag('espaces', 'capsule non rescellée', e && e.message);
+    }
+  }
   // La liste des fichiers de l'espace est refaite d'après la capsule (authentifiée) : celle de la base
   // est en clair, donc modifiable. Un fichier que la capsule cite et qui n'était plus noté est repris
   // (et scellé s'il était resté en clair) ; un fichier noté que la capsule ne cite pas est relâché.
@@ -2449,8 +2548,20 @@ async function openSpaceContent(wsId) {
   }
   // Reprise : des fichiers de l'espace pas encore scellés (coupure pendant un enregistrement).
   await sealSpaceFiles(wsId, ownedBy(wsId)).catch((e) => diag('espaces', 'scellement des fichiers', e && e.message));
-  if (sp.base != null) await queueSave(composeDb(sp.base), sp.meta).catch((e) => diag('espaces', 'enregistrement', e && e.message));
-  return { ok: true, capsule };
+  let saved = false;
+  if (sp.base != null) {
+    try {
+      await queueSave(composeDb(sp.base), sp.meta);
+      saved = true;
+    } catch (e) {
+      diag('espaces', 'enregistrement', e && e.message);
+    }
+  }
+  // Repère absent, invalide ou en retard : rétabli d'après la capsule écrite (jamais avant la base).
+  if (resealed) crashPoint('capsule-anchor');
+  if (saved && (resealed || !anchorOk)) await updateAnchor([wsId]);
+  if (warning) notify(warning, 'error');
+  return warning ? { ok: true, capsule, warning } : { ok: true, capsule };
 }
 /** Itinéraire où le rendu neuf reprend (identifiants seulement), après un verrouillage. */
 function routeParam(route) {
@@ -2488,6 +2599,8 @@ const spaceOps = {
     sp.ks = made.ks;
     sp.skLoaded = true;
     await saveSpaceKeys();
+    // Nouvelle clé maîtresse : un repère laissé par une autre clé ne vaut plus rien.
+    await fsp.rm(anchorFile(), { force: true }).catch(() => {});
     diag('espaces', 'mot de passe créé');
     return { ok: true, recoveryKey: revealRef(made.rh) };
   },
@@ -5045,6 +5158,9 @@ async function restoreFullBackup() {
     };
     await move(dbPath(), path.join(aside, 'db.json'));
     await move(dbPath() + '.bak', path.join(aside, 'db.json.bak'));
+    // Repère des générations des espaces chiffrés : la sauvegarde remet des capsules plus anciennes,
+    // voulues ; le repère repart de ce qu'elle contient.
+    await move(anchorFile(), path.join(aside, 'spaces-anchor.json'));
     if (newLibrary) await move(libraryRoot(), path.join(aside, 'library'));
     // 4. Mise en place de la sauvegarde.
     if (newLibrary) await move(newLibrary, libraryRoot());

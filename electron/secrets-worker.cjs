@@ -93,6 +93,14 @@ const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
 const listOf = (set) => [...set];
 const ctxOf = (c) => (typeof c === 'string' ? c : undefined);
 
+/** Fichier MGLSPC1 (3.59) refusé : l'espace a été converti, un tel fichier a été mis là par quelqu'un d'autre. */
+function refuseLegacy(b) {
+  if (!spacesKit.isLegacyFile(b)) return;
+  const e = new Error('Fichier d’espace chiffré à l’ancien format, alors que cet espace a été converti : refusé.');
+  e.code = 'MG_BADKEY';
+  throw e;
+}
+
 function checkNew(pw) {
   try {
     vault.checkNewPassword(pw);
@@ -183,33 +191,64 @@ const ops = {
   },
 
   // ── Capsules ──
+  /** `gen`, `flags`, `legacy` : génération et drapeaux authentifiés de la capsule (voir spaces.cjs). */
   spOpenCapsule({ wsId, blob }) {
-    const bytes = spacesKit.openCapsuleBytes(needSk(), wsId, blob);
+    const { bytes, gen, flags, legacy } = spacesKit.openCapsuleInfo(needSk(), wsId, blob);
     const json = bytes.toString('utf8');
     const parsed = JSON.parse(json); // lève : capsule illisible
     const hash = sha256(bytes);
     bytes.fill(0);
-    return { hash, ids: listOf(spacesKit.capsuleIds(parsed)), fileIds: listOf(spacesKit.capsuleFileOwners(parsed)), rh: putReveal(json) };
+    return { hash, gen, flags, legacy, ids: listOf(spacesKit.capsuleIds(parsed)), fileIds: listOf(spacesKit.capsuleFileOwners(parsed)), rh: putReveal(json) };
   },
-  spSealCapsule({ wsId, h }) {
+  spSealCapsule({ wsId, h, gen, flags }) {
     const k = needSk();
     const bytes = takeBytes(h);
     try {
       const capsule = JSON.parse(bytes.toString('utf8'));
       if (!capsule || typeof capsule !== 'object' || Array.isArray(capsule)) throw new Error('Espace invalide');
-      return { hash: sha256(bytes), blob: spacesKit.sealCapsule(k, wsId, bytes), ids: listOf(spacesKit.capsuleIds(capsule)), fileIds: listOf(spacesKit.capsuleFileOwners(capsule)) };
+      return { hash: sha256(bytes), blob: spacesKit.sealCapsule(k, wsId, bytes, { gen, flags }), ids: listOf(spacesKit.capsuleIds(capsule)), fileIds: listOf(spacesKit.capsuleFileOwners(capsule)) };
     } finally {
       bytes.fill(0);
     }
+  },
+  /**
+   * Capsule rescellée telle quelle (même contenu) avec une génération et des drapeaux nouveaux : ancien
+   * format converti, conversion des fichiers notée, repère de génération rétabli. La nouvelle capsule
+   * est rouverte et comparée à l'ancienne avant d'être rendue : jamais une capsule qui ne s'ouvre pas.
+   */
+  spResealCapsule({ wsId, blob, gen, flags }) {
+    const k = needSk();
+    const old = spacesKit.openCapsuleInfo(k, wsId, blob);
+    try {
+      const hash = sha256(old.bytes);
+      const out = spacesKit.sealCapsule(k, wsId, old.bytes, { gen, flags });
+      const back = spacesKit.openCapsuleInfo(k, wsId, out);
+      const same = sha256(back.bytes) === hash && back.gen === gen && back.flags === flags && !back.legacy;
+      back.bytes.fill(0);
+      if (!same) throw new Error('Capsule rescellée : vérification échouée');
+      return { blob: out, hash };
+    } finally {
+      old.bytes.fill(0);
+    }
+  },
+  /** Repères de génération : [[wsId, gen], …] → HMAC de chacun (voir spacesKit.genMac). */
+  spGenMac({ pairs }) {
+    const k = needSk();
+    return (Array.isArray(pairs) ? pairs : []).map((p) => (Array.isArray(p) && spacesKit.isSpaceId(p[0]) && spacesKit.isGen(p[1]) ? spacesKit.genMac(k, p[0], p[1]) : null));
   },
 
   // ── Fichiers d'un espace ──
   spOwnerOf({ head, wsIds }) {
     return spacesKit.ownerOf(needSk(), asBuffer(head), Array.isArray(wsIds) ? wsIds : []);
   },
-  /** Fichier ouvert pour le rendu (retrait par poignée) ; `toMain` : fichier qui QUITTE l'espace (redevient commun). */
-  spOpenFile({ wsId, buf, ctx, toMain }) {
-    const plain = spacesKit.open(needSk(), wsId, asBuffer(buf), ctxOf(ctx));
+  /**
+   * Fichier ouvert pour le rendu (retrait par poignée) ; `toMain` : fichier qui QUITTE l'espace (redevient
+   * commun) ; `v2only` : les fichiers de l'espace ont été convertis, un fichier MGLSPC1 est refusé.
+   */
+  spOpenFile({ wsId, buf, ctx, toMain, v2only }) {
+    const b = asBuffer(buf);
+    if (v2only) refuseLegacy(b);
+    const plain = spacesKit.open(needSk(), wsId, b, ctxOf(ctx));
     if (toMain) return exact(plain);
     return { rh: putReveal(plain) };
   },
@@ -222,11 +261,46 @@ const ops = {
       plain.fill(0);
     }
   },
-  spTransferFile({ from, to, buf, ctx }) {
+  spTransferFile({ from, to, buf, ctx, v2only }) {
     const k = needSk();
-    const plain = spacesKit.open(k, from, asBuffer(buf), ctxOf(ctx));
+    const b = asBuffer(buf);
+    if (v2only) refuseLegacy(b);
+    const plain = spacesKit.open(k, from, b, ctxOf(ctx));
     try {
       return exact(spacesKit.seal(k, to, plain, ctxOf(ctx)));
+    } finally {
+      plain.fill(0);
+    }
+  },
+  /**
+   * Conversion d'un fichier MGLSPC1 (3.59) en MGLSPC2 (emplacement `ctx` authentifié) : le fichier
+   * converti est rouvert et comparé à l'original avant d'être rendu. `hash` : empreinte du contenu en
+   * clair, que le processus principal compare à celle du fichier relu sur le disque (spFileHash).
+   */
+  spUpgradeFile({ wsId, buf, ctx }) {
+    const k = needSk();
+    const b = asBuffer(buf);
+    if (!spacesKit.isLegacyFile(b) || typeof ctx !== 'string') throw new Error('Conversion : fichier inattendu');
+    const plain = spacesKit.open(k, wsId, b);
+    try {
+      const hash = sha256(plain);
+      const out = spacesKit.seal(k, wsId, plain, ctx);
+      const back = spacesKit.open(k, wsId, out, ctx);
+      const same = sha256(back) === hash;
+      back.fill(0);
+      if (!same) throw new Error('Conversion : vérification échouée');
+      return { buf: exact(out), hash };
+    } finally {
+      plain.fill(0);
+    }
+  },
+  /** Empreinte du contenu d'un fichier MGLSPC2 de l'espace (vérification après écriture). */
+  spFileHash({ wsId, buf, ctx }) {
+    const b = asBuffer(buf);
+    if (spacesKit.isLegacyFile(b) || typeof ctx !== 'string') throw new Error('Fichier inattendu');
+    const plain = spacesKit.open(needSk(), wsId, b, ctx);
+    try {
+      return sha256(plain);
     } finally {
       plain.fill(0);
     }

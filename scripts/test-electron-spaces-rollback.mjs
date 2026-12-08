@@ -1,0 +1,200 @@
+// Espaces chiffrés : capsule plus ancienne remise à la place de la dernière (Electron, de bout en bout).
+//   1. Chaque scellement de la capsule augmente sa génération (authentifiée, format MGLCAP2) ; le repère
+//      spaces-anchor.json (hors de la base, HMAC de la clé maîtresse) suit, après l'écriture de la base.
+//   2. Une ancienne capsule remise dans db.json : au déverrouillage, avertissement visible ; la capsule est
+//      rescellée au-dessus du repère (l'avertissement n'est donné qu'une fois).
+//   3. Repère modifié à la main : avertissement (vérification impossible), puis repère rétabli.
+//   4. Capsule à l'ancien format (MGLSPC1, 3.59 à 3.62) : s'ouvre, rescellée au format courant, sans
+//      avertissement ; arrêt brutal pendant ce rescellement (avant l'écriture de la base, puis entre la base
+//      et le repère) : rien de perdu, la conversion reprend ou est déjà faite.
+//   5. Une restauration de sauvegarde met le repère de côté : pas de faux avertissement après.
+// Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-rollback.mjs
+import { _electron as electron } from 'playwright-core';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import zlib from 'node:zlib';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const K = require(path.join(ROOT, 'electron/spaces.cjs'));
+const ok = (c, m, extra = '') => {
+  console.log((c ? 'OK   ' : 'ÉCHEC ') + m + (extra !== '' ? ' — ' + (typeof extra === 'string' ? extra : JSON.stringify(extra)) : ''));
+  if (!c) process.exitCode = 1;
+  return c;
+};
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-spaces-rollback-'));
+const UD = path.join(home, 'donnees');
+const DB = path.join(UD, 'db.json');
+const ANCHOR = path.join(UD, 'spaces-anchor.json');
+const PW = 'mot de passe des espaces 4471';
+let app, page;
+async function launch(extraEnv = {}) {
+  app = await electron.launch({
+    executablePath: path.join(ROOT, 'node_modules/electron/dist/electron'),
+    args: ['--no-sandbox', ROOT],
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home, MARGINALIA_E2E: '1', MARGINALIA_E2E_USER_DATA: UD, VITE_DEV_SERVER_URL: '', ...extraEnv },
+    timeout: 120000,
+  });
+  page = await app.firstWindow();
+  await page.setViewportSize({ width: 1280, height: 860 }).catch(() => {});
+  await page.waitForFunction(() => window.__store && window.__store.getState().ready, null, { timeout: 120000 });
+  await page.evaluate(() => window.__store.getState().updateSettings({ tourDone: true, mascot: 'off' }));
+}
+const quit = async () => { if (app) await app.close().catch(() => {}); app = null; };
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const st = (fn, arg) => page.evaluate(fn, arg);
+const flush = async () => { await st(() => window.__store.getState().updateSettings({})); await wait(900); };
+const db = () => JSON.parse(fs.readFileSync(DB, 'utf8'));
+const anchor = () => { try { return JSON.parse(fs.readFileSync(ANCHOR, 'utf8')); } catch { return null; } };
+/** Génération et format de la capsule écrite dans la base (en-tête, sans clé). */
+function capInfo(b64) {
+  const b = Buffer.from(b64, 'base64');
+  const magic = b.subarray(0, 8).toString('latin1');
+  return magic === 'MGLCAP2\0' ? { v2: true, gen: Number(b.readBigUInt64BE(16)), flags: b[24] } : { v2: false, magic };
+}
+/** Lance l'app avec un arrêt brutal prévu ; rend quand le processus est mort. */
+async function launchToCrash(point, action) {
+  await launch({ MARGINALIA_E2E_CRASH_AT: point });
+  const proc = app.process();
+  const dead = new Promise((r) => (proc.exitCode !== null || proc.signalCode ? r() : proc.once('exit', r)));
+  await Promise.race([action().catch(() => {}), dead]);
+  await Promise.race([dead, wait(20000)]);
+  const killed = proc.signalCode === 'SIGKILL';
+  app = null;
+  return killed;
+}
+const unlockApi = (ws) => st(({ ws, pw }) => window.marginalia.spaces.unlock(ws, pw), { ws, pw: PW });
+
+try {
+  // ── Préparation : un écrit dans « Privé », chiffré par l'interface ──
+  await launch();
+  const seed = await st(async () => {
+    const s = () => window.__store.getState();
+    const prive = s().createWorkspace('Privé').id;
+    s().navigate({ name: 'workspace', workspaceId: prive, groupId: null });
+    await new Promise((r) => setTimeout(r, 300));
+    await s().importFiles([{ name: 'Journal.md', data: new TextEncoder().encode('# Journal\n\nTexte du journal.\n').buffer }]);
+    const d = s().drafts[0];
+    if (!s().wsItems.some((i) => i.workspaceId === prive && i.refId === d.id)) s().addToWorkspace(prive, null, 'draft', d.id);
+    return { prive, draft: d.id };
+  });
+  await flush();
+  await page.click(`[data-ws-id="${seed.prive}"]`, { button: 'right' });
+  await page.getByRole('menuitem', { name: 'Chiffrer cet espace…' }).click();
+  await page.waitForSelector('[data-testid="space-encrypt-dialog"]');
+  await page.fill('[data-testid="space-new-password"]', PW);
+  await page.fill('[data-testid="space-new-password2"]', PW);
+  await page.click('[data-testid="space-encrypt-go"]');
+  await page.waitForSelector('[data-testid="space-recovery"]');
+  await page.check('[data-testid="space-kept"]');
+  await page.click('[data-testid="space-encrypt-go"]');
+  await page.waitForSelector('[data-testid="space-encrypt-dialog"]', { state: 'detached', timeout: 30000 });
+  await flush();
+
+  // ── 1. Générations croissantes, repère qui suit ──
+  const rename = async (t) => { await st(({ id, t }) => window.__store.getState().patch('drafts', id, { title: t }), { id: seed.draft, t }); await flush(); await flush(); };
+  await rename('Version-ANCIENNE');
+  const g1 = capInfo(db().sealedSpaces[seed.prive]);
+  const oldBlob = db().sealedSpaces[seed.prive];
+  await rename('Version-RECENTE');
+  const g2 = capInfo(db().sealedSpaces[seed.prive]);
+  ok(g1.v2 && g2.v2 && g2.gen > g1.gen, 'capsule au format MGLCAP2, génération qui croît à chaque scellement', { g1, g2 });
+  const a2 = anchor();
+  ok(a2 && a2.gens && a2.gens[seed.prive] && a2.gens[seed.prive].n === g2.gen && /^[0-9a-f]{64}$/.test(a2.gens[seed.prive].mac), 'repère hors de la base : dernière génération écrite, avec son HMAC', a2);
+  ok(!JSON.stringify(a2).includes('Version-RECENTE'), 'le repère ne contient aucun contenu');
+  await quit();
+
+  // ── 2. Ancienne capsule remise dans la base ──
+  const j = db();
+  j.sealedSpaces[seed.prive] = oldBlob;
+  fs.writeFileSync(DB, JSON.stringify(j));
+  await launch();
+  const r1 = await unlockApi(seed.prive);
+  ok(r1.ok === true && /plus ancien/.test(r1.warning || ''), 'capsule plus ancienne que le repère : ouverte, avec un avertissement', r1.ok ? r1.warning : r1);
+  ok(r1.ok && r1.capsule.includes('Version-ANCIENNE') && !r1.capsule.includes('Version-RECENTE'), 'le contenu ouvert est bien l’ancien (rien n’est inventé)');
+  const toast = await page.waitForFunction(() => document.body.innerText.includes('plus ancien que la dernière version'), null, { timeout: 10000 }).then(() => true, () => false);
+  ok(toast, 'avertissement affiché à l’écran');
+  await wait(500);
+  const g3 = capInfo(db().sealedSpaces[seed.prive]);
+  ok(g3.v2 && g3.gen > g2.gen && anchor().gens[seed.prive].n === g3.gen, 'capsule rescellée au-dessus du repère, repère à jour', { g3, repere: anchor().gens[seed.prive].n });
+  await quit();
+  await launch();
+  const r2 = await unlockApi(seed.prive);
+  ok(r2.ok === true && !r2.warning, 'déverrouillage suivant : plus d’avertissement', r2.warning || '');
+  await quit();
+
+  // ── 3. Repère modifié à la main ──
+  const a = anchor();
+  a.gens[seed.prive].n += 50; // génération gonflée, HMAC d'origine
+  fs.writeFileSync(ANCHOR, JSON.stringify(a));
+  await launch();
+  const r3 = await unlockApi(seed.prive);
+  ok(r3.ok === true && /repère/.test(r3.warning || ''), 'repère altéré : contenu ouvert, avertissement (vérification impossible)', r3.ok ? r3.warning : r3);
+  await wait(500);
+  const g4 = capInfo(db().sealedSpaces[seed.prive]);
+  ok(anchor().gens[seed.prive].n === g4.gen, 'repère rétabli d’après la capsule écrite', { repere: anchor().gens[seed.prive].n, capsule: g4.gen });
+  await quit();
+  await launch();
+  const r4 = await unlockApi(seed.prive);
+  ok(r4.ok === true && !r4.warning, 'ensuite : plus d’avertissement', r4.warning || '');
+  await quit();
+
+  // ── 4. Capsule à l'ancien format (MGLSPC1), arrêts brutaux pendant sa conversion ──
+  const sk = await K.unlock(db().spaceKeys, PW);
+  const toLegacy = () => {
+    const d = db();
+    const info = K.openCapsuleInfo(sk, seed.prive, d.sealedSpaces[seed.prive]);
+    d.sealedSpaces[seed.prive] = K.seal(sk, seed.prive, zlib.deflateRawSync(info.bytes)).toString('base64');
+    fs.writeFileSync(DB, JSON.stringify(d));
+    fs.rmSync(ANCHOR, { force: true });
+    return info.bytes.toString('utf8');
+  };
+  const legacyJson = toLegacy();
+  ok(!capInfo(db().sealedSpaces[seed.prive]).v2, 'préparation : capsule MGLSPC1, pas de repère');
+  const k1 = await launchToCrash('capsule-reseal', () => unlockApi(seed.prive));
+  ok(k1, 'arrêt brutal après le rescellement, avant l’écriture de la base');
+  ok(!capInfo(db().sealedSpaces[seed.prive]).v2 && K.openCapsule(sk, seed.prive, db().sealedSpaces[seed.prive]) === legacyJson, 'base intacte : ancienne capsule, toujours lisible');
+  const k2 = await launchToCrash('capsule-anchor', () => unlockApi(seed.prive));
+  ok(k2, 'arrêt brutal après l’écriture de la base, avant le repère');
+  const g5 = capInfo(db().sealedSpaces[seed.prive]);
+  ok(g5.v2 && K.openCapsule(sk, seed.prive, db().sealedSpaces[seed.prive]) === legacyJson, 'base : capsule convertie (MGLCAP2), même contenu', g5);
+  await launch();
+  const r5 = await unlockApi(seed.prive);
+  ok(r5.ok === true && !r5.warning && r5.capsule === legacyJson, 'reprise : ouverte sans avertissement, contenu identique', r5.warning || '');
+  await wait(500);
+  ok(anchor() && anchor().gens[seed.prive].n === capInfo(db().sealedSpaces[seed.prive]).gen, 'repère posé après la conversion');
+  // Une capsule MGLSPC2 (format des fichiers) n'est jamais acceptée comme capsule.
+  ok((() => { try { K.openCapsuleInfo(sk, seed.prive, K.seal(sk, seed.prive, zlib.deflateRawSync(Buffer.from('{}')), `${seed.draft}/document.docx`).toString('base64')); return false; } catch { return true; } })(), 'un fichier scellé (MGLSPC2) n’est pas accepté comme capsule');
+  await quit();
+
+  // ── 5. Restauration d'une sauvegarde : repère mis de côté, pas de faux avertissement ──
+  await launch();
+  const before = await unlockApi(seed.prive);
+  ok(before.ok, 'espace ouvert avant la restauration');
+  const backupFile = path.join(home, 'sauvegarde.json');
+  fs.writeFileSync(backupFile, JSON.stringify({ ...db(), sealedSpaces: { ...db().sealedSpaces, [seed.prive]: oldBlob } }));
+  await app.evaluate(({ dialog, Menu }, f) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [f] });
+    dialog.showMessageBox = async () => ({ response: 0 });
+    dialog.showErrorBox = (t, m) => { globalThis.__restoreError = m; };
+    const find = (items) => { for (const i of items) { if (i.label === 'Restaurer une sauvegarde…') return i; if (i.submenu) { const r = find(i.submenu.items); if (r) return r; } } return null; };
+    find(Menu.getApplicationMenu().items).click();
+  }, backupFile);
+  const moved = await (async () => { for (let i = 0; i < 100; i++) { if (!fs.existsSync(ANCHOR)) return true; await wait(200); } return false; })();
+  await wait(1500);
+  await page.waitForFunction(() => window.__store && window.__store.getState().ready, null, { timeout: 60000 });
+  ok(moved && fs.readdirSync(path.join(UD, 'backups')).some((n) => n.startsWith('avant-restauration-') && fs.existsSync(path.join(UD, 'backups', n, 'spaces-anchor.json'))), 'restauration : repère mis de côté avec l’état précédent', await app.evaluate(() => globalThis.__restoreError || ''));
+  const r6 = await unlockApi(seed.prive);
+  ok(r6.ok === true && !r6.warning && r6.capsule.includes('Version-ANCIENNE'), 'après la restauration : capsule de la sauvegarde ouverte, sans avertissement', r6.ok ? r6.warning || '' : r6);
+  sk.fill(0);
+  await quit();
+} catch (e) {
+  console.log('ÉCHEC exception — ' + (e && e.stack ? e.stack : e));
+  process.exitCode = 1;
+} finally {
+  await quit();
+  fs.rmSync(home, { recursive: true, force: true });
+}
+console.log(process.exitCode ? '\nDes vérifications ont échoué.' : '\nToutes les vérifications sont passées.');

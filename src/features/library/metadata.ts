@@ -211,7 +211,10 @@ async function loadPdfjs() {
 async function pdfMeta(f: PickedFile): Promise<Partial<BookMetadata>> {
   const pdfjs = await loadPdfjs();
   // pdf.js peut transférer (détacher) le tampon : on lui donne une copie.
-  const task = pdfjs.getDocument({ data: new Uint8Array(f.data.slice(0)) });
+  const task = pdfjs.getDocument({
+    data: new Uint8Array(f.data.slice(0)),
+    isEvalSupported: false,
+  });
   const pdf = await task.promise;
   try {
     let title = '';

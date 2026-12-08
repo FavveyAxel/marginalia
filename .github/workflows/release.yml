@@ -53,6 +53,8 @@ jobs:
     steps:
       - name: Récupérer le code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Node ${{ env.NODE_VERSION }}
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -213,6 +215,7 @@ jobs:
             package.json
           sparse-checkout-cone-mode: false
           path: src
+          persist-credentials: false
 
       # Mise à jour automatique : manifeste latest.json (nom, SHA-256 et taille des 4 copies à nom fixe)
       # signé Ed25519 avec la clé privée du secret MARGINALIA_UPDATE_KEY (PEM PKCS8), vérifié par la clé

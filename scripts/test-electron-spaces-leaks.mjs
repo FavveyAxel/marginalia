@@ -178,6 +178,28 @@ try {
   await lockSpace(seed.prive);
   ok((await clip()) === 'COPIE-ESPACE-FERME', 'copie faite espace fermé : laissée au verrouillage', await clip());
 
+  // ── 1e bis. Copie suivie aussitôt d'un effacement (verrouillage dans la foulée) : l'empreinte en cours de
+  // relevé est attendue, pas abandonnée ──
+  await unlock(seed.prive);
+  await setClip('COPIE-COURSE-VERROU');
+  await st(async () => {
+    const g = window.marginalia.clipboardGuard;
+    void g.mark('space'); // pas attendu : l'effacement suit tout de suite
+    await g.wipe();
+  });
+  ok((await clip()) === '', 'copie puis effacement aussitôt (moins de 450 ms) : presse-papiers vidé', await clip());
+  // ── 1e ter. Linux : sélection primaire (clic du milieu) vidée au verrouillage d'un espace ouvert ──
+  const selSupported = await app.evaluate(({ clipboard }) => process.platform === 'linux' && !!clipboard.selection);
+  if (!selSupported) ok(true, 'sélection primaire : sans objet sur cette plateforme');
+  else {
+    await app.evaluate(({ clipboard }) => clipboard.selection.writeText('SELECTION-PRIMAIRE-ESPACE'));
+    const selBefore = await app.evaluate(({ clipboard }) => clipboard.selection.readText());
+    await lockSpace(seed.prive);
+    const selAfter = await app.evaluate(({ clipboard }) => clipboard.selection.readText());
+    ok(selBefore === 'SELECTION-PRIMAIRE-ESPACE' && selAfter === '', 'sélection primaire (Linux) : vidée au verrouillage', { selBefore, selAfter });
+  }
+  if (await st(() => window.__store.getState().unlockedSpaces.length)) await lockSpace(seed.prive);
+
   // ── 2. Dictionnaire personnel : mot ajouté dans un écrit de l'espace ──
   await unlock(seed.prive);
   await st(() => localStorage.removeItem('marginalia.ed.spell.personal'));
@@ -285,7 +307,7 @@ try {
   await quit();
 
   // ── 1f. Clé de secours copiée, fenêtre restée ouverte : effacée après le délai (raccourci à 2,5 s) ──
-  await launch({ MARGINALIA_E2E_CLIP_SECRET_MS: '2500' });
+  await launch({ MARGINALIA_E2E_CLIP_SECRET_MS: '2500', MARGINALIA_E2E_FAKE_SAFESTORAGE: '1' });
   await unlock(seed.prive);
   await page.click(`[data-ws-id="${seed.prive}"]`, { button: 'right' });
   await page.getByRole('menuitem', { name: 'Mot de passe des espaces chiffrés…' }).click();
@@ -301,6 +323,25 @@ try {
   const gone = await waitClip((v) => v !== key2, 4000);
   ok(gone !== key2, 'nouvelle clé de secours : effacée après le délai, fenêtre encore ouverte', await page.isVisible('[data-testid="space-password-dialog"]') ? 'fenêtre ouverte' : 'fenêtre fermée');
   await page.keyboard.press('Escape');
+  await page.waitForSelector('[data-testid="space-password-dialog"]', { state: 'detached', timeout: 10000 }).catch(() => {});
+  // ── 1g. Clé de secours des Réglages copiée par le repli execCommand (presse-papiers web refusé), espace
+  // ouvert : elle reste « clé de secours » (effacée après le délai), la copie générique ne la requalifie pas ──
+  await setClip('AVANT-REPLI');
+  await st(() => window.__store.getState().navigate({ name: 'settings' }));
+  await page.waitForSelector('#set-encrypt [role="switch"]', { timeout: 15000 });
+  await page.click('#set-encrypt [role="switch"]');
+  await page.waitForSelector('.sec-dialog[data-step="intro"]');
+  await page.locator('.sec-dialog .btn-primary', { hasText: 'Continuer' }).click();
+  await page.waitForSelector('.sec-key[data-key]', { timeout: 20000 });
+  const key3 = await page.getAttribute('.sec-key', 'data-key');
+  await st(() => { navigator.clipboard.writeText = () => Promise.reject(new Error('refusé (test)')); });
+  await page.locator('.sec-key-actions button').first().click();
+  ok((await waitClip((v) => v === key3)) === key3, 'Réglages, repli execCommand : la clé est copiée');
+  const gone3 = await waitClip((v) => v !== key3, 5000);
+  ok(gone3 !== key3 && (await page.isVisible('.sec-key[data-key]')), 'Réglages, repli execCommand, espace ouvert : clé effacée après le délai (fenêtre encore ouverte)', gone3 === key3 ? 'toujours là' : '');
+  await page.locator('.sec-dialog .btn', { hasText: 'Annuler' }).first().click();
+  await page.waitForSelector('.sec-key[data-key]', { state: 'detached', timeout: 10000 });
+  await st(() => { delete navigator.clipboard.writeText; }); // presse-papiers web rendu
   // Fermeture de l'app : ce qui a été copié espace ouvert est effacé (journal de diagnostic).
   const diagLog = () => { try { return fs.readFileSync(path.join(UD, 'diagnostic.log'), 'utf8'); } catch { return ''; } };
   const before = (diagLog().match(/presse-papiers vidé/g) || []).length;

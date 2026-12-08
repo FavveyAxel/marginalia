@@ -368,6 +368,8 @@ function RecoveryKeyCard({ token, value }: { token: string; value: string }) {
     } catch {
       const ta = document.createElement('textarea');
       ta.value = value;
+      // Marquée comme la clé : la copie reste « clé de secours » (effacée après une minute), pas « espace ».
+      ta.setAttribute('data-key', '');
       document.body.appendChild(ta);
       ta.select();
       document.execCommand('copy');

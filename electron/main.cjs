@@ -1579,7 +1579,7 @@ class SpaceLockedError extends Error {
 // ici l'empreinte de ce que contient alors le presse-papiers, et on ne le vide que s'il la contient
 // encore : ce que l'utilisateur a copié ailleurs depuis n'est jamais effacé.
 const CLIP_SECRET_MS = E2E && Number(process.env.MARGINALIA_E2E_CLIP_SECRET_MS) > 0 ? Number(process.env.MARGINALIA_E2E_CLIP_SECRET_MS) : 60000;
-const clip = { hash: null, kind: null, timer: null, seq: 0 };
+const clip = { hash: null, kind: null, timer: null, seq: 0, pending: null };
 /** Empreinte de tout ce que contient le presse-papiers (chaque format) ; null s'il est vide ou illisible. */
 async function clipboardHash() {
   try {
@@ -1609,14 +1609,22 @@ function clipboardMark(kind) {
   const take = async (tries) => {
     const h = await clipboardHash();
     if (seq !== clip.seq) return;
-    if (!h && tries > 0) return void setTimeout(() => take(tries - 1), 150);
+    if (!h && tries > 0) {
+      await sleep(150);
+      return take(tries - 1);
+    }
     if (clip.timer) clearTimeout(clip.timer);
     clip.timer = null;
     clip.hash = h;
     clip.kind = h ? kind : null;
     if (h && kind === 'secret') clip.timer = setTimeout(() => clipboardWipe('secret'), CLIP_SECRET_MS);
   };
-  take(3);
+  // Relevé en cours : un effacement demandé entre-temps (copie puis verrouillage aussitôt) l'attend.
+  const p = take(3).catch(() => {});
+  clip.pending = p;
+  p.then(() => {
+    if (clip.pending === p) clip.pending = null;
+  });
 }
 /**
  * Vide le presse-papiers s'il contient encore ce que l'app y a mis (`kind` : seulement ce genre-là).
@@ -1624,14 +1632,32 @@ function clipboardMark(kind) {
  */
 let clipWiping = Promise.resolve(false);
 function clipboardWipe(kind) {
-  if (kind && clip.kind !== kind) return clipWiping;
-  clip.seq++; // une empreinte en cours de relevé est abandonnée
-  if (clip.timer) clearTimeout(clip.timer);
-  const h = clip.hash;
-  Object.assign(clip, { hash: null, kind: null, timer: null });
-  if (!h) return clipWiping;
-  clipWiping = clipWiping.then(() => clipboardWipeNow(h)).catch(() => false);
+  clipWiping = clipWiping
+    .then(async () => {
+      // Empreinte en cours de relevé (copie faite juste avant) : attendue, pas abandonnée.
+      if (clip.pending) await clip.pending;
+      if (kind && clip.kind !== kind) return false;
+      clip.seq++; // un relevé commencé après cette demande est abandonné
+      if (clip.timer) clearTimeout(clip.timer);
+      const h = clip.hash;
+      Object.assign(clip, { hash: null, kind: null, timer: null });
+      return h ? clipboardWipeNow(h) : false;
+    })
+    .catch(() => false);
   return clipWiping;
+}
+/**
+ * Linux : la sélection primaire (texte surligné, collé au clic du milieu) garde ce qui a été sélectionné
+ * dans un espace ouvert ; vidée au verrouillage et à la fermeture si un espace était ouvert. Elle n'a pas
+ * d'empreinte relevée : elle est vidée quoi qu'elle contienne.
+ */
+function selectionWipe() {
+  if (process.platform !== 'linux') return;
+  try {
+    if (clipboard.selection) clipboard.selection.clear();
+  } catch {
+    /* sélection indisponible (pas de serveur graphique) */
+  }
 }
 async function clipboardWipeNow(h) {
   if ((await clipboardHash()) !== h) return false;
@@ -1809,6 +1835,7 @@ handle('marginalia:secrets-port', (event, known) => {
 });
 
 function lockAllSpaces() {
+  if (sp.unlocked.size) selectionWipe();
   sp.unlocked.clear();
   sp.skLoaded = false;
   secretsStop();
@@ -2478,6 +2505,7 @@ const spaceOps = {
     await waitSaves();
     sp.unlocked.delete(wsId);
     await clipboardWipe(); // ce qui a été copié de l'espace (ou d'un autre espace ouvert) ne lui survit pas
+    selectionWipe();
     // Le processus des secrets a vu le contenu de cet espace : il meurt. D'autres espaces restent
     // ouverts : un processus neuf reprend la clé (sans elle, ils seraient verrouillés aussi).
     if (!sp.unlocked.size || !(await secretsRespawn())) lockAllSpaces();
@@ -2491,6 +2519,7 @@ const spaceOps = {
     if (Array.isArray(only)) for (const id of only) sp.unlocked.delete(id);
     else sp.unlocked.clear();
     await clipboardWipe();
+    selectionWipe();
     if (!sp.unlocked.size || !(await secretsRespawn())) lockAllSpaces();
     renewAfterLock(event, 'verrouillage-espaces', route);
     return { ok: true };

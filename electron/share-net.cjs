@@ -33,8 +33,10 @@
 //     sert à ne pas présenter de preuve à un AUTRE envoi du même réseau (sinon un destinataire
 //     consommerait les essais d'un voisin). Depuis la 3.57, le destinataire envoie le « n » canonique
 //     de l'envoi (canonicalN) : l'indice est fixe et ne livre que 4 bits en tout à qui a déjà payé les
-//     10^6 scrypt. Chaque autre « n » livrerait 4 bits de plus (oracle hors ligne) : 3 au plus par
-//     envoi (anciens destinataires), puis l'envoi est fermé comme après 5 preuves fausses.
+//     10^6 scrypt. Chaque autre « n » livrerait 4 bits de plus (oracle hors ligne) : un seul à la fois
+//     par envoi (ancien destinataire), compté comme un essai tant que sa preuve n'est pas arrivée juste ;
+//     les autres sont refusés, sans fermer l'envoi (qui fermerait n'importe qui sans aucune preuve).
+//     Poignées de main en attente : 4 au plus par provenance, une inondation n'évince pas les autres.
 //     Les requêtes dont l'en-tête Host n'est pas une adresse IP sont refusées (DNS rebinding).
 //  4. Preuve. POST /prove { hs, eph, proof, dev } : clé X25519 éphémère du destinataire,
 //     proof = HMAC(clé de preuve, transcription : id, sel, défi, deux clés publiques), nom d'appareil
@@ -168,10 +170,40 @@ function codeKeys(code, salt, cost = SCRYPT) {
 }
 const hintOf = (keys, id, n) => hmac(keys.hint, 'hint', id, n)[0] & 0x0f;
 // Valeur « n » canonique de l'envoi (depuis la 3.57) : l'indice est alors toujours le même pour un envoi
-// et ne livre que 4 bits en tout. Un autre « n » (destinataire d'avant la 3.57) reste accepté, mais
-// chacun livrerait 4 bits de plus : leur nombre est limité (OPEN_FREE_N), au-delà l'envoi est fermé.
+// et ne livre que 4 bits en tout. Un autre « n » (destinataire d'avant la 3.57, qui en tire un au hasard
+// à chaque essai) reste accepté, mais chacun livrerait 4 bits de plus : un seul à la fois, et il compte
+// comme un essai jusqu'à ce que la preuve qui le suit soit juste (voir openFreeN). Au-delà : refusé,
+// sans rien fermer (un « n » ne prouve rien : il ne doit pas suffire à fermer le code d'un autre).
 const canonicalN = (id) => crypto.createHash('sha256').update('mg-share v1 n').update(id).digest().subarray(0, 16);
-const OPEN_FREE_N = 3;
+/**
+ * « n » non canonique reçu par /open (`cur` : { freeN, tries }) : true si on peut répondre. Le défi qui le
+ * porte est marqué (`h.charged`) : sa preuve juste rend l'essai (freeN libéré), fausse le compte pour de bon.
+ * Jamais quand il ne reste qu'un essai : un « n » ne doit pas pouvoir épuiser les essais à lui seul.
+ */
+const openFreeN = (cur, maxTries) => !cur.freeN && maxTries - cur.tries > 1;
+/** Essais restants : preuves fausses, plus l'indice supplémentaire encore en jeu. */
+const triesLeft = (cur, maxTries) => maxTries - cur.tries - (cur.freeN ? 1 : 0);
+// Poignées de main en attente (défis de /open) : 60 s chacune, 4 au plus par provenance (la plus ancienne
+// de la provenance cède sa place), 128 en tout (au-delà, la provenance qui en a le plus cède la sienne) :
+// une inondation de /open n'évince pas le défi d'un autre destinataire.
+const HS_TTL_MS = 60000;
+const HS_PER_SOURCE = 4;
+const HS_TOTAL = 128;
+function keepHandshake(map, key, h) {
+  const now = Date.now();
+  for (const [k, x] of map) if (now - x.at > HS_TTL_MS) map.delete(k);
+  const count = new Map();
+  for (const x of map.values()) count.set(x.from, (count.get(x.from) || 0) + 1);
+  let drop = (count.get(h.from) || 0) >= HS_PER_SOURCE ? h.from : null;
+  if (drop === null && map.size >= HS_TOTAL) for (const [f, c] of count) if (drop === null || c > count.get(drop)) drop = f;
+  if (drop !== null)
+    for (const [k, x] of map)
+      if (x.from === drop) {
+        map.delete(k);
+        break;
+      }
+  map.set(key, h);
+}
 // Offres de découverte retenues (chacune coûte un scrypt de 128 Mo au destinataire).
 const MAX_OFFERS = 8;
 
@@ -358,6 +390,9 @@ function createShareSender(o) {
     cur.rv = null;
   }
 
+  /** Provenance d'une requête : adresse locale, ou identifiant iroh du pair (Internet). */
+  const sourceOf = (sock) => (sock.mgInternet ? `iroh:${sock.mgInternet}` : String(sock.remoteAddress || ''));
+
   function offer(cur) {
     return { mg: 'share!', v: 1, id: b64(cur.id), port: cur.port, salt: b64(cur.salt) };
   }
@@ -384,26 +419,18 @@ function createShareSender(o) {
     const q = await readJson(req);
     const n = unb64(q && q.n, 16);
     if (!q || q.id !== b64(cur.id) || !n) return json(res, 400, { error: 'request' });
-    if (!n.equals(canonicalN(cur.id))) {
-      const k = b64(n);
-      if (!cur.freeN.has(k)) {
-        if (cur.freeN.size >= OPEN_FREE_N) {
-          json(res, 429, { error: 'tries' });
-          if (cur.state === 'open') end(cur, 'tries');
-          return;
-        }
-        cur.freeN.add(k);
-      }
-    }
+    const open = cur.state === 'open' && !cur.expiredPending;
+    // « n » non canonique (destinataire d'avant la 3.57) : un indice de plus, seulement contre un essai.
+    // Envoi fermé : l'indice canonique seul (déjà connu de tous), jamais un autre.
+    const charged = !n.equals(canonicalN(cur.id));
+    if (charged && (!open || !openFreeN(cur, MAX_TRIES))) return json(res, 429, { error: 'tries' });
     const hint = hintOf(cur.keys, cur.id, n);
-    if (cur.state !== 'open' || cur.expiredPending) return json(res, 200, { state: cur.state !== 'open' ? cur.state : 'expired', hint });
-    // Poignées de main en attente : 32 au plus, 60 secondes chacune.
-    const now = Date.now();
-    for (const [k, h] of cur.handshakes) if (now - h.at > 60000 || cur.handshakes.size >= 32) cur.handshakes.delete(k);
+    if (!open) return json(res, 200, { state: cur.state !== 'open' ? cur.state : 'expired', hint });
     const hs = crypto.randomBytes(16);
     const challenge = crypto.randomBytes(32);
     const eph = x25519();
-    cur.handshakes.set(b64(hs), { hs, challenge, eph, at: now });
+    if (charged) cur.freeN = b64(hs);
+    keepHandshake(cur.handshakes, b64(hs), { hs, challenge, eph, at: Date.now(), from: sourceOf(req.socket), charged });
     return json(res, 200, { state: 'open', hs: b64(hs), challenge: b64(challenge), eph: b64(eph.pub), hint });
   }
 
@@ -416,11 +443,12 @@ function createShareSender(o) {
     const proof = unb64(q && q.proof, 32);
     if (!h || !ephR || !proof) return json(res, 400, { error: 'handshake' });
     cur.handshakes.delete(q.hs); // un défi ne sert qu'une fois
+    if (h.charged && cur.freeN === q.hs) cur.freeN = null; // l'essai réservé par l'indice : rendu ou compté ci-dessous
     const T = transcript(cur.id, cur.salt, h.challenge, h.eph.pub, ephR);
     const good = hmac(cur.keys.auth, 'proof', T);
     if (!crypto.timingSafeEqual(good, proof)) {
       cur.tries++;
-      const remaining = MAX_TRIES - cur.tries;
+      const remaining = triesLeft(cur, MAX_TRIES);
       diag('partage', 'code faux', remaining);
       o.emit({ type: 'attempt', ok: false, remaining, at: Date.now() });
       if (remaining <= 0) {
@@ -622,7 +650,7 @@ function createShareSender(o) {
       meta: cleanMeta,
       expiresAt: Date.now() + ttlMs,
       tries: 0,
-      freeN: new Set(),
+      freeN: null, // défi (hs) qui porte l'indice d'un « n » non canonique, compté comme un essai (openFreeN)
       state: 'open',
       server,
       sockets,
@@ -1192,5 +1220,5 @@ module.exports = {
   SCRYPT,
   MSG,
   // Briques de la poignée de main, reprises telles quelles par le travail à plusieurs (collab-net.cjs).
-  handshake: { b64, unb64, hkdf, hmac, u32, u64, transcript, codeKeys, hintOf, canonicalN, x25519, x25519Shared, sessionKeys, seal, unseal, cleanDevice, hostName, json, readJson },
+  handshake: { b64, unb64, hkdf, hmac, u32, u64, transcript, codeKeys, hintOf, canonicalN, openFreeN, triesLeft, keepHandshake, x25519, x25519Shared, sessionKeys, seal, unseal, cleanDevice, hostName, json, readJson },
 };

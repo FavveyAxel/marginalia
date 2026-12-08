@@ -132,7 +132,6 @@ function typeOf(bytes) {
 /** Nombre de places choisi par l'hôte (2 à 6, hôte compris). */
 const clampPeople = (n) => Math.min(MAX_PEOPLE, Math.max(MIN_PEOPLE, Math.round(Number(n)) || MAX_PEOPLE));
 const MAX_TRIES = 5;
-const OPEN_FREE_N = 3; // « n » non canoniques acceptés par code (invités d'avant la 3.57, voir onOpen)
 const RETRY_WAIT_MS = 10 * 1000; // après un code faux ou introuvable : 10 s avant d'en essayer un autre
 const REQUEST_TTL_MS = 2 * 60 * 1000;
 const AWAY_GRACE_MS = 10 * 60 * 1000; // un invité coupé garde sa place 10 minutes
@@ -416,30 +415,20 @@ function createCollabHost(o) {
     const n = H.unb64(q && q.n, 16);
     if (!q || q.id !== H.b64(cur.id) || !n) return H.json(res, 400, { error: 'request' });
     // Même règle que le partage par code (share-net.cjs) : les invités récents envoient le « n » canonique
-    // (indice toujours le même pour un code : 4 bits en tout). Un autre « n » (invité d'avant) reste
-    // accepté, mais chacun livrerait 4 bits de plus sur le code : OPEN_FREE_N au plus, puis code fermé.
-    if (!n.equals(H.canonicalN(cur.id))) {
-      const k = H.b64(n);
-      if (!cur.freeN.has(k)) {
-        if (cur.freeN.size >= OPEN_FREE_N) {
-          if (cur.codeState === 'open') {
-            cur.codeState = 'tries';
-            diag('collab', 'trop de « n » différents : code fermé');
-            o.emit({ type: 'code-closed', reason: 'tries' });
-          }
-          return H.json(res, 429, { error: 'tries' });
-        }
-        cur.freeN.add(k);
-      }
-    }
+    // (indice toujours le même pour un code : 4 bits en tout). Un autre « n » (invité d'avant la 3.57)
+    // livrerait 4 bits de plus sur le code : un seul à la fois, compté comme un essai tant que sa preuve
+    // n'est pas arrivée juste ; les autres sont refusés sans fermer le code (H.openFreeN). Code fermé :
+    // l'indice canonique seul, jamais un autre.
+    const charged = !n.equals(H.canonicalN(cur.id));
+    if (charged && (cur.codeState !== 'open' || !H.openFreeN(cur, MAX_TRIES))) return H.json(res, 429, { error: 'tries' });
     const hint = H.hintOf(cur.keys, cur.id, n);
     if (cur.codeState !== 'open') return H.json(res, 200, { state: cur.codeState, hint });
-    const now = Date.now();
-    for (const [k, h] of cur.handshakes) if (now - h.at > 60000 || cur.handshakes.size >= 32) cur.handshakes.delete(k);
     const hs = crypto.randomBytes(16);
     const challenge = crypto.randomBytes(32);
     const eph = H.x25519();
-    cur.handshakes.set(H.b64(hs), { hs, challenge, eph, at: now });
+    if (charged) cur.freeN = H.b64(hs);
+    // 4 défis au plus par provenance : une inondation de /open n'évince pas celui d'un autre invité.
+    H.keepHandshake(cur.handshakes, H.b64(hs), { hs, challenge, eph, at: Date.now(), from: sourceOf(req.socket), charged });
     return H.json(res, 200, { state: 'open', hs: H.b64(hs), challenge: H.b64(challenge), eph: H.b64(eph.pub), hint });
   }
 
@@ -455,13 +444,14 @@ function createCollabHost(o) {
     const proof = H.unb64(q && q.proof, 32);
     if (!h || !ephR || !proof) return H.json(res, 400, { error: 'handshake' });
     cur.handshakes.delete(q.hs);
+    if (h.charged && cur.freeN === q.hs) cur.freeN = null; // l'essai réservé par l'indice : rendu ou compté ci-dessous
     const T = H.transcript(Buffer.from('collab'), cur.id, cur.salt, h.challenge, h.eph.pub, ephR);
     const good = H.hmac(cur.keys.auth, 'proof', T);
     if (!crypto.timingSafeEqual(good, proof)) {
       cur.tries++;
       cur.waits.set(from, Date.now() + (o.waitMs ?? RETRY_WAIT_MS));
       if (cur.waits.size > 256) cur.waits.delete(cur.waits.keys().next().value);
-      const remaining = MAX_TRIES - cur.tries;
+      const remaining = H.triesLeft(cur, MAX_TRIES);
       diag('collab', 'code faux', remaining);
       o.emit({ type: 'attempt', ok: false, remaining, at: Date.now() });
       if (remaining <= 0) {
@@ -774,7 +764,7 @@ function createCollabHost(o) {
       keys,
       codeState: 'open',
       tries: 0,
-      freeN: new Set(), // « n » non canoniques déjà vus pour ce code
+      freeN: null, // défi (hs) qui porte l'indice d'un « n » non canonique, compté comme un essai
       max: clampPeople(maxPeople ?? MAX_PEOPLE),
       perm: cleanPerm(perm),
       meta: cleanMeta,
@@ -856,7 +846,7 @@ function createCollabHost(o) {
     cur.keys = keys;
     cur.id = crypto.randomBytes(12);
     cur.tries = 0;
-    cur.freeN = new Set();
+    cur.freeN = null;
     cur.codeState = 'open';
     cur.handshakes.clear();
     cur.waits.clear();

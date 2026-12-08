@@ -435,6 +435,31 @@ try {
   ok(fs.existsSync(path.join(collab, 'memoire-partage-commun.json')), 'mémoire d’un espace commun : gardée');
   const idx = readIdx();
   ok(!idx.includes('partage-chiffre') && idx.includes('partage-commun'), 'index des mémoires mis à jour', idx);
+  // 4b. Même session : l'espace commun chiffré, déchiffré (mémoire réécrite), puis rechiffré : retirée encore.
+  const memPubFile = path.join(collab, 'memoire-partage-commun.json');
+  const waitFile = async (want, ms = 15000) => { const t = Date.now(); while (Date.now() - t < ms && fs.existsSync(memPubFile) !== want) await wait(300); return fs.existsSync(memPubFile) === want; };
+  const encryptPub = async () => {
+    await page.click(`[data-ws-id="${seed.pub}"]`, { button: 'right' });
+    await page.getByRole('menuitem', { name: 'Chiffrer cet espace…' }).click();
+    await page.waitForSelector('[data-testid="space-encrypt-dialog"]');
+    if (await page.$('[data-testid="space-encrypt-dialog"] [data-testid="space-password"]')) await page.fill('[data-testid="space-encrypt-dialog"] [data-testid="space-password"]', PASSWORD);
+    await page.click('[data-testid="space-encrypt-go"]');
+    await page.waitForSelector('[data-testid="space-encrypt-dialog"]', { state: 'detached', timeout: 30000 });
+    await flush();
+  };
+  await encryptPub();
+  ok(await waitFile(false), 'espace commun chiffré : sa mémoire quitte le disque');
+  await page.click(`[data-ws-id="${seed.pub}"]`, { button: 'right' });
+  await page.getByRole('menuitem', { name: 'Retirer le chiffrement…' }).click();
+  await page.waitForSelector('[data-testid="space-decrypt-dialog"]');
+  await page.fill('[data-testid="space-decrypt-dialog"] [data-testid="space-password"]', PASSWORD);
+  await page.click('[data-testid="space-decrypt-go"]');
+  await page.waitForSelector('[data-testid="space-decrypt-dialog"]', { state: 'detached', timeout: 30000 });
+  await st((pub) => { const s = window.__store.getState(); const d = s.drafts.find((x) => !s.wsItems.some((i) => i.refId === x.id)); if (d) s.addToWorkspace(pub, null, 'draft', d.id); }, seed.pub);
+  await flush();
+  ok(await waitFile(true), 'chiffrement retiré : la mémoire est réécrite sur le disque');
+  await encryptPub();
+  ok(await waitFile(false), 'rechiffré dans la même session : la mémoire quitte de nouveau le disque');
   await quit();
   const finalLeak = diskHas(SECRET);
   ok(finalLeak.length === 0, 'fin : le texte secret n’est nulle part en clair sur le disque', finalLeak);

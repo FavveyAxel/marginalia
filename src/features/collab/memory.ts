@@ -89,6 +89,8 @@ async function saveMemory(m: Memory) {
     return;
   }
   volatile.delete(m.shareId);
+  // De nouveau sur le disque (chiffrement de l'espace retiré) : un rechiffrement l'en retirera encore.
+  dropped.delete(m.shareId);
   await writeJson(fileOf(m.shareId), m);
   const idx = (await readJson<string[]>(INDEX)) ?? [];
   if (!idx.includes(m.shareId)) await writeJson(INDEX, [...idx, m.shareId]);

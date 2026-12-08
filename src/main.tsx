@@ -10,6 +10,7 @@ import { applyPlatformClass } from './lib/keys';
 import { installErrorReporting } from './lib/diagnostics';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { installTooltips } from './components/tooltips';
+import { installClipGuard } from './lib/clipGuard';
 
 // Classe platform-mac / platform-win sur <html> avant le premier rendu (barre de titre, raccourcis).
 applyPlatformClass();
@@ -17,6 +18,8 @@ applyPlatformClass();
 installErrorReporting();
 // Infobulles HTML à la place des infobulles natives des attributs title.
 installTooltips();
+// Copies faites pendant qu'un espace chiffré est ouvert : vidées du presse-papiers au verrouillage.
+installClipGuard();
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

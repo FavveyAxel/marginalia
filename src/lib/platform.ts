@@ -520,6 +520,12 @@ export interface HostApi {
   saveDbJson?(json: string, meta: { version: number; items: number }, extra?: { spaces: Record<string, string>; drop: string[] }): Promise<void>;
   /** Espaces chiffrés (app de bureau uniquement ; voir src/lib/spaces.ts). */
   spaces?: SpacesApi;
+  /**
+   * Presse-papiers (app de bureau) : `mark` signale une copie (contenu d'un espace chiffré ouvert, ou
+   * clé de secours), jamais son contenu ; le presse-papiers est vidé au verrouillage s'il la contient
+   * encore. `wipe('secret')` : la clé de secours copiée, tout de suite (fenêtre fermée).
+   */
+  clipboardGuard?: { mark(kind: 'space' | 'secret'): Promise<void>; wipe(kind?: 'secret'): Promise<void> };
   /** Avis du processus principal (base restaurée automatiquement, sauvegarde exportée…). */
   onNotice?(cb: (n: { message: string; tone: 'info' | 'error' | 'success' }) => void): () => void;
   /** Fermeture de la fenêtre, export ou restauration : écrire immédiatement ce qui attend. */

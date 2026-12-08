@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, Copy, Fingerprint, KeyRound, Lock, LockOpen, ShieldCheck } from 'lucide-react';
 import { useStore } from '../../lib/store';
 import { host } from '../../lib/platform';
+import { secretCopied, secretDone } from '../../lib/clipGuard';
 import { Modal } from '../workspaces/wsUi';
 import { SecretInput } from '../../components/SecretInput';
 import { decryptSpace, encryptSpace, lockAllSpaces, lockSpace, openSpaceDialog, refreshSpaceStatus, setupSpaces, unlockSpace, useSpaceUi } from './spaceActions';
@@ -112,6 +113,8 @@ function SpaceLockPanel({ workspaceId, name }: { workspaceId: string; name: stri
 
 function KeyBox({ value }: { value: string }) {
   const [copied, setCopied] = useState(false);
+  // Fenêtre fermée : la clé copiée quitte le presse-papiers (s'il la contient encore).
+  useEffect(() => (copied ? secretDone : undefined), [copied]);
   return (
     <div className="sp-keybox">
       <div className="sp-key selectable" data-testid="space-recovery" data-key={value}>
@@ -122,6 +125,7 @@ function KeyBox({ value }: { value: string }) {
         className="btn btn-sm"
         onClick={async () => {
           await navigator.clipboard.writeText(value).catch(() => {});
+          secretCopied();
           setCopied(true);
         }}
       >

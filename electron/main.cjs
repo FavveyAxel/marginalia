@@ -16,7 +16,7 @@
 // ouvert dans l'éditeur ; pour modifier un .docx en place, utiliser « Ouvrir un .docx » dans Écrire.
 'use strict';
 
-const { app, BrowserWindow, Menu, MessageChannelMain, dialog, ipcMain, nativeTheme, net, powerMonitor, protocol, safeStorage, screen, session, shell, systemPreferences, utilityProcess, webContents } = require('electron');
+const { app, BrowserWindow, Menu, MessageChannelMain, clipboard, dialog, ipcMain, nativeTheme, net, powerMonitor, protocol, safeStorage, screen, session, shell, systemPreferences, utilityProcess, webContents } = require('electron');
 const path = require('node:path');
 
 // ── App installée : aucune porte de développement ni de test ──
@@ -1571,6 +1571,82 @@ class SpaceLockedError extends Error {
   }
 }
 
+// ── Presse-papiers ───────────────────────────────────────────
+// Ce qui a été copié pendant qu'un espace chiffré était ouvert, et la clé de secours copiée depuis les
+// fenêtres qui l'affichent, ne survivent pas au verrouillage ni à la fermeture (la clé de secours, pas
+// plus d'une minute non plus). Le rendu signale seulement qu'il a copié (jamais le contenu) ; on garde
+// ici l'empreinte de ce que contient alors le presse-papiers, et on ne le vide que s'il la contient
+// encore : ce que l'utilisateur a copié ailleurs depuis n'est jamais effacé.
+const CLIP_SECRET_MS = E2E && Number(process.env.MARGINALIA_E2E_CLIP_SECRET_MS) > 0 ? Number(process.env.MARGINALIA_E2E_CLIP_SECRET_MS) : 60000;
+const clip = { hash: null, kind: null, timer: null, seq: 0 };
+/** Empreinte de tout ce que contient le presse-papiers (chaque format) ; null s'il est vide ou illisible. */
+async function clipboardHash() {
+  try {
+    const h = crypto.createHash('sha256');
+    let n = 0;
+    for (const item of await clipboard.read()) {
+      for (const type of [...item.types].sort()) {
+        const v = await item.getType(type).catch(() => null);
+        h.update(type + '\0');
+        if (v && typeof v.arrayBuffer === 'function') h.update(Buffer.from(await v.arrayBuffer()));
+        else if (v) h.update(JSON.stringify(v));
+        h.update('\0');
+        n++;
+      }
+    }
+    return n ? h.digest('hex') : null;
+  } catch {
+    return null;
+  }
+}
+/** Le rendu vient de copier : contenu d'un espace ouvert (`space`) ou clé de secours (`secret`). */
+function clipboardMark(kind) {
+  if (kind !== 'space' && kind !== 'secret') return;
+  if (kind === 'space' && !sp.unlocked.size) return; // aucun espace ouvert : copie ordinaire
+  const seq = ++clip.seq;
+  // Signalé juste après l'écriture ; un presse-papiers encore vide est relu un peu plus tard.
+  const take = async (tries) => {
+    const h = await clipboardHash();
+    if (seq !== clip.seq) return;
+    if (!h && tries > 0) return void setTimeout(() => take(tries - 1), 150);
+    if (clip.timer) clearTimeout(clip.timer);
+    clip.timer = null;
+    clip.hash = h;
+    clip.kind = h ? kind : null;
+    if (h && kind === 'secret') clip.timer = setTimeout(() => clipboardWipe('secret'), CLIP_SECRET_MS);
+  };
+  take(3);
+}
+/**
+ * Vide le presse-papiers s'il contient encore ce que l'app y a mis (`kind` : seulement ce genre-là).
+ * Les effacements se suivent : `clipWiping` est le dernier (attendu avant de quitter).
+ */
+let clipWiping = Promise.resolve(false);
+function clipboardWipe(kind) {
+  if (kind && clip.kind !== kind) return clipWiping;
+  clip.seq++; // une empreinte en cours de relevé est abandonnée
+  if (clip.timer) clearTimeout(clip.timer);
+  const h = clip.hash;
+  Object.assign(clip, { hash: null, kind: null, timer: null });
+  if (!h) return clipWiping;
+  clipWiping = clipWiping.then(() => clipboardWipeNow(h)).catch(() => false);
+  return clipWiping;
+}
+async function clipboardWipeNow(h) {
+  if ((await clipboardHash()) !== h) return false;
+  try {
+    clipboard.clear();
+  } catch {
+    return false;
+  }
+  diag('espaces', 'presse-papiers vidé');
+  return true;
+}
+handle('marginalia:clipboard', async (_e, op, kind) => {
+  if (op === 'mark') clipboardMark(kind);
+  else if (op === 'wipe') await clipboardWipe(kind === 'secret' ? 'secret' : undefined);
+});
+
 // ── Processus des secrets (electron/secrets-worker.cjs) ──────
 // Lancé à la demande (une saisie de mot de passe, un espace qu'on ouvre), terminé dès qu'il ne sert plus
 // et, toujours, au verrouillage : ce qu'il a vu meurt avec lui. Le rendu lui parle par un MessagePort
@@ -1735,6 +1811,7 @@ function lockAllSpaces() {
   sp.unlocked.clear();
   sp.skLoaded = false;
   secretsStop();
+  clipboardWipe();
 }
 /**
  * Plus aucun espace ouvert, hors verrouillage (dernier espace dont on retire le chiffrement, échec
@@ -2300,6 +2377,7 @@ const spaceOps = {
     await spaceSaveChain.catch(() => {});
     await waitSaves();
     sp.unlocked.delete(wsId);
+    await clipboardWipe(); // ce qui a été copié de l'espace (ou d'un autre espace ouvert) ne lui survit pas
     // Le processus des secrets a vu le contenu de cet espace : il meurt. D'autres espaces restent
     // ouverts : un processus neuf reprend la clé (sans elle, ils seraient verrouillés aussi).
     if (!sp.unlocked.size || !(await secretsRespawn())) lockAllSpaces();
@@ -2312,6 +2390,7 @@ const spaceOps = {
     await waitSaves();
     if (Array.isArray(only)) for (const id of only) sp.unlocked.delete(id);
     else sp.unlocked.clear();
+    await clipboardWipe();
     if (!sp.unlocked.size || !(await secretsRespawn())) lockAllSpaces();
     renewAfterLock(event, 'verrouillage-espaces', route);
     return { ok: true };
@@ -5166,10 +5245,12 @@ app.on('before-quit', (event) => {
     // Mise à jour demandée (« Redémarrer ») ou programmée à la fermeture : après l'écriture des données.
     .then(() => runPendingInstall())
     .catch((e) => diag('maj', 'fermeture', e && e.message))
-    .finally(() => {
+    .finally(async () => {
       diag('app', 'fermeture');
       // Après le dernier enregistrement (qui a pu sceller une capsule) : la clé meurt avec le processus.
       lockAllSpaces();
+      // Ce qui a été copié d'un espace ouvert (ou la clé de secours) ne survit pas à l'app (au plus 2 s).
+      await Promise.race([clipWiping, sleep(2000)]).catch(() => {});
       quitReady = true;
       app.quit();
     });

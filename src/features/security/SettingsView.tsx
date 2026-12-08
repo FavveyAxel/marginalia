@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { host, type SecurityStatus } from '../../lib/platform';
 import { useStore } from '../../lib/store';
+import { secretCopied, secretDone } from '../../lib/clipGuard';
 import { Modal } from '../workspaces/wsUi';
 import { fmtKeys } from '../../lib/keys';
 import { machine, normKeyPart, refreshSecurity, useSecurity } from './state';
@@ -358,6 +359,9 @@ function PrivacyCards({
 function RecoveryKeyCard({ token, value }: { token: string; value: string }) {
   const [copied, setCopied] = useState(false);
   const toast = useStore((s) => s.toast);
+  // Fenêtre fermée : la clé copiée quitte le presse-papiers (s'il la contient encore).
+  const copiedOnce = useRef(false);
+  useEffect(() => () => void (copiedOnce.current && secretDone()), []);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(value);
@@ -369,6 +373,8 @@ function RecoveryKeyCard({ token, value }: { token: string; value: string }) {
       document.execCommand('copy');
       ta.remove();
     }
+    copiedOnce.current = true;
+    secretCopied();
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };

@@ -239,6 +239,12 @@ api.spaces = {
     return () => ipcRenderer.removeListener('marginalia:spaces-autolock', handler);
   },
 };
+// Presse-papiers : le rendu signale seulement qu'il vient de copier (jamais le contenu) ; le processus
+// principal le videra au verrouillage s'il contient encore la même chose (voir main.cjs).
+api.clipboardGuard = {
+  mark: (kind) => ipcRenderer.invoke('marginalia:clipboard', 'mark', kind === 'secret' ? 'secret' : 'space'),
+  wipe: (kind) => ipcRenderer.invoke('marginalia:clipboard', 'wipe', kind === 'secret' ? 'secret' : undefined),
+};
 api.security = {
   status: () => secOp('status'),
   unlockPassword: async (password) => secOp('unlockPassword', { password: await deposit(String(password)) }),

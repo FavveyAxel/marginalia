@@ -1,0 +1,207 @@
+// Espaces chiffrés : dossiers orphelins de la bibliothèque laissés en clair (Electron, de bout en bout).
+// Avant la 3.63, un élément créé dans un espace chiffré ouvert pouvait rester en clair, cité nulle part,
+// après un arrêt brutal. On reconstitue :
+//   • orph1 (deux fichiers en clair, anciens) et orph4 (un fichier) : cités nulle part → mis en quarantaine,
+//     scellés sur place (jamais supprimés), contenu d'origine récupérable avec la clé ;
+//   • orph2 (récent), orph3 (cité seulement par une sauvegarde quotidienne), collab (dossier réservé),
+//     un écrit commun et l'écrit de l'espace : jamais touchés ;
+// puis :
+//   1. arrêt brutal après le premier fichier scellé : l'un scellé, l'autre en clair, rien de perdu ; la
+//      quarantaine note le dossier ; reprise au déverrouillage suivant ;
+//   2. une base qui cite orph1 (sauvegarde restaurée à la main) : au déverrouillage, orph1 redevient commun,
+//      lisible, identique à l'origine ;
+//   3. une capsule qui cite orph4 : au déverrouillage, orph4 passe à l'espace (scellé avec sa clé), lisible.
+// Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-orphans.mjs
+import { _electron as electron } from 'playwright-core';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const K = require(path.join(ROOT, 'electron/spaces.cjs'));
+const ok = (c, m, extra = '') => {
+  console.log((c ? 'OK   ' : 'ÉCHEC ') + m + (extra !== '' ? ' — ' + (typeof extra === 'string' ? extra : JSON.stringify(extra)) : ''));
+  if (!c) process.exitCode = 1;
+  return c;
+};
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-spaces-orphans-'));
+const UD = path.join(home, 'donnees');
+const DB = path.join(UD, 'db.json');
+const LIB = path.join(UD, 'library');
+const QFILE = path.join(UD, 'quarantaine.json');
+const PW = 'mot de passe des espaces 3390';
+const Q = '#quarantaine';
+const MARK = 'ORPHELIN-SECRET-ZQ71';
+const AGE = { MARGINALIA_E2E_ORPHAN_AGE_MS: '600000' }; // 10 min (1 h dans l'app)
+let app, page;
+async function launch(extraEnv = {}) {
+  app = await electron.launch({
+    executablePath: path.join(ROOT, 'node_modules/electron/dist/electron'),
+    args: ['--no-sandbox', ROOT],
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home, MARGINALIA_E2E: '1', MARGINALIA_E2E_USER_DATA: UD, VITE_DEV_SERVER_URL: '', ...AGE, ...extraEnv },
+    timeout: 120000,
+  });
+  page = await app.firstWindow();
+  await page.setViewportSize({ width: 1280, height: 860 }).catch(() => {});
+  await page.waitForFunction(() => window.__store && window.__store.getState().ready, null, { timeout: 120000 });
+  await page.evaluate(() => window.__store.getState().updateSettings({ tourDone: true, mascot: 'off' }));
+}
+const quit = async () => { if (app) await app.close().catch(() => {}); app = null; };
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const st = (fn, arg) => page.evaluate(fn, arg);
+const flush = async () => { await st(() => window.__store.getState().updateSettings({})); await wait(900); };
+const db = () => JSON.parse(fs.readFileSync(DB, 'utf8'));
+const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+async function launchToCrash(point, action) {
+  await launch({ MARGINALIA_E2E_CRASH_AT: point });
+  const proc = app.process();
+  const dead = new Promise((r) => (proc.exitCode !== null || proc.signalCode ? r() : proc.once('exit', r)));
+  await Promise.race([action().catch(() => {}), dead]);
+  await Promise.race([dead, wait(20000)]);
+  const killed = proc.signalCode === 'SIGKILL';
+  app = null;
+  return killed;
+}
+const unlockApi = (ws) => st(({ ws, pw }) => window.marginalia.spaces.unlock(ws, pw), { ws, pw: PW });
+const readApi = (id, f = 'document.docx') => st(async ({ id, f }) => {
+  try { return { ok: true, b: Array.from(new Uint8Array(await window.marginalia.readFile(id, f))) }; } catch (e) { return { ok: false, error: String(e && e.message) }; }
+}, { id, f });
+const old = new Date(Date.now() - 2 * 86400000);
+function plant(id, rel, text, when = old) {
+  const f = path.join(LIB, id, rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  const buf = Buffer.concat([Buffer.from('PK\x03\x04'), Buffer.from(text + ' ' + crypto.randomBytes(8).toString('hex'))]);
+  fs.writeFileSync(f, buf);
+  fs.utimesSync(f, when, when);
+  return { f, id, rel, h: sha(buf) };
+}
+const headIs = (f, mark) => { const b = fs.readFileSync(f); return K.isSealed(b) && b.subarray(8, 16).equals(mark); };
+const plainHas = (f) => fs.readFileSync(f).includes(Buffer.from(MARK));
+
+try {
+  // ── Préparation : un écrit commun, un écrit dans « Privé » chiffré ──
+  await launch();
+  const seed = await st(async () => {
+    const s = () => window.__store.getState();
+    await s().importFiles([{ name: 'Commun.md', data: new TextEncoder().encode('# Commun\n\nTexte commun.\n').buffer }]);
+    const common = s().drafts[0].id;
+    const prive = s().createWorkspace('Privé').id;
+    s().navigate({ name: 'workspace', workspaceId: prive, groupId: null });
+    await new Promise((r) => setTimeout(r, 300));
+    await s().importFiles([{ name: 'Journal.md', data: new TextEncoder().encode('# Journal\n\nTexte du journal.\n').buffer }]);
+    const d = s().drafts.find((x) => x.id !== common);
+    if (!s().wsItems.some((i) => i.workspaceId === prive && i.refId === d.id)) s().addToWorkspace(prive, null, 'draft', d.id);
+    return { prive, draft: d.id, common };
+  });
+  await flush();
+  await page.click(`[data-ws-id="${seed.prive}"]`, { button: 'right' });
+  await page.getByRole('menuitem', { name: 'Chiffrer cet espace…' }).click();
+  await page.waitForSelector('[data-testid="space-encrypt-dialog"]');
+  await page.fill('[data-testid="space-new-password"]', PW);
+  await page.fill('[data-testid="space-new-password2"]', PW);
+  await page.click('[data-testid="space-encrypt-go"]');
+  await page.waitForSelector('[data-testid="space-recovery"]');
+  await page.check('[data-testid="space-kept"]');
+  await page.click('[data-testid="space-encrypt-go"]');
+  await page.waitForSelector('[data-testid="space-encrypt-dialog"]', { state: 'detached', timeout: 30000 });
+  await flush();
+  await flush();
+  await quit();
+
+  // ── Dossiers plantés ──
+  const o1a = plant('orph1', 'document.docx', MARK + ' un');
+  const o1b = plant('orph1', 'versions/2025-01-01.docx', MARK + ' un-version');
+  const o4 = plant('orph4', 'document.docx', MARK + ' quatre');
+  const o2 = plant('orph2', 'document.docx', MARK + ' deux (récent)', new Date());
+  const o3 = plant('orph3', 'document.docx', MARK + ' trois (sauvegarde)');
+  const oc = plant('collab', 'memoire-x.json', MARK + ' collab');
+  const daily = path.join(UD, 'backups', 'quotidienne-2026-12-01.json');
+  fs.mkdirSync(path.dirname(daily), { recursive: true });
+  fs.writeFileSync(daily, JSON.stringify({ ...db(), drafts: [...db().drafts, { ...db().drafts[0], id: 'orph3', title: 'Ancien' }] }));
+  const commonFile = path.join(LIB, seed.common, 'document.docx');
+  const commonHash = sha(fs.readFileSync(commonFile));
+  const untouched = () => [o2, o3, oc].every((o) => sha(fs.readFileSync(o.f)) === o.h) && sha(fs.readFileSync(commonFile)) === commonHash;
+  const sk = await K.unlock(db().spaceKeys, PW);
+  const qmark = K.markOf(sk, Q);
+  const recovers = (o) => { const b = fs.readFileSync(o.f); try { return sha(K.open(sk, Q, b, `${o.id}/${o.rel}`)) === o.h; } catch { return false; } };
+
+  // ── Sans déverrouillage : rien ne bouge (clé absente) ──
+  await launch();
+  await wait(1500);
+  ok(plainHas(o1a.f) && plainHas(o4.f) && !fs.existsSync(QFILE), 'espace verrouillé : aucun balayage (la clé n’est pas là)');
+  await quit();
+
+  // ── 1. Arrêt brutal après le premier fichier scellé ──
+  ok(await launchToCrash('orphan-sealed', () => unlockApi(seed.prive)), 'arrêt brutal après le premier fichier mis en quarantaine');
+  const q1 = [o1a, o1b, o4].filter((o) => headIs(o.f, qmark));
+  const p1 = [o1a, o1b, o4].filter((o) => sha(fs.readFileSync(o.f)) === o.h);
+  ok(q1.length === 1 && p1.length === 2, 'après l’arrêt : un fichier scellé, les autres intacts en clair', { scellés: q1.map((o) => o.rel), clairs: p1.length });
+  ok(q1.every(recovers), 'le fichier scellé rend exactement son contenu d’origine (clé maîtresse)');
+  ok(JSON.parse(fs.readFileSync(QFILE, 'utf8')).ids.includes(q1[0].id), 'la quarantaine note le dossier avant d’y sceller quoi que ce soit');
+  ok(untouched(), 'dossiers récents, cités par une sauvegarde, réservés, écrit commun : intacts');
+
+  // ── Reprise : balayage complet ──
+  await launch();
+  const r1 = await unlockApi(seed.prive);
+  ok(r1.ok === true, 'déverrouillage');
+  await wait(800);
+  ok([o1a, o1b, o4].every((o) => headIs(o.f, qmark) && !plainHas(o.f)), 'orph1 et orph4 : tous leurs fichiers scellés, plus rien en clair');
+  ok([o1a, o1b, o4].every(recovers), 'contenu d’origine récupérable, octet pour octet');
+  ok(fs.existsSync(path.join(LIB, 'orph1')) && fs.existsSync(path.join(LIB, 'orph4')), 'aucun dossier supprimé');
+  ok(Math.abs(fs.statSync(o1a.f).mtimeMs - old.getTime()) < 2000, 'date du fichier conservée');
+  ok(untouched(), 'dossiers récents, cités par une sauvegarde, réservés, écrit commun : toujours intacts');
+  ok(JSON.stringify(JSON.parse(fs.readFileSync(QFILE, 'utf8')).ids) === JSON.stringify(['orph1', 'orph4']), 'quarantaine : orph1 et orph4', fs.readFileSync(QFILE, 'utf8'));
+  const spaceRead = await readApi(seed.draft);
+  const commonRead = await readApi(seed.common);
+  ok(spaceRead.ok && commonRead.ok, 'l’écrit de l’espace et l’écrit commun se lisent');
+  const tmpLeft = fs.readdirSync(path.join(LIB, 'orph1'), { recursive: true }).filter((n) => String(n).endsWith('.tmp'));
+  ok(tmpLeft.length === 0, 'aucun fichier temporaire laissé', tmpLeft);
+  await quit();
+
+  // ── 2. Une base qui cite orph1 : rendu commun ──
+  {
+    const d = db();
+    d.drafts.push({ ...d.drafts.find((x) => x.id === seed.common), id: 'orph1', title: 'Orphelin retrouvé' });
+    fs.writeFileSync(DB, JSON.stringify(d));
+  }
+  await launch();
+  const before = await readApi('orph1');
+  ok(!before.ok, 'cité par la base, espace verrouillé : pas encore lisible (scellé en quarantaine)', before.error || '');
+  ok((await unlockApi(seed.prive)).ok, 'déverrouillage');
+  await wait(800);
+  const back = await readApi('orph1');
+  ok(back.ok && sha(Buffer.from(back.b)) === o1a.h, 'orph1 rendu commun : lisible, identique à l’origine');
+  ok(sha(fs.readFileSync(o1a.f)) === o1a.h && sha(fs.readFileSync(o1b.f)) === o1b.h, 'sur le disque : ses deux fichiers d’origine, en clair (comme tout écrit commun)');
+  ok(JSON.stringify(JSON.parse(fs.readFileSync(QFILE, 'utf8')).ids) === JSON.stringify(['orph4']), 'orph1 a quitté la quarantaine');
+  await quit();
+
+  // ── 3. Une capsule qui cite orph4 : passé à l'espace ──
+  {
+    const d = db();
+    const info = K.openCapsuleInfo(sk, seed.prive, d.sealedSpaces[seed.prive]);
+    const c = JSON.parse(info.bytes.toString('utf8'));
+    c.drafts.push({ ...c.drafts.find((x) => x.id === seed.draft), id: 'orph4', title: 'Orphelin de l’espace' });
+    d.sealedSpaces[seed.prive] = K.sealCapsule(sk, seed.prive, JSON.stringify(c), { gen: info.gen + 1, flags: info.flags });
+    fs.writeFileSync(DB, JSON.stringify(d));
+  }
+  await launch();
+  const u3 = await unlockApi(seed.prive);
+  ok(u3.ok && !u3.warning && u3.capsule.includes('Orphelin de l’espace'), 'capsule qui cite orph4 : ouverte');
+  await wait(800);
+  const r4 = await readApi('orph4');
+  ok(r4.ok && sha(Buffer.from(r4.b)) === o4.h, 'orph4 passé à l’espace : lisible, identique à l’origine');
+  ok(headIs(o4.f, K.markOf(sk, seed.prive)) && !plainHas(o4.f), 'sur le disque : scellé avec la clé de l’espace, jamais en clair');
+  ok(!fs.existsSync(QFILE), 'quarantaine vide : fichier retiré');
+  await quit();
+  sk.fill(0);
+} catch (e) {
+  console.log('ÉCHEC exception — ' + (e && e.stack ? e.stack : e));
+  process.exitCode = 1;
+} finally {
+  await quit();
+  fs.rmSync(home, { recursive: true, force: true });
+}
+console.log(process.exitCode ? '\nDes vérifications ont échoué.' : '\nToutes les vérifications sont passées.');

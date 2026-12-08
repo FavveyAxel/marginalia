@@ -22,6 +22,7 @@ const vault = require('./vault.cjs');
 const spacesKit = require('./spaces.cjs');
 
 const parent = process.parentPort;
+const QUARANTINE = '#quarantaine'; // pseudo-espace des dossiers orphelins (jamais un id d'espace : voir isSpaceId)
 let sk = null; // clé maîtresse des espaces, tant qu'un espace est ouvert
 const deposits = new Map(); // poignée → secret ou contenu déposé par le rendu (chaîne ou octets)
 const reveals = new Map(); // poignée → ce que le rendu viendra retirer (chaîne ou octets)
@@ -304,6 +305,11 @@ const ops = {
     } finally {
       plain.fill(0);
     }
+  },
+  /** Marque publique (en-tête des fichiers) de la quarantaine des dossiers orphelins (voir main.cjs). */
+  spQuarantineMark({ wsId }) {
+    if (wsId !== QUARANTINE) throw new Error('Marque refusée');
+    return exact(spacesKit.markOf(needSk(), wsId));
   },
   /** Contenu déposé pour un fichier qui n'appartient finalement à aucun espace (commun). */
   spTake({ h }) {

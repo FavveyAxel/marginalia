@@ -2200,6 +2200,192 @@ async function transferSpaceFiles(id, from, to) {
   sp.pending.delete(id);
 }
 const spaceReady = (ws) => sp.skLoaded && sp.unlocked.has(ws);
+
+// ── Dossiers orphelins de la bibliothèque : quarantaine scellée ──
+// Avant la 3.63, un élément créé dans un espace chiffré ouvert était d'abord écrit EN CLAIR ; un arrêt
+// brutal avant l'enregistrement de la base le laissait là pour de bon, cité nulle part (ni base, ni
+// capsule). Un tel dossier n'est jamais supprimé (il peut être la seule copie d'un texte) : ses fichiers
+// en clair sont scellés sur place, avec la clé maîtresse des espaces, dans une « quarantaine » (pseudo-
+// espace qui n'est l'id d'aucun espace). Le dossier est d'abord noté dans quarantaine.json ; chaque
+// fichier scellé est écrit à côté, relu et vérifié, puis renommé à la place de l'original.
+// Retour : un dossier en quarantaine que la base commune vient à citer (sauvegarde restaurée) est rendu
+// commun, un dossier que la capsule d'un espace ouvert cite passe à cet espace — au déverrouillage.
+// Prudence : seulement si des espaces chiffrés existent et que la clé est là ; jamais un dossier cité
+// (même par une copie de secours, même sous forme de simple mention dans le texte de la base), jamais
+// un dossier dont un fichier a moins d'une heure, jamais un fichier déjà chiffré.
+const QUARANTINE = '#quarantaine';
+const QUARANTINE_RESERVED = new Set(['collab']); // dossiers de la bibliothèque qui ne sont pas des éléments
+const ORPHAN_MIN_AGE_MS = E2E && /^\d+$/.test(String(process.env.MARGINALIA_E2E_ORPHAN_AGE_MS || '')) ? Number(process.env.MARGINALIA_E2E_ORPHAN_AGE_MS) : 3600000;
+const quarantineFile = () => path.join(userData(), 'quarantaine.json');
+const quarantine = { swept: false, mark: null, keyId: null };
+async function readQuarantine() {
+  try {
+    const j = JSON.parse(await fsp.readFile(quarantineFile(), 'utf8'));
+    return new Set(Array.isArray(j.ids) ? j.ids.filter((id) => spacesKit.isSpaceId(id)) : []);
+  } catch {
+    return new Set();
+  }
+}
+async function writeQuarantine(ids) {
+  if (!ids.size) return fsp.rm(quarantineFile(), { force: true });
+  await writeAtomic(quarantineFile(), Buffer.from(JSON.stringify({ v: 1, ids: [...ids].sort() }), 'utf8'));
+}
+async function quarantineMark() {
+  if (quarantine.mark && quarantine.keyId === (sp.ks && sp.ks.keyId)) return quarantine.mark;
+  quarantine.mark = Buffer.from(bufOf(await secretsCall('spQuarantineMark', { wsId: QUARANTINE })));
+  quarantine.keyId = sp.ks && sp.ks.keyId;
+  return quarantine.mark;
+}
+async function headOf(full, n = 16) {
+  const fh = await fsp.open(full, 'r');
+  try {
+    const b = Buffer.alloc(n);
+    const { bytesRead } = await fh.read(b, 0, n, 0);
+    return b.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
+const sealedHead = (h) => h.length >= 8 && (spacesKit.isSealed(Buffer.concat([h, Buffer.alloc(64)])) || vault.isSealed(Buffer.concat([h, Buffer.alloc(64)])));
+const inQuarantine = (h, mark) => h.length >= 16 && spacesKit.isSealed(Buffer.concat([h, Buffer.alloc(64)])) && h.subarray(8, 16).equals(mark);
+/** Textes où un identifiant peut être cité : base du disque, dernière base reçue, toutes les copies de secours. */
+async function citingTexts() {
+  const main = await readDbFile(dbPath());
+  if (!main.ok) return null; // base illisible : rien n'est décidé
+  const out = [main.text];
+  if (sp.base != null) out.push(sp.base);
+  for (const f of await backupDbFiles()) {
+    const r = await readDbFile(f);
+    if (r.ok) out.push(r.text);
+    else if (!r.missing) return null; // une copie illisible (verrouillée…) pourrait citer un dossier
+  }
+  return out;
+}
+/** Balayage (une fois par session, après un déverrouillage). Rend le nombre de fichiers scellés. */
+async function sweepOrphans() {
+  if (quarantine.swept || !sp.ks || !sp.blobs.size || !sp.skLoaded || !secrets.cur) return 0;
+  if (isLocked() || savesBlocked || backupBusy || (sec.migration && sec.migration.running) || (sec.ks && sec.ks.migration)) return 0;
+  quarantine.swept = true;
+  // Premier tri, rapide : mots de la base du disque et de la dernière base reçue.
+  const main = await readDbFile(dbPath());
+  if (!main.ok) return 0;
+  const words = new Set();
+  for (const t of [main.text, sp.base || '']) for (const m of t.matchAll(/[A-Za-z0-9][A-Za-z0-9._-]*/g)) words.add(m[0]);
+  const candidates = [];
+  for (const d of await fsp.readdir(libraryRoot(), { withFileTypes: true }).catch(() => [])) {
+    const id = d.name;
+    if (!d.isDirectory() || !spacesKit.isSpaceId(id) || QUARANTINE_RESERVED.has(id)) continue;
+    if (words.has(id) || sp.owners.has(id) || sp.pending.has(id) || sp.fresh.has(id)) continue;
+    candidates.push(id);
+  }
+  if (!candidates.length) return 0;
+  // Puis, pour les rares dossiers restants : toute mention, dans la base et dans chaque copie de secours.
+  const texts = await citingTexts();
+  if (!texts) return 0;
+  const mark = await quarantineMark();
+  const listed = await readQuarantine();
+  const now = Date.now();
+  let sealed = 0;
+  for (const id of candidates) {
+    if (texts.some((t) => t.includes(id))) continue;
+    const dir = path.join(libraryRoot(), id);
+    const all = await zipkit.listFiles(dir).catch(() => null);
+    if (!all || !all.length) continue;
+    const stats = await Promise.all(all.map((f) => fsp.lstat(f.full).catch(() => null)));
+    if (stats.some((x) => !x || !x.isFile() || now - x.mtimeMs < ORPHAN_MIN_AGE_MS)) continue; // récent, ou lien : pas touché
+    const plain = [];
+    for (const f of all) {
+      if (f.rel.endsWith('.mglq.tmp')) await fsp.rm(f.full, { force: true }).catch(() => {}); // reste d'un arrêt (l'original est là)
+      else if (!f.rel.endsWith('.tmp') && !sealedHead(await headOf(f.full).catch(() => Buffer.alloc(0)))) plain.push(f);
+    }
+    if (!plain.length) continue;
+    if (!listed.has(id)) {
+      listed.add(id);
+      await writeQuarantine(listed); // noté AVANT le premier fichier scellé
+    }
+    for (const f of plain) {
+      await withFileLock(f.full, async () => {
+        const st = await fsp.stat(f.full);
+        const buf = await fsp.readFile(f.full);
+        if (sealedHead(buf.subarray(0, 16))) return;
+        const ctx = fileCtx(id, f.rel);
+        const tmp = f.full + '.mglq.tmp';
+        try {
+          const digest = crypto.createHash('sha256').update(buf).digest('hex');
+          const copy = exactBytes(buf);
+          const out = bufOf(await secretsCallWiping('spSealFile', { wsId: QUARANTINE, buf: copy, ctx }, copy));
+          const fh = await fsp.open(tmp, 'w');
+          try {
+            await fh.writeFile(out);
+            await fh.sync();
+          } finally {
+            await fh.close();
+          }
+          const back = await fsp.readFile(tmp);
+          if (!inQuarantine(back.subarray(0, 16), mark) || (await secretsCall('spFileHash', { wsId: QUARANTINE, buf: back, ctx })) !== digest) throw new Error('relecture : contenu différent');
+          await fsp.utimes(tmp, st.atime, st.mtime).catch(() => {});
+          await fsp.rename(tmp, f.full);
+          await syncDir(path.dirname(f.full));
+          sealed++;
+          crashPoint('orphan-sealed');
+        } catch (e) {
+          await fsp.rm(tmp, { force: true }).catch(() => {});
+          diag('espaces', 'quarantaine d’un fichier orphelin', e && e.message);
+        } finally {
+          buf.fill(0);
+        }
+      });
+    }
+  }
+  if (sealed) diag('espaces', 'dossiers orphelins mis en quarantaine', { fichiers: sealed });
+  return sealed;
+}
+/**
+ * Au déverrouillage de `wsId` : les dossiers en quarantaine cités entre-temps reprennent leur place —
+ * par la capsule de l'espace (passés à l'espace, sans jamais être en clair) ou par la base commune
+ * (rendus communs). Un dossier qui n'a plus de fichier en quarantaine quitte la liste.
+ */
+async function recoverQuarantined(wsId) {
+  const listed = await readQuarantine();
+  if (!listed.size) return;
+  const mark = await quarantineMark();
+  const common = mainFileIds();
+  let changed = false;
+  for (const id of [...listed]) {
+    const owner = sp.owners.get(id);
+    const to = owner === wsId ? wsId : !owner && common.has(id) ? null : undefined;
+    let left = 0;
+    for (const f of await filesOf(id)) {
+      await withFileLock(f.full, async () => {
+        const buf = await fsp.readFile(f.full).catch(() => null);
+        if (!buf || !inQuarantine(buf.subarray(0, 16), mark)) return;
+        if (to === undefined) return void left++;
+        const ctx = fileCtx(id, f.rel);
+        try {
+          if (to) await writeAtomic(f.full, bufOf(await secretsCall('spTransferFile', { from: QUARANTINE, to, buf, ctx })));
+          else {
+            const plain = bufOf(await secretsCall('spOpenFile', { wsId: QUARANTINE, buf, ctx, toMain: true }));
+            try {
+              const out = encodeOut(plain);
+              await writeAtomic(f.full, out);
+              if (out !== plain) out.fill(0);
+            } finally {
+              plain.fill(0);
+            }
+          }
+        } catch (e) {
+          left++;
+          diag('espaces', 'sortie de quarantaine', e && e.message);
+        }
+      });
+    }
+    if (!left) {
+      listed.delete(id);
+      changed = true;
+    }
+  }
+  if (changed) await writeQuarantine(listed);
+}
 /** Drapeaux de la prochaine capsule de l'espace (voir spaces.cjs). */
 const capFlags = (wsId) => (sp.v2.has(wsId) ? spacesKit.FILES_V2 : 0);
 async function syncDir(dir) {
@@ -2602,6 +2788,8 @@ async function openSpaceContent(wsId) {
   await sealSpaceFiles(wsId, ownedBy(wsId)).catch((e) => diag('espaces', 'scellement des fichiers', e && e.message));
   // Fichiers MGLSPC1 (3.59) : convertis ; tous convertis et vérifiés, la capsule le note (FILES_V2) et
   // un fichier MGLSPC1 de cet espace est désormais refusé.
+  // Dossiers en quarantaine cités entre-temps (par cette capsule, ou par la base commune) : rendus.
+  await recoverQuarantined(wsId).catch((e) => diag('espaces', 'quarantaine', e && e.message));
   if (!sp.v2.has(wsId) && (await upgradeSpaceFiles(wsId).catch((e) => (diag('espaces', 'conversion des fichiers', e && e.message), false)))) sp.v2.add(wsId);
   // Capsule rescellée telle quelle (même contenu), avec une génération au-dessus du repère, si elle est
   // à l'ancien format, plus ancienne que le repère (l'avertissement n'est donné qu'une fois), ou si la
@@ -2633,6 +2821,8 @@ async function openSpaceContent(wsId) {
   if (resealed) crashPoint('capsule-anchor');
   if (saved && (resealed || !anchorOk)) await updateAnchor([wsId]);
   if (warning) notify(warning, 'error');
+  // Dossiers orphelins en clair (une fois par session) : mis en quarantaine, scellés.
+  await sweepOrphans().catch((e) => diag('espaces', 'dossiers orphelins', e && e.message));
   return warning ? { ok: true, capsule, warning } : { ok: true, capsule };
 }
 /** Itinéraire où le rendu neuf reprend (identifiants seulement), après un verrouillage. */
@@ -5236,6 +5426,8 @@ async function restoreFullBackup() {
     // voulues ; le repère repart de ce qu'elle contient.
     await move(anchorFile(), path.join(aside, 'spaces-anchor.json'));
     if (newLibrary) await move(libraryRoot(), path.join(aside, 'library'));
+    // Liste des dossiers en quarantaine : elle décrit la bibliothèque mise de côté, elle la suit.
+    if (newLibrary) await move(quarantineFile(), path.join(aside, 'quarantaine.json'));
     // 4. Mise en place de la sauvegarde.
     if (newLibrary) await move(newLibrary, libraryRoot());
     await writeData(dbPath(), dbText);

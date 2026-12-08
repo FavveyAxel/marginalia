@@ -60,6 +60,16 @@ const MAX_UNPACKED_BYTES = 1.5 * 1024 ** 3; // 1,5 Go décompressés
 // (texte brut ~4, EPUB/PDF/DOCX/audio ~1) : refusée avant d'être décompressée.
 const BOMB_MIN_BYTES = 64 * 1024 ** 2;
 const BOMB_RATIO = 100;
+// Paquet entier : 23 entrées de 63 Mo de zéros, chacune juste sous le seuil ci-dessus, faisaient un paquet de
+// 1,5 Mo qui se déployait en 1,45 Go (7 s d'aperçu, 6,6 s d'import). Au-delà de 128 Mo décompressés, les
+// fichiers joints (taille annoncée, puis réellement décompressée) ne doivent pas dépasser 20 fois la taille du
+// paquet : des livres usuels (EPUB, PDF, DOCX, audio ~1, texte brut 2 à 4, HTML exporté de Word moins de 10)
+// y restent à toutes les tailles admises ; un livre texte très compressible (60 Mo de texte répétitif) passe
+// sous les 128 Mo. data.json, déjà plafonné à part (MAX_DATA_BYTES), n'est pas compté.
+const PACKAGE_RATIO_FREE_BYTES = 128 * 1024 ** 2;
+const PACKAGE_RATIO = 20;
+/** Vrai si `total` octets décompressés sont démesurés pour un paquet de `compressed` octets. */
+export const packageTooInflated = (total: number, compressed: number): boolean => total > PACKAGE_RATIO_FREE_BYTES && total > PACKAGE_RATIO * compressed;
 const MAX_DATA_BYTES = 200 * 1024 ** 2; // data.json : 200 Mo
 const MAX_ENTRIES = 20000;
 
@@ -930,6 +940,7 @@ async function openPackage(bytes: Uint8Array | ArrayBuffer, keepFiles: boolean):
   const entries = Object.values(zip.files);
   if (entries.length > MAX_ENTRIES) throw ERR.tooBig();
   let unpacked = 0;
+  let unpackedFiles = 0;
   for (const e of entries) {
     // JSZip retire « ../ » en tête des noms mais garde l'original : c'est lui qu'on juge.
     if (!safeEntryName(e.unsafeOriginalName ?? e.name, e.dir) || (e.unsafeOriginalName && e.unsafeOriginalName !== e.name)) throw ERR.unsafe();
@@ -938,8 +949,9 @@ async function openPackage(bytes: Uint8Array | ArrayBuffer, keepFiles: boolean):
     const raw = Number(sizes?.uncompressedSize ?? 0);
     if (raw > BOMB_MIN_BYTES && raw > BOMB_RATIO * Math.max(1, Number(sizes?.compressedSize ?? 0))) throw ERR.tooBig();
     unpacked += raw;
+    if (e.name.startsWith('files/')) unpackedFiles += raw;
   }
-  if (unpacked > MAX_UNPACKED_BYTES) throw ERR.tooBig();
+  if (unpacked > MAX_UNPACKED_BYTES || packageTooInflated(unpackedFiles, bytes.byteLength)) throw ERR.tooBig();
   const manifestFile = zip.file('manifest.json');
   const dataFile = zip.file('data.json');
   if (!manifestFile) throw ERR.notShare();
@@ -993,7 +1005,7 @@ async function openPackage(bytes: Uint8Array | ArrayBuffer, keepFiles: boolean):
       throw err instanceof ZipTooBigError ? ERR.tooBig() : ERR.damaged();
     }
     inflated += b.byteLength;
-    if (inflated > MAX_UNPACKED_BYTES) throw ERR.tooBig();
+    if (inflated > MAX_UNPACKED_BYTES || packageTooInflated(inflated - dataBytes.byteLength, bytes.byteLength)) throw ERR.tooBig();
     const sha = await sha256Hex(b);
     if (sha !== manifest.integrity.files[e.name]) throw ERR.damaged();
     fileSha.set(e.name, sha);

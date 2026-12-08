@@ -104,11 +104,45 @@ export async function hostileSamples() {
     add('F4', 'EPUB sommaire XHTML <style> de 7 000 accolades', 'book', await epub(OPF(item('c', 'c.xhtml') + NAV_ITEM, '<itemref idref="c"/>'), { 'c.xhtml': XH('<p>x</p>'), 'nav.xhtml': XH('<nav epub:type="toc"><ol><li><a href="c.xhtml">C</a></li></ol></nav>', `<title>t</title>${deepCss}`) }), { format: 'epub' });
   }
 
+  // R1 : commentaires en masse (fin « --!> » cherchée jusqu'au bout du fichier à chaque « <!-- » : 400 Ko, 32 s)
+  {
+    const cm = '<p>' + '<!---->x'.repeat(50000);
+    add('R1', 'HTML 50 000 commentaires vides (400 Ko)', 'book', html(cm), { format: 'html', expect: { chapters: 1 } });
+    add('R1', 'HTML 100 000 commentaires sans « --!> » (2 Mo)', 'book', html('<p>' + '<!-- section -->x'.repeat(100000)), { format: 'html', expect: { chapters: 1 } });
+    add('R1', 'HTML 100 000 commentaires fermés par « --!> » (2 Mo)', 'book', html('<p>' + '<!-- section --!>x'.repeat(100000)), { format: 'html', expect: { chapters: 1 } });
+    add('R1', 'métadonnées HTML 50 000 commentaires vides', 'meta', html(cm), { file: 'x.html' });
+    add('R1', 'EPUB chapitre text/html à 100 000 commentaires', 'book', await epub(OPF('<item id="c" href="c.html" media-type="text/html"/>', '<itemref idref="c"/>'), { 'c.html': '<p>' + '<!-- c -->x'.repeat(100000) }), { format: 'epub', expect: { chapters: 1 } });
+  }
+
+  // R2 : éléments du livre entier (chapitres répétés ou distincts à 450 000 éléments vides)
+  {
+    const heavy = (k) => XH(`<p id="h${k}"><hr/>` + '<i></i>'.repeat(450000) + '</p>');
+    add('R2', 'spine : 50 renvois vers un chapitre de 450 000 éléments', 'book', await epub(OPF(item('c', 'c.xhtml'), '<itemref idref="c"/>'.repeat(50)), { 'c.xhtml': heavy(0) }), { format: 'epub' });
+    add('R2', 'spine : 10 000 renvois vers un chapitre de 450 000 éléments', 'book', await epub(OPF(item('c', 'c.xhtml'), '<itemref idref="c"/>'.repeat(10000)), { 'c.xhtml': heavy(0) }), { format: 'epub' });
+    let items = '';
+    let spine = '';
+    const files = {};
+    for (let k = 0; k < 20; k++) {
+      items += item('c' + k, `c${k}.xhtml`);
+      spine += `<itemref idref="c${k}"/>`;
+      files[`c${k}.xhtml`] = heavy(k);
+    }
+    add('R2', '20 chapitres distincts de 450 000 éléments', 'book', await epub(OPF(items, spine), files), { format: 'epub' });
+    add('R2', 'spine : 9 000 renvois vers un chapitre de 400 éléments', 'book', await epub(OPF(item('c', 'c.xhtml'), '<itemref idref="c"/>'.repeat(9000)), { 'c.xhtml': XH('<p>x' + '<b>y</b>'.repeat(399) + '</p>') }), { format: 'epub' });
+  }
+
   // F5 : XML mal formé dans un DOCX ouvert comme livre (xmldom de mammoth)
   {
     const hdr = `<?xml version="1.0" encoding="UTF-8"?><w:document ${W}><w:body>`;
     add('F5', 'DOCX 32 000 « <!-- » non fermés', 'book', await docxWith(hdr + '<!--'.repeat(32000)), { format: 'docx' });
     add('F5', 'DOCX 32 000 <w:p> non fermés', 'book', await docxWith(hdr + '<w:p>'.repeat(32000)), { format: 'docx' });
+    // mêmes reproducteurs combinés aux écarts désormais tolérés (préfixe non déclaré, contrôles, blancs en tête)
+    const bare = `<?xml version="1.0" encoding="UTF-8"?><w:document><w:body>`;
+    add('F5', 'DOCX préfixe non déclaré + 32 000 « <!-- » non fermés', 'book', await docxWith(bare + '<!--'.repeat(32000)), { format: 'docx' });
+    add('F5', 'DOCX préfixe non déclaré + 32 000 <w:p> non fermés', 'book', await docxWith(bare + '<w:p>'.repeat(32000)), { format: 'docx' });
+    add('F5', 'DOCX contrôles + blancs en tête + 32 000 « <!-- »', 'book', await docxWith('\n ' + hdr + '<w:p><w:r><w:t>a\u000Bb&#x0B;</w:t></w:r></w:p>' + '<!--'.repeat(32000)), { format: 'docx' });
+    add('F5', 'DOCX « <!-\u000B- » × 32 000 (le remplaçant ne forme pas de commentaire)', 'book', await docxWith(hdr + '<!-\u000B-'.repeat(32000) + '</w:body></w:document>'), { format: 'docx' });
+    add('F5', 'DOCX 20 000 préfixes non déclarés distincts', 'book', await docxWith(bare + Array.from({ length: 20000 }, (_, i) => `<p${i}:x/>`).join('') + '</w:body></w:document>'), { format: 'docx' });
   }
 
   // F8 : page-list, pagebreak, sommaire × chapitres
@@ -235,7 +269,21 @@ export async function legitSamples() {
     }
     add('HTML négligé (mises en forme mal imbriquées)', 'html', Buffer.from(body + '</body></html>'), { chapters: 1 });
   }
+  // documents riches en commentaires : CMS (un commentaire avant et après chaque section), export Word (mso)
+  add('HTML de CMS de 2 Mo (commentaires par section)', 'html', Buffer.from(cmsHtml(2e6)));
+  add('HTML exporté de Word de 1 Mo (commentaires conditionnels mso)', 'html', Buffer.from(wordHtml(1e6)));
   add('DOCX discours (fixture)', 'docx', fx('discours.docx'));
+  {
+    // écarts au XML que mammoth tolère (ces DOCX s'ouvraient) : la prévalidation native doit les accepter
+    const doc = await (await JSZip.loadAsync(fx('discours.docx'))).file('word/document.xml').async('string');
+    const at = doc.indexOf('<w:body>') + '<w:body>'.length;
+    const ins = (x) => doc.slice(0, at) + x + doc.slice(at);
+    const P = (t) => `<w:p><w:r><w:t xml:space="preserve">${t}</w:t></w:r></w:p>`;
+    add('DOCX blancs avant la déclaration XML', 'docx', await docxWith('\n  ' + doc));
+    add('DOCX caractère de contrôle brut (U+000B)', 'docx', await docxWith(ins(P('a\u000Bb\u0001c'))));
+    add('DOCX références &#x0B; et &#11;', 'docx', await docxWith(ins(P('a&#x0B;b&#11;c&#x1F;d'))));
+    add('DOCX préfixe d’espace de noms non déclaré', 'docx', await docxWith(ins('<w:p><w14:foo/><w:r><w:t>x</w:t></w:r></w:p><w:p><w:r w99:rsid="1"><w:t>y</w:t></w:r></w:p>')));
+  }
   return out;
 }
 
@@ -249,4 +297,85 @@ export function fixtureSamples() {
     ['discours-notes.md', 'md'],
     ['premiere-partie.txt', 'txt'],
   ].map(([n, format]) => ({ name: 'fixture ' + n, format, data: fx(n) }));
+}
+
+/**
+ * Ouvrage de référence de `pages` pages (dictionnaire) : 50 chapitres, une douzaine d'articles balisés
+ * par page (vedette, catégorie, numéros de sens, exemples, renvois), un repère pagebreak par page.
+ */
+export async function referenceEpub(pages = 5000) {
+  const files = {};
+  let items = '';
+  let spine = '';
+  const chapters = 50;
+  const per = Math.ceil(pages / chapters);
+  let n = 0;
+  for (let c = 0; c < chapters; c++) {
+    let body = `<h1>Lettre ${c + 1}</h1>`;
+    for (let pg = 0; pg < per && c * per + pg < pages; pg++) {
+      body += `<span epub:type="pagebreak" id="pg${c * per + pg + 1}" title="${c * per + pg + 1}"/>`;
+      for (let e = 0; e < 12; e++, n++) {
+        body += `<div class="entry" id="e${n}"><p class="hw"><b>${WORDS[n % WORDS.length]}${n}</b> <span class="pos">n. m.</span> <span class="pron">[mo]</span></p><p class="def"><span class="num">1.</span> ${words(18, n)} <i>${words(4, n + 1)}</i>. <span class="num">2.</span> ${words(10, n + 2)} <a href="ch${(c + 1) % chapters}.xhtml#e${n + 600}">voir</a>.</p></div>`;
+      }
+    }
+    files[`ch${c}.xhtml`] = XH(body, `<title>Lettre ${c + 1}</title>`);
+    items += item(`ch${c}`, `ch${c}.xhtml`);
+    spine += `<itemref idref="ch${c}"/>`;
+  }
+  return epub(OPF(items, spine, '<dc:title>Dictionnaire</dc:title><dc:language>fr</dc:language>'), files);
+}
+
+/** HTML de CMS d'environ `size` caractères : un commentaire d'ouverture et de fermeture par section. */
+export function cmsHtml(size) {
+  let s = '<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Gros document</title><!-- generator: cms --></head><body><!-- header --><main>';
+  for (let i = 0; s.length < size; i++) {
+    s += `<!-- section ${i} --><section class="s"><h2 id="h${i}">Section ${i}</h2><div class="row"><div class="col"><p class="n">${words(60, i)} <a href="#h${i}">lien</a> <em>${words(8, i)}</em></p><ul><li>${words(9, i)}</li><li>${words(7, i + 1)}</li></ul></div></div></section><!-- /section ${i} -->\n`;
+  }
+  return s + '</main><!-- footer --></body></html>';
+}
+
+/** HTML « Enregistrer sous… page web » de Word d'environ `size` caractères : commentaires conditionnels mso. */
+export function wordHtml(size) {
+  let s = `<html xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"><head><meta http-equiv=Content-Type content="text/html; charset=utf-8"><meta name=ProgId content=Word.Document><title>Export Word</title><!--[if gte mso 9]><xml><o:DocumentProperties><o:Author>Moi</o:Author></o:DocumentProperties></xml><![endif]--><style><!-- /* Font Definitions */ @font-face {font-family:"Cambria Math";} p.MsoNormal {margin:0cm; font-size:12.0pt;} @page WordSection1 {size:595.3pt 841.9pt;} div.WordSection1 {page:WordSection1;} --></style><!--[if gte mso 10]><style>table.MsoNormalTable {mso-style-name:"Tableau Normal";}</style><![endif]--></head><body lang=FR style='tab-interval:35.4pt'><div class=WordSection1>`;
+  for (let i = 0; s.length < size; i++) {
+    s += `<p class=MsoListParagraphCxSpFirst style='text-indent:-18.0pt;mso-list:l0 level1 lfo1'><![if !supportLists]><span style='font-family:Symbol'><span style='mso-list:Ignore'>·<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp; </span></span></span><![endif]><span style='mso-bidi-font-size:11.0pt'>Item ${i}<o:p></o:p></span></p>`;
+    s += `<p class=MsoNormal><font face=Arial size=2><span style='font-size:10.0pt'>${words(40, i)}</span></font><!--[if supportFields]><span style='mso-element:field-begin'></span> PAGE <![endif]--><o:p>&nbsp;</o:p></p>`;
+  }
+  return s + '</div></body></html>';
+}
+
+// ── Linéarité de la garde de structure (sourceGuard.sourceTooComplex) ──
+// Chaque construction est répétée jusqu'à la taille voulue (préfixe + motif × n + suffixe) ; le temps de la
+// garde doit croître linéairement avec la taille. Une recherche relancée jusqu'à la fin du fichier à chaque
+// occurrence (fin de commentaire « --!> » cherchée à chaque « <!-- ») la rendait quadratique.
+export function guardConstructs() {
+  const c = (name, html, unit, pre = '', post = '') => ({ name, html, unit, pre, post });
+  return [
+    c('commentaires vides <!---->', true, '<!---->x', '<p>'),
+    c('commentaires sans « --!> »', true, '<!-- section -->x', '<p>'),
+    c('commentaires fermés par « --!> » seulement', true, '<!-- section --!>x', '<p>'),
+    c('« <!-- » × n puis une seule fin', true, '<!-- x ', '<p>', '-->'),
+    c('commentaire non fermé en fin de fichier', true, '<p>texte</p>', '', '<!-- '),
+    c('commentaires conditionnels Word (mso)', true, '<!--[if gte mso 9]><xml><o:p>x</o:p></xml><![endif]--><p class=MsoNormal>t<o:p></o:p></p><![if !supportLists]>·<![endif]>'),
+    c('<![CDATA[ hors SVG', true, '<![CDATA[x>y', '<p>'),
+    c('<![CDATA[ dans du SVG', true, '<![CDATA[x]]>', '<svg>'),
+    c('<![CDATA[ non fermé dans du SVG', true, '<text>x</text>', '<svg>', '<![CDATA['),
+    c('<script> non fermés', true, '<script>a<b ', '<p>'),
+    c('contenus bruts non fermés variés', true, '<script>x<style>y<textarea>z<title>t<xmp>u<noembed>v<noframes>w<iframe>i', '<p>'),
+    c('<script> fermés', true, '<script>if (a<b) x="<p>";</script>t', '<p>'),
+    c('<title> en SVG (pas de contenu brut)', true, '<title>x', '<svg>'),
+    c('guillemet d’attribut non fermé en fin de fichier', true, '<p class="a">t</p>', '', '<p title="x'),
+    c('attributs entre guillemets en série', true, '<p title="a > b" data-x=\'c\'>t</p>'),
+    c('valeurs d’attribut qui enchaînent les balises', true, '<p title="'),
+    c('balise non fermée en fin de fichier', true, '<p>t</p>', '', '<p a=b'),
+    c('déclarations <!DOCTYPE> et <?xml ?>', true, '<!DOCTYPE html><?xml version="1.0"?>t'),
+    c('déclarations <!x> et <?x>', true, '<!x><?x>t<!'),
+    c('« < » dans le texte', true, 'a < b <= c <1 '),
+    c('balises fermantes orphelines', true, '</x>', '<p>'),
+    c('mises en forme fermées', true, '<b>x</b><i>y</i>'),
+    c('mises en forme mal imbriquées (adoption)', true, '<a href=x><div>y</a></div>'),
+    c('XML : commentaires', false, '<!-- c -->x', '<r>'),
+    c('XML : CDATA', false, '<![CDATA[x]]>', '<r>'),
+    c('XML : balises préfixées auto-fermées', false, '<x:p a="1"/>', '<r>'),
+  ];
 }

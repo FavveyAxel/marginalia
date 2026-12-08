@@ -5,6 +5,7 @@ import DOMPurify from 'dompurify';
 import type { Book, TocItem } from '../../../lib/types';
 import { isBlockEl } from './anchoring';
 import { looksBinary } from '../../../lib/sniff';
+import { isSizeError } from '../../../lib/zipLimits';
 import { bracesTooDeep, MAX_ELEMENTS, MAX_OPEN_DEPTH_XML, MAX_SOURCE_CHARS, sourceTooComplex, type GuardOptions } from './sourceGuard';
 
 export interface Chapter {
@@ -171,9 +172,21 @@ function checkSourceDepth(src: string, html = true, opts?: GuardOptions) {
   if (sourceTooComplex(src, html, opts)) throw new ReaderError(TOO_DEEP);
 }
 
-/** Refuse un document analysé qui a trop d'éléments. */
-function checkElementCount(root: Element) {
-  if (root.getElementsByTagName('*').length > MAX_ELEMENTS) throw new ReaderError(TOO_BIG);
+/** Balises ouvrantes d'une source (« < » suivi d'une lettre) : estimation de son nombre d'éléments. */
+function startTags(src: string): number {
+  let n = 0;
+  for (let i = src.indexOf('<'); i >= 0; i = src.indexOf('<', i + 1)) {
+    const c = src.charCodeAt(i + 1) | 32;
+    if (c >= 97 && c <= 122) n++;
+  }
+  return n;
+}
+
+/** Refuse un document analysé qui a trop d'éléments ; renvoie leur nombre. */
+function checkElementCount(root: Element): number {
+  const n = root.getElementsByTagName('*').length;
+  if (n > MAX_ELEMENTS) throw new ReaderError(TOO_BIG);
+  return n;
 }
 
 /**
@@ -623,6 +636,7 @@ async function fromMarkdown(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
 // ── DOCX ─────────────────────────────────────────────────────
 
 const DOCX_UNREADABLE = 'Ce fichier Word est illisible (DOCX endommagé ou protégé par mot de passe).';
+const DOCX_TOO_BIG = 'Ce fichier Word est trop volumineux pour être ouvert (une partie de plus de 50 Mo une fois décompressée).';
 const RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const OFFICE_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
 
@@ -645,11 +659,27 @@ async function checkDocxXml(data: ArrayBuffer) {
   const read = async (name: string): Promise<Document | null> => {
     const f = zip.file(name);
     if (!f) return null;
-    const xml = new TextDecoder('utf-8').decode(await f.async('uint8array')).replace(/^﻿/, '');
+    let bytes: Uint8Array;
+    try {
+      bytes = await f.async('uint8array');
+    } catch (e) {
+      // partie au-delà des plafonds de décompression (zipLimits) : message du lecteur, pas l'erreur brute
+      throw new ReaderError(isSizeError(e) ? DOCX_TOO_BIG : DOCX_UNREADABLE);
+    }
+    const xml = xmlForCheck(new TextDecoder('utf-8').decode(bytes).replace(/^﻿/, ''));
     // (accolades : un <style> XHTML glissé dans la partie figerait l'analyse native, voir sourceGuard)
     if (bracesTooDeep(xml)) throw new ReaderError(DOCX_UNREADABLE);
-    const doc = new DOMParser().parseFromString(xml, 'application/xml');
-    if (doc.getElementsByTagName('parsererror').length) throw new ReaderError(DOCX_UNREADABLE);
+    const p = new DOMParser();
+    let doc = p.parseFromString(xml, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length) {
+      // Préfixe d'espace de noms non déclaré (toléré par mammoth) : la partie est relue avec une déclaration
+      // ajoutée sur l'élément racine pour chaque préfixe sans déclaration. Rien d'autre ne change : si cette
+      // copie est du XML bien formé, la structure lue par xmldom l'est aussi (commentaires, CDATA et
+      // instructions fermés, éléments équilibrés) ; sinon la partie reste refusée.
+      const declared = declareMissingPrefixes(xml);
+      if (declared !== null) doc = p.parseFromString(declared, 'application/xml');
+      if (doc.getElementsByTagName('parsererror').length) throw new ReaderError(DOCX_UNREADABLE);
+    }
     return doc;
   };
   // zipfile.joinPath de mammoth : concaténation (un chemin absolu repart de zéro), sans résoudre « .. »
@@ -675,6 +705,47 @@ async function checkDocxXml(data: ArrayBuffer) {
     await read(p);
     if (name !== 'numbering' && name !== 'styles') await read(relsOf(p));
   }
+}
+
+/** Caractères interdits en XML 1.0 (contrôles C0 hors tabulation et fins de ligne, U+FFFE, U+FFFF). */
+const XML_BAD_CHAR = /[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g;
+/** Références à ces caractères, décimales ou hexadécimales. */
+const XML_BAD_REF = /&#(?:x0*(?:[0-8bBcCeEfF]|1[0-9a-fA-F]|[fF]{3}[eEfF])|0*(?:[0-8]|1[1-24-9]|2[0-9]|3[01]|6553[45]));/g;
+
+/**
+ * Copie d'une partie XML de DOCX pour la seule vérification (mammoth lit, lui, la partie d'origine) :
+ * blancs avant la déclaration XML retirés ; caractères interdits en XML 1.0, et références à ces caractères,
+ * remplacés par U+FFFD. Le remplaçant n'est ni « < », ni « > », ni « - », ni « ? », ni un guillemet : il ne
+ * peut ni ouvrir ni fermer une balise, un commentaire ou une section CDATA, et il est valide dans un nom ;
+ * la structure vérifiée est donc celle de la partie d'origine.
+ */
+function xmlForCheck(xml: string): string {
+  return xml.replace(/^\s+(?=<\?xml[\s?])/, '').replace(XML_BAD_CHAR, '�').replace(XML_BAD_REF, '�');
+}
+
+/**
+ * Ajoute sur l'élément racine une déclaration pour chaque préfixe d'espace de noms employé (éléments ou
+ * attributs) mais déclaré nulle part. null si rien n'est à ajouter (ou trop). Recherches linéaires seulement.
+ */
+function declareMissingPrefixes(xml: string): string | null {
+  const used = new Set<string>();
+  const declared = new Set(['xml', 'xmlns']);
+  for (const m of xml.matchAll(/<\/?([A-Za-z_][\w.\-]*):[A-Za-z_]/g)) used.add(m[1]);
+  for (const m of xml.matchAll(/\s([A-Za-z_][\w.\-]*):([A-Za-z_][\w.\-]*)\s*=/g)) {
+    if (m[1] === 'xmlns') declared.add(m[2]);
+    else used.add(m[1]);
+  }
+  const missing = [...used].filter((p) => !declared.has(p));
+  // (un vrai document n'en a que quelques-uns ; des milliers d'attributs sur la racine coûteraient à l'analyse)
+  if (!missing.length || missing.length > 64) return null;
+  // racine : première balise ouvrante après le prologue (déclaration, commentaires, DOCTYPE)
+  const root = /<[A-Za-z_][\w.\-:]*/g;
+  const prolog = /^(?:\s|<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>]*>)*/.exec(xml);
+  root.lastIndex = prolog ? prolog[0].length : 0;
+  const r = root.exec(xml);
+  if (!r) return null;
+  const at = r.index + r[0].length;
+  return xml.slice(0, at) + missing.map((p) => ` xmlns:${p}="urn:marginalia:prefixe-non-declare:${p}"`).join('') + xml.slice(at);
 }
 
 async function fromDocx(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
@@ -724,9 +795,19 @@ const MAX_SPINE = 10_000;
 const MAX_BOOK_CHARS = 100_000_000;
 /** Caractères des chapitres répétés (document cité plusieurs fois dans le spine, au-delà de la première). */
 const MAX_REPEATED_CHARS = 20_000_000;
+/**
+ * Éléments du livre entier : chapitres analysés et copies des chapitres répétés. Le coût d'ouverture suit
+ * le nombre d'éléments, pas de caractères : un chapitre de 450 000 <i></i> vides (4 Ko compressé) cité
+ * 50 fois coûtait 11 s, 20 chapitres distincts de ce genre (97 Ko) 49 s. Les plus gros livres réels
+ * mesurés en ont moins de 300 000 (HTML de 20 Mo : 275 000, EPUB à grand tableau : 210 000), un
+ * dictionnaire de 5 000 pages 605 000. Au plafond, l'ouverture coûte encore une quinzaine de secondes
+ * (~5 µs par élément) : le livre est donc d'abord estimé sur ses sources, avant toute analyse.
+ */
+const MAX_BOOK_ELEMENTS = 3_000_000;
 const SPINE_TOO_LONG = 'Ce livre a une structure anormale (plus de 10 000 chapitres) : Marginalia ne peut pas l’ouvrir.';
 const SPINE_REPEATED = 'Ce livre a une structure anormale (un même chapitre répété un très grand nombre de fois) : Marginalia ne peut pas l’ouvrir.';
 const BOOK_TOO_LONG = 'Ce livre est trop long pour être ouvert (plus de 100 millions de caractères).';
+const BOOK_TOO_BIG = 'Ce livre contient trop d’éléments pour être ouvert (plus de 3 millions).';
 
 function attrNS(el: Element, ns: string, name: string): string | null {
   return el.getAttributeNS(ns, name) ?? el.getAttribute(`epub:${name}`);
@@ -806,9 +887,33 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
   const keyOf = (m: ManifestItem) => `${m.type.includes('html') && !m.type.includes('xhtml') ? 'h' : 'x'}:${m.path}`;
   const uses = new Map<string, number>();
   for (const m of spine) uses.set(keyOf(m), (uses.get(keyOf(m)) ?? 0) + 1);
-  const parsedOnce = new Map<string, { el: HTMLElement; text: string } | null>();
+  // Estimation avant toute analyse (balises ouvrantes de chaque source, autant de fois qu'elle est citée) :
+  // un livre piégé est refusé sans payer l'analyse de millions d'éléments. Le décompte exact suit. Les
+  // sources lues sont gardées pour l'analyse (jusqu'à 32 millions de caractères), sans seconde lecture.
+  const sources = new Map<string, string>();
+  {
+    let estimate = 0;
+    let kept = 0;
+    const pathOf = new Map(spine.map((m) => [keyOf(m), m.path]));
+    for (const [key, n] of uses) {
+      const src = await readText(pathOf.get(key)!);
+      if (src == null) continue;
+      estimate += startTags(src) * n;
+      if (estimate > MAX_BOOK_ELEMENTS) throw new ReaderError(BOOK_TOO_BIG);
+      if (kept + src.length <= 32_000_000) {
+        sources.set(key, src);
+        kept += src.length;
+      }
+    }
+  }
+  const parsedOnce = new Map<string, { el: HTMLElement; text: string; elements: number } | null>();
   let bookChars = 0;
   let repeatedChars = 0;
+  let bookElements = 0;
+  const countElements = (n: number) => {
+    bookElements += n;
+    if (bookElements > MAX_BOOK_ELEMENTS) throw new ReaderError(BOOK_TOO_BIG);
+  };
   const chapters: Chapter[] = [];
   for (const m of spine) {
     const key = keyOf(m);
@@ -819,10 +924,12 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
       bookChars += known.text.length;
       if (repeatedChars > MAX_REPEATED_CHARS) throw new ReaderError(SPINE_REPEATED);
       if (bookChars > MAX_BOOK_CHARS) throw new ReaderError(BOOK_TOO_LONG);
+      countElements(known.elements);
       chapters.push({ el: known.el.cloneNode(true) as HTMLElement, text: known.text, label: '', path: m.path });
       continue;
     }
-    const src = await readText(m.path);
+    const src = sources.get(key) ?? (await readText(m.path));
+    sources.delete(key);
     if (src == null) {
       parsedOnce.set(key, null);
       continue;
@@ -832,7 +939,8 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
     checkSourceDepth(src, asHtml);
     const doc = parseXml(src, asHtml ? 'text/html' : 'application/xhtml+xml');
     const body = bodyOf(doc);
-    checkElementCount(body);
+    // compté avant le traitement (préparation, assainissement), qui coûte à chaque élément
+    countElements(checkElementCount(body));
     const root = sanitize(prepareSource(body, { path: m.path, epub: true }));
     const el = makeChapterEl(Array.from(root.childNodes));
     if (!hasContent(el)) {
@@ -843,7 +951,7 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
     bookChars += text.length;
     if (bookChars > MAX_BOOK_CHARS) throw new ReaderError(BOOK_TOO_LONG);
     // modèle intact gardé pour les copies (le chapitre lui-même sera modifié : images, titres)
-    parsedOnce.set(key, (uses.get(key) ?? 0) > 1 ? { el: el.cloneNode(true) as HTMLElement, text } : null);
+    parsedOnce.set(key, (uses.get(key) ?? 0) > 1 ? { el: el.cloneNode(true) as HTMLElement, text, elements: el.getElementsByTagName('*').length + 1 } : null);
     chapters.push({ el, text, label: '', path: m.path });
   }
   if (!chapters.length) throw new ReaderError('Ce fichier EPUB ne contient aucun texte lisible.');

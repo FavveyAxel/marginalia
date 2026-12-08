@@ -6,6 +6,7 @@
 //  - comptage de mots (garde-fou G2).
 // ─────────────────────────────────────────────────────────────
 import JSZip from 'jszip';
+import { loadOwnZip } from '../../lib/zipLimits';
 import { PRIVATE_STYLE_DEF, PRIVATE_STYLE_ID } from './privateNotes';
 
 export const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
@@ -18,7 +19,7 @@ export function countWords(text: string): number {
 
 // ── Zip ──────────────────────────────────────────────────────
 async function loadZip(data: ArrayBuffer): Promise<JSZip> {
-  return JSZip.loadAsync(data);
+  return loadOwnZip(data);
 }
 async function zipToBuffer(zip: JSZip): Promise<ArrayBuffer> {
   return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });

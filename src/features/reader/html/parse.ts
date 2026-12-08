@@ -289,6 +289,9 @@ const PURIFY_CFG = {
 function sanitize(root: Element): HTMLElement {
   const frag = DOMPurify.sanitize(root, PURIFY_CFG);
   const div = document.createElement('div');
+  // Échec fermé : sans fragment assaini (null, ou le nœud d'entrée rendu tel quel quand DOMPurify
+  // n'est pas pris en charge), on n'insère rien — le bloc reste vide, comme un chapitre sans contenu.
+  if (!frag || frag.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return div;
   div.appendChild(frag);
   // Liens : classe d'affichage (les href ont été retirés).
   div.querySelectorAll('a[data-link-path], a[data-link-frag]').forEach((a) => a.classList.add('html-link'));

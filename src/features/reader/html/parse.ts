@@ -888,15 +888,22 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
   const uses = new Map<string, number>();
   for (const m of spine) uses.set(keyOf(m), (uses.get(keyOf(m)) ?? 0) + 1);
   // Estimation avant toute analyse (balises ouvrantes de chaque source, autant de fois qu'elle est citée) :
-  // un livre piégé est refusé sans payer l'analyse de millions d'éléments. Le décompte exact suit.
+  // un livre piégé est refusé sans payer l'analyse de millions d'éléments. Le décompte exact suit. Les
+  // sources lues sont gardées pour l'analyse (jusqu'à 32 millions de caractères), sans seconde lecture.
+  const sources = new Map<string, string>();
   {
     let estimate = 0;
+    let kept = 0;
     const pathOf = new Map(spine.map((m) => [keyOf(m), m.path]));
     for (const [key, n] of uses) {
       const src = await readText(pathOf.get(key)!);
       if (src == null) continue;
       estimate += startTags(src) * n;
       if (estimate > MAX_BOOK_ELEMENTS) throw new ReaderError(BOOK_TOO_BIG);
+      if (kept + src.length <= 32_000_000) {
+        sources.set(key, src);
+        kept += src.length;
+      }
     }
   }
   const parsedOnce = new Map<string, { el: HTMLElement; text: string; elements: number } | null>();
@@ -921,7 +928,8 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
       chapters.push({ el: known.el.cloneNode(true) as HTMLElement, text: known.text, label: '', path: m.path });
       continue;
     }
-    const src = await readText(m.path);
+    const src = sources.get(key) ?? (await readText(m.path));
+    sources.delete(key);
     if (src == null) {
       parsedOnce.set(key, null);
       continue;

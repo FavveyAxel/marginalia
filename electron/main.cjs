@@ -1897,38 +1897,108 @@ const CAPSULE_LISTS = spacesKit.CAPSULE_LISTS;
  * base (db.json.bak, sauvegardes quotidiennes, copies d'avant migration) : on l'en retire, sinon le
  * chiffrement de l'espace ne protégerait rien. Le reste de chaque copie est conservé, sa date aussi.
  */
-async function scrubBackups(entered) {
-  if (!entered.size) return;
-  const byCol = new Map();
-  for (const key of entered) {
-    const at = key.indexOf(':');
-    const col = key.slice(0, at);
-    if (!byCol.has(col)) byCol.set(col, new Set());
-    byCol.get(col).add(key.slice(at + 1));
-  }
-  const files = [dbPath() + '.bak'];
-  for (const n of await fsp.readdir(backupsDir()).catch(() => [])) if (n.endsWith('.json')) files.push(path.join(backupsDir(), n));
-  for (const f of files) {
-    try {
-      const r = await readDbFile(f);
-      if (!r.ok) continue;
+async function scrubBackups(entered, enteredFiles = new Set()) {
+  if (entered.size) {
+    const byCol = new Map();
+    for (const key of entered) {
+      const at = key.indexOf(':');
+      const col = key.slice(0, at);
+      if (!byCol.has(col)) byCol.set(col, new Set());
+      byCol.get(col).add(key.slice(at + 1));
+    }
+    await rewriteBackups((data) => {
       let changed = false;
       for (const [col, ids] of byCol) {
         if (col === 'maps') {
-          if (r.data.maps && typeof r.data.maps === 'object') for (const k of ids) if (Object.prototype.hasOwnProperty.call(r.data.maps, k)) { delete r.data.maps[k]; changed = true; }
-        } else if (Array.isArray(r.data[col])) {
-          const kept = r.data[col].filter((x) => !(x && ids.has(x.id)));
-          if (kept.length !== r.data[col].length) { r.data[col] = kept; changed = true; }
+          if (data.maps && typeof data.maps === 'object') for (const k of ids) if (Object.prototype.hasOwnProperty.call(data.maps, k)) { delete data.maps[k]; changed = true; }
+        } else if (Array.isArray(data[col])) {
+          const kept = data[col].filter((x) => !(x && ids.has(x.id)));
+          if (kept.length !== data[col].length) { data[col] = kept; changed = true; }
         }
       }
-      if (!changed) continue;
-      const st = await fsp.stat(f);
+      return changed;
+    }, 'nettoyage d’une copie de secours');
+  }
+  if (enteredFiles.size) await sealAsideFiles(enteredFiles);
+}
+/**
+ * Copies de la base gardées par l'app : db.json.bak, sauvegardes de backups/ (quotidiennes, avant
+ * migration, avant chiffrement…), et la base mise de côté avant une restauration (avant-restauration-*).
+ */
+async function backupDbFiles() {
+  const files = [dbPath() + '.bak'];
+  for (const n of await fsp.readdir(backupsDir()).catch(() => [])) {
+    if (n.endsWith('.tmp')) continue;
+    if (n.endsWith('.json')) files.push(path.join(backupsDir(), n));
+    else if (n.startsWith('avant-restauration-')) for (const x of ['db.json', 'db.json.bak']) files.push(path.join(backupsDir(), n, x));
+  }
+  return files;
+}
+/** Réécrit chaque copie que `edit(data)` modifie (rend true) ; le reste de la copie est conservé, sa date aussi. */
+async function rewriteBackups(edit, what) {
+  for (const f of await backupDbFiles()) {
+    try {
+      const st = await fsp.lstat(f).catch(() => null);
+      if (!st || !st.isFile()) continue;
+      const r = await readDbFile(f);
+      if (!r.ok || !edit(r.data)) continue;
       await writeData(f, JSON.stringify(r.data));
       await fsp.utimes(f, st.atime, st.mtime).catch(() => {});
     } catch (e) {
-      diag('espaces', 'nettoyage d’une copie de secours', path.basename(f), e && e.message);
+      diag('espaces', what, path.basename(f), e && e.message);
     }
   }
+}
+/**
+ * Fichiers qui viennent d'entrer dans un espace chiffré : leur copie dans la bibliothèque mise de côté
+ * avant une restauration (backups/avant-restauration-*\/library/<id>) est scellée elle aussi, avec la
+ * clé de l'espace (jamais supprimée : elle reste lisible, l'espace ouvert).
+ */
+async function sealAsideFiles(ids) {
+  for (const n of await fsp.readdir(backupsDir()).catch(() => [])) {
+    if (!n.startsWith('avant-restauration-')) continue;
+    for (const id of ids) {
+      const ws = sp.owners.get(id);
+      if (!ws || !spaceReady(ws) || !spacesKit.isSpaceId(id)) continue;
+      const dir = path.join(backupsDir(), n, 'library', id);
+      const st = await fsp.lstat(dir).catch(() => null);
+      if (!st || !st.isDirectory()) continue;
+      for (const f of await zipkit.listFiles(dir).catch(() => [])) {
+        if (f.rel.endsWith('.tmp')) continue;
+        try {
+          const buf = await fsp.readFile(f.full);
+          if (spacesKit.isSealed(buf)) continue;
+          const plain = vault.isSealed(buf) ? decodeIn(buf) : buf;
+          try {
+            const copy = exactBytes(plain);
+            await writeAtomic(f.full, await secretsCallWiping('spSealFile', { wsId: ws, buf: copy, ctx: fileCtx(id, f.rel) }, copy));
+          } finally {
+            plain.fill(0);
+            buf.fill(0);
+          }
+        } catch (e) {
+          diag('espaces', 'scellement d’une copie mise de côté', n, e && e.message);
+        }
+      }
+    }
+  }
+}
+/**
+ * Mot de passe, clé de secours ou Touch ID changés : les copies de la base gardées par l'app reçoivent
+ * les nouvelles enveloppes de la clé maîtresse (la même clé : elles restent restaurables). Sinon une
+ * ancienne copie et l'ancien mot de passe (ou l'ancienne clé de secours) rendraient encore la clé.
+ * Une copie dont les clés sont d'une autre clé maîtresse n'est pas touchée.
+ */
+async function refreshBackupKeys() {
+  const ks = sp.ks;
+  if (!ks) return;
+  const now = JSON.stringify(ks);
+  await rewriteBackups((data) => {
+    const old = data.spaceKeys;
+    if (!spacesKit.validKeystore(old) || old.keyId !== ks.keyId || JSON.stringify(old) === now) return false;
+    data.spaceKeys = ks;
+    return true;
+  }, 'clés d’une copie de secours');
 }
 const ownedBy = (wsId) => [...sp.owners].filter(([, ws]) => ws === wsId).map(([id]) => id);
 async function filesOf(id) {
@@ -2178,6 +2248,7 @@ async function saveWithSpacesNow(json, meta, extra) {
       if (cur) continue;
       sp.owners.set(id, wsId);
       sp.pending.add(id);
+      enteredFiles.add(id);
     }
     sp.blobs.set(wsId, g.blob);
     sp.hashes.set(wsId, g.hash);
@@ -2210,7 +2281,7 @@ async function saveWithSpacesNow(json, meta, extra) {
   if (sealed) await queueSave(composeDb(sp.base), sp.meta);
   // Après l'écriture de la base (et sa copie .bak, faite juste avant) : dans la file d'écriture, pour ne
   // pas croiser une autre écriture de la base.
-  if (entered.size) await inSaveChain(() => scrubBackups(entered));
+  if (entered.size || enteredFiles.size) await inSaveChain(() => scrubBackups(entered, enteredFiles));
   if (!sp.unlocked.size) releaseSk();
   return undefined;
 }
@@ -2218,6 +2289,8 @@ async function saveWithSpacesNow(json, meta, extra) {
 async function saveSpaceKeys() {
   if (sp.base == null) throw new Error('Base non chargée');
   await queueSave(composeDb(sp.base), sp.meta);
+  // Après l'écriture (et la copie .bak, faite juste avant, qui porte encore les anciennes clés).
+  await inSaveChain(refreshBackupKeys);
 }
 function spaceWait() {
   return Math.max(0, sp.nextTryAt - Date.now());

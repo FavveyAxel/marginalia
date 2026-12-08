@@ -47,7 +47,7 @@
 const http = require('node:http');
 const dgram = require('node:dgram');
 const crypto = require('node:crypto');
-const { isLocalAddress, lanAddresses, trackConnections } = require('./wifi.cjs');
+const { isLocalAddress, lanAddresses, hostHeaderOk, trackConnections } = require('./wifi.cjs');
 const share = require('./share-net.cjs');
 
 const H = share.handshake;
@@ -360,6 +360,9 @@ function rawReply(sock, code, obj) {
  * @param {number} [o.awayMs]  tests : place gardée à un invité coupé
  * @param {ReturnType<import('./collab-iroh.cjs').createInternet>} [o.internet]  collaboration par Internet
  * @param {number} [o.waitMs]  tests : attente imposée après un code faux (10 s)
+ * @param {number} [o.headersTimeoutMs]  tests : délai des en-têtes HTTP (20 s)
+ * @param {number} [o.requestTimeoutMs]  tests : délai d'une requête HTTP complète (30 s)
+ * @param {number} [o.httpCheckMs]  tests : fréquence de vérification de ces délais (5 s)
  */
 function createCollabHost(o) {
   const diag = o.diag || (() => {});
@@ -655,12 +658,15 @@ function createCollabHost(o) {
 
   /** Provenance d'une requête : adresse locale, ou identifiant iroh du pair (Internet). */
   const sourceOf = (sock) => (sock.mgInternet ? `iroh:${sock.mgInternet}` : String(sock.remoteAddress || ''));
-  const allowed = (sock) => !!sock.mgInternet || isLocal(sock.remoteAddress);
+  // Réseau local : l'en-tête Host doit être une adresse IP (les invités se connectent toujours par adresse) ;
+  // une page web qui ferait pointer un nom de domaine sur l'hôte (DNS rebinding) est refusée. Flux iroh : pas
+  // de navigateur possible, pas de vérification.
+  const allowed = (req) => !!req.socket.mgInternet || (isLocal(req.socket.remoteAddress) && hostHeaderOk(req.headers.host));
 
   function handler(req, res) {
     const cur = s;
     if (!cur) return H.json(res, 503, { error: 'closed' });
-    if (!allowed(req.socket)) {
+    if (!allowed(req)) {
       req.resume();
       return H.json(res, 403, { error: 'not-local' });
     }
@@ -693,7 +699,7 @@ function createCollabHost(o) {
 
   function onUpgrade(req, sock, head) {
     const cur = s;
-    if (!cur || !allowed(req.socket)) return rawReply(sock, 403, { error: 'not-local' });
+    if (!cur || !allowed(req)) return rawReply(sock, 403, { error: 'not-local' });
     if (isLocked()) return rawReply(sock, 423, { error: 'locked' });
     let url;
     try {
@@ -728,9 +734,13 @@ function createCollabHost(o) {
     if (Buffer.byteLength(JSON.stringify(cleanMeta)) > 8192) throw err('meta', 'Description de la session trop longue.');
     const { code, salt, keys } = await newKeys(null);
     if (ticket !== starting) throw err('replaced', 'Session remplacée par une autre.');
-    const server = http.createServer(handler);
-    server.headersTimeout = 20000;
-    server.requestTimeout = 0; // les connexions « Upgrade » durent
+    // Délais des requêtes HTTP (avant l'accès au canal : bonjour, ouverture, preuve, reprise, en-têtes de
+    // « /link ») : comme le partage par code. Un corps envoyé goutte à goutte ne garde plus une place de
+    // connexion indéfiniment. Une connexion « Upgrade » (le canal) sort du serveur HTTP : ces délais ne
+    // la concernent plus (le canal a son propre battement, DEAD_MS).
+    const server = http.createServer({ connectionsCheckingInterval: o.httpCheckMs ?? 5000 }, handler);
+    server.headersTimeout = o.headersTimeoutMs ?? 20000;
+    server.requestTimeout = o.requestTimeoutMs ?? 30000;
     server.keepAliveTimeout = 5000;
     const sockets = trackConnections(server);
     server.on('upgrade', onUpgrade);

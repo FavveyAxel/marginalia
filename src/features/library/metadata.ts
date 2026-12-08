@@ -4,6 +4,7 @@ import type { BookFormat, Edition } from '../../lib/types';
 import { extOf, IMAGE_EXTENSIONS, type PickedFile } from '../../lib/platform';
 import { looksBinary, sniffFile } from '../../lib/sniff';
 import { imageThumbnail } from '../reader/image/decode';
+import { bracesTooDeep, MAX_SOURCE_CHARS, sourceTooComplex } from '../reader/html/sourceGuard';
 
 export interface BookMetadata {
   title: string;
@@ -42,6 +43,8 @@ function yearOf(s: string | null | undefined): string {
 }
 
 function parseXml(text: string): Document | null {
+  // un <style> XHTML aux milliers d'accolades imbriquées figerait l'analyse (voir sourceGuard)
+  if (bracesTooDeep(text)) return null;
   try {
     const doc = new DOMParser().parseFromString(text, 'application/xml');
     if (doc.getElementsByTagName('parsererror').length) return null;
@@ -338,8 +341,19 @@ function mdMeta(f: PickedFile): Partial<BookMetadata> {
 }
 
 // ── HTML ─────────────────────────────────────────────────────
+/** En-tête analysé à la place d'un document HTML trop long ou trop complexe (caractères). */
+const HTML_HEAD_MAX = 1_000_000;
+
 function htmlMeta(f: PickedFile): Partial<BookMetadata> {
-  const text = decode(f.data);
+  let text = decode(f.data);
+  // Même garde que le lecteur (sourceGuard) : 1 Mo de balises <html aN> parasites figeait l'import
+  // 12 s. Un document refusé n'est lu que jusqu'à son <body> (le titre et les <meta> sont dans
+  // l'en-tête) ; si l'en-tête lui-même est anormal, le titre viendra du nom du fichier.
+  if (text.length > MAX_SOURCE_CHARS || sourceTooComplex(text, true)) {
+    const body = text.search(/<body[\s/>]/i);
+    text = text.slice(0, Math.min(body >= 0 ? body : text.length, HTML_HEAD_MAX));
+    if (sourceTooComplex(text, true)) return {};
+  }
   try {
     const doc = new DOMParser().parseFromString(text, 'text/html');
     const title = clean(doc.querySelector('title')?.textContent);

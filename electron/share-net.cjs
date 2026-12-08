@@ -48,25 +48,29 @@
 //     authentifiées : ni réordonnancement, ni troncature, ni ajout possibles), lues et vérifiées au fil
 //     de l'eau. POST /done (HMAC) confirme la réception ; la session se ferme.
 //  Clés de session : HKDF(X25519(éphémères) ‖ clé de mélange du code, transcription). Il faut donc à
-//  la fois le code ET une clé éphémère privée : écouter le réseau ne suffit jamais à déchiffrer, même
-//  si l'on retrouve le code plus tard.
+//  la fois le code ET une clé éphémère privée : écouter le réseau ne suffit pas à déchiffrer le paquet,
+//  même si l'on retrouve le code plus tard. Mais le code, lui, n'est pas protégé contre l'écoute : tout
+//  ce qui entre dans la preuve passe en clair, une poignée de main captée permet donc d'éprouver les
+//  10^6 codes hors ligne (10^6 scrypt), d'où la validité courte du code (2 minutes).
 //
 // Ce qu'un observateur du réseau local peut encore voir : que deux adresses échangent (découverte
 // UDP, puis connexion HTTP sur 47802), les horaires, la taille approximative du paquet (volume
 // chiffré : la dernière trame est complétée à 64 Ko, les petits messages à 256 octets), l'identifiant
 // de session aléatoire, le sel, les clés publiques éphémères, l'indice de 4 bits et le nombre
 // d'essais (taille et rythme des requêtes). Pas de TLS : le chiffrement est celui décrit ci-dessus.
-// Ce qu'il ne peut pas voir : le code, le titre, les compteurs, la taille exacte, le nom des
-// appareils, le contenu du paquet. Il ne peut pas non plus le déchiffrer plus tard (clés éphémères).
+// Ce qu'il ne peut pas voir : le code (sauf à le chercher hors ligne, voir les limites), le titre, les
+// compteurs, la taille exacte, le nom des appareils, le contenu du paquet. Il ne peut pas non plus le
+// déchiffrer plus tard (clés éphémères).
 //
 // Limites, honnêtement :
 //  - le code est court (10^6 possibilités) ; en ligne, 5 essais par session (risque 5 × 10^-6) ;
-//  - un attaquant ACTIF sur le même Wi-Fi qui se fait passer pour l'émetteur (il répond à la
-//    découverte) obtient une preuve du destinataire et peut chercher le code hors ligne (≈ 5
-//    jours-cœur et 128 Mo par essai en parallèle) ; il devrait le trouver puis s'en servir avant les
-//    10 minutes de validité, et AVANT le vrai destinataire, et l'expéditeur doit encore accepter la
-//    demande en voyant le nom et l'adresse de l'appareil. Un vrai protocole PAKE (SPAKE2, CPace)
-//    supprimerait cette recherche hors ligne ; Node n'en fournit pas sans dépendance native ;
+//  - quelqu'un qui capte une poignée de main sur le même Wi-Fi (simple écoute), ou un attaquant ACTIF
+//    qui se fait passer pour l'émetteur (il répond à la découverte), obtient une preuve du destinataire
+//    et peut chercher le code hors ligne (≈ 5 jours-cœur et 128 Mo par essai en parallèle) ; il devrait
+//    le trouver puis s'en servir avant les 2 minutes de validité, et AVANT le vrai destinataire, et
+//    l'expéditeur doit encore accepter la demande en voyant le nom et l'adresse de l'appareil. Un vrai
+//    protocole PAKE (SPAKE2, CPace) supprimerait cette recherche hors ligne ; Node n'en fournit pas sans
+//    dépendance native ;
 //  - l'émetteur faux est démasqué au déchiffrement des métadonnées (il n'a pas le code), mais la
 //    preuve est déjà partie ;
 //  - IPv4 seulement ; la diffusion peut être bloquée (Wi-Fi d'école, isolation des clients) : il

@@ -22,7 +22,8 @@
 //  4. GET /link (connexion HTTP « Upgrade ») authentifiée par HMAC de la clé de session : elle attend la
 //     décision de l'hôte ; acceptée → la connexion devient un canal chiffré dans les deux sens.
 //  Clés du canal : HKDF(X25519(éphémères) ‖ clé de mélange du code, transcription) — sessionKeys de
-//  share-net — : il faut le code ET une clé éphémère privée ; écouter le réseau ne suffit jamais.
+//  share-net — : il faut le code ET une clé éphémère privée ; écouter le réseau ne suffit pas à lire le
+//  contenu. Le code, lui, se cherche hors ligne à partir d'une poignée de main captée (voir les limites).
 //  Reconnexion d'un invité coupé : jeton de 32 octets aléatoires remis DANS le canal chiffré ; même
 //  construction (défi de l'hôte, X25519 éphémères, preuve HMAC, sessionKeys) avec des clés tirées du
 //  jeton par HKDF au lieu du code ; pas de nouvel accord (c'est la même personne), nouvelles clés.
@@ -35,10 +36,11 @@
 //
 // Ce qu'un observateur du réseau local voit : que des adresses échangent (UDP 47804, TCP 47804), les
 // horaires, les volumes (arrondis à 256 octets), l'identifiant de session, le sel, les clés publiques
-// éphémères, l'indice de 4 bits. Ce qu'il ne voit pas : le code, les prénoms, couleurs et noms
-// d'appareil, le titre de l'espace, le texte, les cartes, rien du contenu. Limites : celles du partage
-// par code (share-net.cjs : code de 10^6 possibilités, recherche hors ligne possible par un faux hôte
-// actif sur le même Wi-Fi, IPv4 seulement), et l'hôte voit passer tout le contenu (il en fait partie).
+// éphémères, l'indice de 4 bits. Ce qu'il ne voit pas : le code (sauf à le chercher hors ligne), les
+// prénoms, couleurs et noms d'appareil, le titre de l'espace, le texte, les cartes, rien du contenu. Limites : celles du partage
+// par code (share-net.cjs : code de 10^6 possibilités, recherche hors ligne possible à partir d'une
+// poignée de main captée sur le même Wi-Fi ou par un faux hôte actif, IPv4 seulement), et l'hôte voit
+// passer tout le contenu (il en fait partie).
 // ─────────────────────────────────────────────────────────────
 'use strict';
 

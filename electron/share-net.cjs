@@ -204,6 +204,20 @@ function keepHandshake(map, key, h) {
       }
   map.set(key, h);
 }
+/**
+ * Défi qui porte l'indice d'un « n » non canonique (`cur.freeN`), perdu sans preuve : passé 60 s ou évincé
+ * par keepHandshake. La place se libère (sinon plus aucun ancien destinataire ne serait servi), et l'indice
+ * déjà livré compte pour de bon comme un essai : triesLeft ne change pas, 5 essais en tout comme avant.
+ * À appeler avant openFreeN et avant triesLeft.
+ */
+function settleFreeN(cur, now = Date.now()) {
+  if (!cur.freeN) return;
+  const h = cur.handshakes.get(cur.freeN);
+  if (h && now - h.at <= HS_TTL_MS) return;
+  cur.handshakes.delete(cur.freeN); // passé 60 s : plus de preuve possible avec ce défi
+  cur.freeN = null;
+  cur.tries++;
+}
 // Offres de découverte retenues (chacune coûte un scrypt de 128 Mo au destinataire).
 const MAX_OFFERS = 8;
 
@@ -423,6 +437,7 @@ function createShareSender(o) {
     // « n » non canonique (destinataire d'avant la 3.57) : un indice de plus, seulement contre un essai.
     // Envoi fermé : l'indice canonique seul (déjà connu de tous), jamais un autre.
     const charged = !n.equals(canonicalN(cur.id));
+    settleFreeN(cur);
     if (charged && (!open || !openFreeN(cur, MAX_TRIES))) return json(res, 429, { error: 'tries' });
     const hint = hintOf(cur.keys, cur.id, n);
     if (!open) return json(res, 200, { state: cur.state !== 'open' ? cur.state : 'expired', hint });
@@ -438,6 +453,7 @@ function createShareSender(o) {
     const q = await readJson(req);
     if (cur.state === 'expired' || cur.expiredPending) return json(res, 410, { error: 'expired' });
     if (cur.state !== 'open') return json(res, 429, { error: 'tries' });
+    settleFreeN(cur);
     const h = q && typeof q.hs === 'string' ? cur.handshakes.get(q.hs) : null;
     const ephR = unb64(q && q.eph, 32);
     const proof = unb64(q && q.proof, 32);
@@ -1220,5 +1236,5 @@ module.exports = {
   SCRYPT,
   MSG,
   // Briques de la poignée de main, reprises telles quelles par le travail à plusieurs (collab-net.cjs).
-  handshake: { b64, unb64, hkdf, hmac, u32, u64, transcript, codeKeys, hintOf, canonicalN, openFreeN, triesLeft, keepHandshake, x25519, x25519Shared, sessionKeys, seal, unseal, cleanDevice, hostName, json, readJson },
+  handshake: { b64, unb64, hkdf, hmac, u32, u64, transcript, codeKeys, hintOf, canonicalN, openFreeN, triesLeft, keepHandshake, settleFreeN, x25519, x25519Shared, sessionKeys, seal, unseal, cleanDevice, hostName, json, readJson },
 };

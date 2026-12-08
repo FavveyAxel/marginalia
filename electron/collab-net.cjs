@@ -432,6 +432,7 @@ function createCollabHost(o) {
     // n'est pas arrivée juste ; les autres sont refusés sans fermer le code (H.openFreeN). Code fermé :
     // l'indice canonique seul, jamais un autre.
     const charged = !n.equals(H.canonicalN(cur.id));
+    H.settleFreeN(cur); // défi « n » perdu sans preuve (60 s, évincé) : place libérée, indice compté
     if (charged && (cur.codeState !== 'open' || !H.openFreeN(cur, MAX_TRIES))) return H.json(res, 429, { error: 'tries' });
     const hint = H.hintOf(cur.keys, cur.id, n);
     if (cur.codeState !== 'open') return H.json(res, 200, { state: cur.codeState, hint });
@@ -447,6 +448,7 @@ function createCollabHost(o) {
   async function onProve(cur, req, res) {
     const q = await H.readJson(req);
     if (cur.codeState !== 'open') return H.json(res, 429, { error: 'tries' });
+    H.settleFreeN(cur);
     // Après un code faux, la même provenance attend 10 s avant d'essayer encore.
     const from = sourceOf(req.socket);
     const waitUntil = cur.waits.get(from) || 0;

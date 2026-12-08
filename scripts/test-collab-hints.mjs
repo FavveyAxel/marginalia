@@ -5,6 +5,7 @@
 //  - des « n » au hasard ne ferment ni le code de collaboration ni un envoi (seules les preuves fausses
 //    comptent) ; un code fermé ne donne plus d'autre indice que le canonique ;
 //  - une inondation de /open n'évince pas le défi d'un autre invité ;
+//  - un défi « n » au hasard perdu sans preuve (évincé, 60 s passées) libère le créneau et compte comme un essai ;
 //  - compatibilité : un invité 3.62 (« n » canonique) et un invité d'avant la 3.57 (« n » au hasard, versions
 //    tirées de l'historique git) rejoignent l'hôte corrigé ; idem pour l'envoi d'une copie.
 // Ports 5750 à 5759. Lancer : node scripts/test-collab-hints.mjs
@@ -68,6 +69,38 @@ function oldModules(rev, files) {
   } catch {
     return null;
   }
+}
+
+// Créneau « n » non canonique perdu sans preuve (défi évincé par 4 /open canoniques de la même provenance,
+// ou passé 60 s) : le créneau se libère et l'indice livré compte comme un essai ; 5 essais en tout, jamais plus.
+// `opener(n, src)` → réponse de /open (n = 'canon' : le « n » canonique) ; `prover(hs, src)` → réponse de
+// /prove (preuve fausse) ; `closed()` → code (ou envoi) fermé ?
+async function stuckSlot(label, opener, prover, closed) {
+  const realNow = Date.now;
+  const a = await opener(randN(), '127.0.3.1');
+  for (let i = 0; i < 4; i++) await opener('canon', '127.0.3.1');
+  const pa = await prover(a.json.hs, '127.0.3.1');
+  ok(a.status === 200 && pa.status === 400, `${label} : défi « n » au hasard évincé, plus de preuve possible`, { open: a.status, prove: pa.status });
+  const b = await opener(randN(), '127.0.3.2');
+  ok(b.status === 200, `${label} : défi « n » évincé → créneau libéré pour un autre ancien invité`, b.status);
+  // Défi passé 60 s : même chose.
+  Date.now = () => realNow() + 61000;
+  let c;
+  try {
+    c = await opener(randN(), '127.0.3.3');
+  } finally {
+    Date.now = realNow;
+  }
+  ok(c.status === 200, `${label} : défi « n » expiré (60 s) → créneau libéré`, c.status);
+  // Deux indices perdus = 2 essais ; une preuve fausse = 3 ; le créneau réservé (c) = 4 : il en reste 1.
+  const o = (await opener('canon', '127.0.3.4')).json;
+  const p1 = await prover(o.hs, '127.0.3.4');
+  ok(p1.status === 403 && p1.json.remaining === 1, `${label} : indices perdus comptés comme essais, compte exact`, p1.json);
+  const d = await opener(randN(), '127.0.3.5');
+  ok(d.status === 429 && !closed(), `${label} : plus de « n » au hasard quand il ne reste qu’un essai`, d.status);
+  const o2 = (await opener('canon', '127.0.3.6')).json;
+  const p2 = await prover(o2.hs, '127.0.3.6');
+  ok(p2.status === 429 && closed(), `${label} : 5 essais en tout (2 indices perdus + 2 preuves + 1 réservé) → fermé`, p2.json);
 }
 
 // ═════════════ Travailler à plusieurs ═════════════
@@ -164,6 +197,18 @@ else {
   ok(ew && ew.code === 'bad-code' && (att.length === 0 || (att.length === 1 && att[0].remaining === 3)), 'compatibilité : ancien invité, code faux → refus, au plus un essai compté', { code: ew && ew.code, att: att.map((x) => x.remaining) });
   for (const x of [a, b, c]) x.g && x.g.leave();
 }
+// ── 5. Créneau « n » perdu sans preuve : ni bloqué pour toujours, ni gratuit ──
+{
+  await host.newCode();
+  const h5 = (await call('GET', 'hello')).json;
+  const can5 = H.b64(H.canonicalN(Buffer.from(h5.id, 'base64url')));
+  await stuckSlot(
+    'collab',
+    (n, src) => call('POST', 'open', { id: h5.id, n: n === 'canon' ? can5 : n }, src),
+    (hs, src) => call('POST', 'prove', badProof(hs), src),
+    () => host.info().codeState === 'tries',
+  );
+}
 host.stop();
 
 // ═════════════ Envoi d'une copie ═════════════
@@ -201,6 +246,18 @@ host.stop();
       ok(Buffer.isBuffer(bytes) || bytes instanceof Uint8Array ? Buffer.from(bytes).toString() === 'contenu-' + label : false, `partage, compatibilité : un destinataire ${label} reçoit la copie`, bytes && bytes.e ? bytes.e.message : '');
       snd.stop();
     }
+  // Créneau « n » perdu sans preuve (comme pour la collaboration).
+  info = await snd.start({ bytes: Buffer.from('créneau'), meta: { title: 't' } });
+  const s5 = mkcall(info.port, '/mg-share/v1/');
+  const sh5 = (await s5('GET', 'hello')).json;
+  const scan5 = H.b64(H.canonicalN(Buffer.from(sh5.id, 'base64url')));
+  await stuckSlot(
+    'partage',
+    (n, src) => s5('POST', 'open', { id: sh5.id, n: n === 'canon' ? scan5 : n }, src),
+    (hs, src) => s5('POST', 'prove', badProof(hs), src),
+    () => !snd.isOpen(),
+  );
+  snd.stop();
 }
 console.log(process.exitCode ? '\nDES TESTS ONT ÉCHOUÉ' : '\nTous les tests passent.');
 process.exit(process.exitCode || 0);

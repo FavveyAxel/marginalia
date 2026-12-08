@@ -25,13 +25,16 @@ import type {
   ArgumentMap,
   ArgumentReconstruction,
   ArgumentStep,
+  Anchor,
   Book,
   CategoryId,
   Concept,
   Draft,
   EssayPlan,
   Highlight,
+  MapEdge,
   MapNode,
+  MapZone,
   NoteKind,
   PlanNode,
   RelationId,
@@ -97,6 +100,43 @@ const ids = (x: unknown): string[] => (Array.isArray(x) ? x.filter(isId) : []);
 /** Couverture : image intégrée seulement (jamais une adresse à charger). */
 const safeCover = (x: unknown): string | null => (typeof x === 'string' && /^data:image\/(png|jpe?g|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/.test(x) ? x : null);
 const validOrigin = (x: unknown): ShareOrigin | null => (isObj(x) && isId(x.shareId) && isId(x.srcId) ? { shareId: x.shareId, srcId: x.srcId } : null);
+
+// ── Champs connus seulement ──────────────────────────────────
+// Un objet reçu n'est jamais recopié tel quel (`...reste`) : seuls les champs connus de chaque type
+// (src/lib/types.ts) passent, les autres sont écartés sans refuser le paquet (un paquet d'une version plus
+// récente peut porter des champs que celle-ci ne connaît pas). Un nom réservé (`__proto__`, `constructor`,
+// `prototype`) n'est jamais copié, même s'il figurait dans la liste.
+const only = (o: unknown, keys: readonly string[]): Record<string, unknown> => {
+  const out: Record<string, unknown> = {};
+  if (!isObj(o)) return out;
+  for (const k of keys) if (!isReservedKey(k) && Object.hasOwn(o, k) && o[k] !== undefined) out[k] = o[k];
+  return out;
+};
+const BOOK_KEYS = ['id', 'title', 'author', 'format', 'fileName', 'originalName', 'size', 'addedAt', 'lastOpenedAt', 'progress', 'readingSync', 'position', 'cover', 'edition', 'paper', 'isbn', 'video', 'pages'] as const;
+const HIGHLIGHT_KEYS = ['id', 'bookId', 'category', 'text', 'note', 'noteKind', 'conceptIds', 'anchor', 'locationLabel', 'printedPage', 'createdAt', 'updatedAt'] as const;
+const CONCEPT_KEYS = ['id', 'name', 'definition', 'senses', 'links', 'programme', 'createdAt', 'updatedAt'] as const;
+const SENSE_KEYS = ['id', 'author', 'bookId', 'definition', 'highlightIds'] as const;
+const LINK_KEYS = ['conceptId', 'kind', 'note'] as const;
+const LINK_KINDS = ['distingue', 'oppose', 'proche'];
+const MAP_KEYS = ['bookId', 'nodes', 'edges', 'viewport', 'id', 'kind', 'title', 'bookIds', 'studyId', 'movementId', 'zones', 'centralId', 'createdAt', 'updatedAt'] as const;
+const MAP_KINDS = ['book', 'board', 'movement'];
+const NODE_KEYS = ['id', 'highlightId', 'text', 'x', 'y', 'w', 'h', 'collapsed', 'color', 'conceptId', 'from', 'kind', 'folded', 'portal', 'doc'] as const;
+const NODE_KINDS = ['question', 'subject'];
+const DOC_KINDS = ['draft', 'book', 'plan'];
+const EDGE_KEYS = ['id', 'source', 'target', 'relation', 'groupId', 'strength', 'note'] as const;
+const ZONE_KEYS = ['id', 'title', 'color', 'x', 'y', 'w', 'h', 'collapsed', 'hiddenNodeIds'] as const;
+const PLAN_NODE_KEYS = ['id', 'title', 'note', 'status', 'goal'] as const;
+const MOVEMENT_KEYS = ['id', 'anchor', 'startText', 'title', 'role'] as const;
+const HTML_ANCHOR_KEYS = ['kind', 'chapter', 'start', 'end', 'prefix', 'suffix'] as const;
+const PDF_ANCHOR_KEYS = ['kind', 'page'] as const;
+const ISBN13 = /^97[89]\d{10}$/;
+/** Repère déjà validé par le paquet (anchorOk) : recopié champ par champ. */
+const cleanAnchor = (a: unknown): Anchor => {
+  const o = a as Record<string, unknown>;
+  if (o.kind === 'pdf') return { ...only(o, PDF_ANCHOR_KEYS), rects: (Array.isArray(o.rects) ? o.rects : []).filter(isObj).map((r) => ({ x: num(r.x, 0), y: num(r.y, 0), w: num(r.w, 0), h: num(r.h, 0) })) } as unknown as Anchor;
+  return only(o, HTML_ANCHOR_KEYS) as unknown as Anchor;
+};
+const mapKindOf = (m: { kind?: unknown }): 'book' | 'board' | 'movement' => (typeof m.kind === 'string' && MAP_KINDS.includes(m.kind) ? (m.kind as 'book' | 'board' | 'movement') : 'book');
 const toBuffer = (b: Uint8Array): ArrayBuffer => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
 
 /** Texte d'un champ d'édition : chaîne, nombre écrit en chaîne (vieux paquets), sinon vide. */
@@ -185,9 +225,8 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
     }
     const id = uid();
     bookId.set(src.id, id);
-    const { missing: _m, shareOrigin: _o, sourceSha256: _h, ...rest } = src;
     const book: Book = {
-      ...rest,
+      ...(only(src, BOOK_KEYS) as unknown as Book),
       id,
       title: str(src.title, 'Sans titre'),
       author: str(src.author),
@@ -212,6 +251,12 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
       ...(e.sha256 ? { sourceSha256: e.sha256 } : {}),
       shareOrigin: origin(src, src.id),
     };
+    // Champs réservés à un type de livre ou propres à l'expéditeur : validés ou retirés.
+    if (book.readingSync !== 'livres') delete book.readingSync;
+    if (typeof src.isbn !== 'string' || !ISBN13.test(src.isbn)) delete book.isbn;
+    if (!video) delete book.video;
+    if (!paper) delete book.paper;
+    if (src.format !== 'image') delete book.pages;
     if (video) {
       // Vidéo : sans fichier ; sa fiche, revérifiée ; sa position et sa transcription restent chez l'expéditeur.
       const info = safeVideoInfo(src.video);
@@ -227,7 +272,6 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
       book.fileName = '';
       book.originalName = '';
       book.size = 0;
-      if (typeof src.isbn !== 'string' || !/^97[89]\d{10}$/.test(src.isbn)) delete book.isbn;
     } else if (e.included) {
       for (const f of fileNames) {
         const b = fileOf(src.id, f);
@@ -263,7 +307,7 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
   const asBoard = new Set<string>();
   const usedKeys = new Set<string>();
   for (const [k, m] of Object.entries(data.maps)) {
-    const kind = m.kind ?? 'book';
+    const kind = mapKindOf(m);
     let key: string | null = null;
     if (kind === 'book') {
       const target = bookId.get(k) ?? pick(bookId, m.bookId);
@@ -284,13 +328,14 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
   // ── 3. Objets, références remappées ──
   const highlights: Highlight[] = data.highlights.map((h) => {
     // La photo d'une page (livre papier) reste chez l'expéditeur : seul l'extrait voyage.
-    const { source: _s, shareOrigin: _o, photo: _p, ...rest } = h;
     const category = CATEGORIES.includes(h.category as CategoryId) ? h.category : null;
     return {
-      ...rest,
+      ...(only(h, HIGHLIGHT_KEYS) as Partial<Highlight>),
       id: hlId.get(h.id)!,
       bookId: bookId.get(h.bookId)!,
       category,
+      anchor: cleanAnchor(h.anchor),
+      ...(h.plain === true ? { plain: true } : {}),
       text: str(h.text),
       note: str(h.note),
       noteKind: NOTE_KINDS.includes(h.noteKind as NoteKind) ? h.noteKind : null,
@@ -309,19 +354,19 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
     const name = uniqueName(str(c.name, 'Concept').trim() || 'Concept', conceptNames);
     if (name !== c.name) renamed.push({ kind: 'concept', from: c.name, to: name });
     return {
-      ...c,
+      ...(only(c, CONCEPT_KEYS) as Partial<Concept>),
       id: conceptId.get(c.id)!,
       name,
       definition: str(c.definition),
       senses: (Array.isArray(c.senses) ? c.senses : []).filter(isObj).map((se) => ({
-        ...se,
+        ...only(se, SENSE_KEYS),
         id: isId(se.id) ? se.id : uid(),
         author: str(se.author),
         definition: str(se.definition),
         bookId: pick(bookId, se.bookId),
         highlightIds: ids(se.highlightIds).map((x) => hlId.get(x)).filter(isId),
       })),
-      links: (Array.isArray(c.links) ? c.links : []).filter((l) => isObj(l) && conceptId.has(l.conceptId)).map((l) => ({ ...l, conceptId: conceptId.get(l.conceptId)!, note: str(l.note) })),
+      links: (Array.isArray(c.links) ? c.links : []).filter((l) => isObj(l) && conceptId.has(l.conceptId)).map((l) => ({ ...only(l, LINK_KEYS), kind: LINK_KINDS.includes(l.kind as string) ? (l.kind as 'distingue') : 'proche', conceptId: conceptId.get(l.conceptId)!, note: str(l.note) })),
       programme: c.programme === 'notion' || c.programme === 'repere' ? c.programme : null,
       createdAt: num(c.createdAt, now),
       updatedAt: num(c.updatedAt, now),
@@ -333,9 +378,17 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
   for (const [k, m] of Object.entries(data.maps)) {
     const key = mapKey.get(k);
     if (!key) continue;
-    const kind = m.kind ?? 'book';
-    const nodes: MapNode[] = m.nodes.map((n) => {
-      const out: MapNode = { ...n, highlightId: pick(hlId, n.highlightId), text: str(n.text) };
+    const kind = mapKindOf(m);
+    const nodes: MapNode[] = m.nodes.filter(isObj).map((n) => {
+      const out: MapNode = { ...(only(n, NODE_KEYS) as unknown as MapNode), highlightId: pick(hlId, n.highlightId), text: str(n.text) };
+      if (out.kind !== undefined && !NODE_KINDS.includes(out.kind)) delete out.kind;
+      if (out.doc !== undefined) {
+        const d = n.doc;
+        if (isObj(d) && DOC_KINDS.includes(d.kind as string) && isId(d.id)) out.doc = { kind: d.kind as 'draft', id: d.id };
+        else delete out.doc;
+      }
+      for (const f of ['collapsed', 'folded'] as const) if (out[f] !== undefined && typeof out[f] !== 'boolean') delete out[f];
+      for (const f of ['w', 'h']) if (f in out && !(typeof (out as unknown as Record<string, unknown>)[f] === 'number' && Number.isFinite((out as unknown as Record<string, unknown>)[f]))) delete (out as unknown as Record<string, unknown>)[f];
       const c = pick(conceptId, n.conceptId);
       if (c) out.conceptId = c;
       else delete out.conceptId;
@@ -348,9 +401,34 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
       if (out.color !== undefined && !(typeof out.color === 'string' && SAFE_COLOR.test(out.color))) delete out.color;
       return out;
     });
-    const edges = m.edges.filter(isObj).map((e) => ({ ...e, relation: RELATIONS.includes(e.relation) ? e.relation : 'lien', ...(e.groupId !== undefined ? { groupId: isId(e.groupId) ? e.groupId : null } : {}) }));
-    const zones = Array.isArray(m.zones) ? m.zones.filter(isObj).map((z) => ({ ...z, title: str(z.title), color: typeof z.color === 'string' && SAFE_COLOR.test(z.color) ? z.color : '--cat-these' })) : undefined;
-    const base = { ...m, nodes, edges, ...(zones ? { zones } : {}), shareOrigin: origin(m, k) };
+    const edges = m.edges.filter(isObj).map((e) => {
+      const out = { ...(only(e, EDGE_KEYS) as unknown as MapEdge), relation: RELATIONS.includes(e.relation) ? e.relation : 'lien', ...(e.groupId !== undefined ? { groupId: isId(e.groupId) ? e.groupId : null } : {}) };
+      if (out.strength !== undefined && ![1, 2, 3].includes(out.strength)) delete out.strength;
+      if (out.note !== undefined && typeof out.note !== 'string') delete out.note;
+      return out;
+    });
+    const zones = Array.isArray(m.zones)
+      ? m.zones.filter(isObj).map((z) => {
+          const out = { ...(only(z, ZONE_KEYS) as unknown as MapZone), title: str(z.title), color: typeof z.color === 'string' && SAFE_COLOR.test(z.color) ? z.color : '--cat-these' };
+          if (out.collapsed !== undefined && typeof out.collapsed !== 'boolean') delete out.collapsed;
+          if (out.hiddenNodeIds !== undefined) out.hiddenNodeIds = ids(out.hiddenNodeIds);
+          return out;
+        })
+      : undefined;
+    const rawView = m.viewport as Record<string, unknown> | null | undefined;
+    const viewport = isObj(rawView) && [rawView.x, rawView.y, rawView.zoom].every((v) => typeof v === 'number' && Number.isFinite(v)) ? { x: rawView.x as number, y: rawView.y as number, zoom: rawView.zoom as number } : null;
+    const base = {
+      ...(only(m, MAP_KEYS) as unknown as ArgumentMap),
+      ...(m.viewport !== undefined ? { viewport } : {}),
+      ...(m.kind !== undefined ? { kind } : {}),
+      nodes,
+      edges,
+      ...(zones ? { zones } : {}),
+      shareOrigin: origin(m, k),
+    };
+    if (base.title !== undefined && typeof base.title !== 'string') delete base.title;
+    if (base.centralId !== undefined && !isId(base.centralId)) delete base.centralId;
+    for (const f of ['createdAt', 'updatedAt'] as const) if (base[f] !== undefined && !(typeof base[f] === 'number' && Number.isFinite(base[f]))) delete base[f];
     if (key.startsWith('board-')) {
       const { studyId: _s, movementId: _mv, ...rest } = base;
       const books = [...new Set([...ids(m.bookIds), ...(isId(m.bookId) ? [m.bookId] : []), ...(kind === 'book' ? [k] : [])].map((b) => bookId.get(b)).filter(isId))];
@@ -368,14 +446,13 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
     } else if (kind === 'movement') {
       maps[key] = { ...base, id: key, bookId: pick(bookId, m.bookId) ?? '', studyId: pick(studyId, m.studyId)!, bookIds: ids(m.bookIds).map((b) => bookId.get(b)).filter(isId) };
     } else {
-      const { id: _id, ...rest } = base;
+      const { id: _id, studyId: _st, movementId: _mv, ...rest } = base;
       maps[key] = { ...rest, ...(m.id !== undefined ? { id: key } : {}), bookId: key, ...(m.bookIds ? { bookIds: ids(m.bookIds).map((b) => bookId.get(b)).filter(isId) } : {}) };
     }
   }
 
-  const step = (st: ArgumentStep): ArgumentStep => ({ ...st, id: isId(st?.id) ? st.id : uid(), text: str(st?.text), highlightId: pick(hlId, st?.highlightId), implicit: !!st?.implicit });
+  const step = (st: ArgumentStep): ArgumentStep => ({ id: isId(st?.id) ? st.id : uid(), text: str(st?.text), highlightId: pick(hlId, st?.highlightId), implicit: !!st?.implicit });
   const args: ArgumentReconstruction[] = data.arguments.map((a) => ({
-    ...a,
     id: argId.get(a.id)!,
     title: str(a.title),
     bookId: pick(bookId, a.bookId),
@@ -389,13 +466,13 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
 
   // Champ par champ, comme les extraits : un titre en tableau faisait lever le journal des changements (item.title.trim).
   const studies: TextStudy[] = data.studies.map((x) => ({
-    ...x,
     id: studyId.get(x.id)!,
     bookId: bookId.get(x.bookId)!,
     title: str(x.title),
     probleme: str(x.probleme),
     these: str(x.these),
     enjeu: str(x.enjeu),
+    movements: x.movements.map((mv) => ({ ...only(mv, MOVEMENT_KEYS), anchor: cleanAnchor(mv.anchor), startText: str(mv.startText), title: str(mv.title), role: str(mv.role) }) as unknown as TextStudy['movements'][number]),
     createdAt: num(x.createdAt, now),
     updatedAt: num(x.updatedAt, now),
     shareOrigin: origin(x, x.id),
@@ -403,7 +480,7 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
 
   const planNodes = (nodes: unknown): PlanNode[] =>
     (Array.isArray(nodes) ? nodes : []).filter(isObj).map((n) => ({
-      ...(n as unknown as PlanNode),
+      ...(only(n, PLAN_NODE_KEYS) as unknown as PlanNode),
       id: isId(n.id) ? n.id : uid(),
       title: str(n.title),
       note: str(n.note),
@@ -416,14 +493,16 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
         return target ? [{ id: itemId, ref: { kind: ref.kind, id: target } }] : [];
       }),
       children: planNodes(n.children),
-    }));
+    })).map((n) => {
+      if (n.status !== undefined && !PLAN_STATUSES.includes(n.status)) delete n.status;
+      if (n.goal !== undefined && !(typeof n.goal === 'number' && Number.isFinite(n.goal))) delete n.goal;
+      return n;
+    });
   const plans: EssayPlan[] = data.plans.map((x) => {
-    const { introProgress: _ip, conclusionProgress: _cp, pendingOrder: _po, pendingRenames: _pr, ...rest } = x;
     const introProgress = progressOf(x.introProgress);
     const conclusionProgress = progressOf(x.conclusionProgress);
     const renames = isObj(x.pendingRenames) ? Object.entries(x.pendingRenames).filter(([k, v]) => isId(k) && typeof v === 'string') : [];
     return {
-      ...rest,
       id: planId.get(x.id)!,
       title: str(x.title),
       sujet: str(x.sujet),
@@ -447,7 +526,6 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
   const drafts: Draft[] = [];
   for (const d of data.drafts) {
     const id = draftId.get(d.id)!;
-    const { versions: _v, shareOrigin: _o, ...rest } = d;
     let docx = toBuffer(fileOf(d.id, d.fileName)!);
     try {
       docx = await rewriteDocxXml(docx, (xml) => xml.replace(citeRe, (all, h: string) => (hlId.has(h) ? CITE_BOOKMARK_PREFIX + hlId.get(h) : all)));
@@ -456,13 +534,12 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
       console.warn('partage : citations non remappées', d.title, e);
     }
     writes.push({ ownerId: id, fileName: d.fileName, data: docx });
-    const { wordGoal: _g, outline: _ol, template: _t, ...fields } = rest;
     const outline = Array.isArray(d.outline)
       ? d.outline.filter((h) => isObj(h) && (h.level === 1 || h.level === 2 || h.level === 3)).map((h) => ({ level: h.level, text: str(h.text), words: num(h.words, 0) }))
       : undefined;
     drafts.push({
-      ...fields,
       id,
+      fileName: d.fileName,
       title: str(d.title, 'Sans titre'),
       externalPath: null,
       wordCount: num(d.wordCount, 0),
@@ -483,7 +560,7 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
     const b = pick(bookId, c.bookId);
     if ((c.highlightId && !h) || (c.conceptId && !co) || (c.bookId && !b)) continue;
     const kind = ['definition', 'these', 'trous', 'citation', 'libre'].includes(c.kind) ? c.kind : 'libre';
-    cards.push({ ...c, id: uid(), kind, front: str(c.front), back: str(c.back), highlightId: h, conceptId: co, bookId: b, suspended: !!c.suspended, fsrs: newFsrs(now), createdAt: now, shareOrigin: origin(c, c.id) });
+    cards.push({ id: uid(), kind, front: str(c.front), back: str(c.back), highlightId: h, conceptId: co, bookId: b, suspended: !!c.suspended, fsrs: newFsrs(now), createdAt: now, shareOrigin: origin(c, c.id) });
   }
 
   // Espace, groupes, références.
@@ -506,7 +583,7 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
     for (const g of data.groups) {
       const id = groupId.get(g.id);
       if (!id) continue;
-      groups.push({ ...g, id, workspaceId: wsId, parentId: pick(groupId, g.parentId), name: str(g.name, 'Groupe'), order: num(g.order, 0), collapsed: !!g.collapsed, shareOrigin: origin(g, g.id) });
+      groups.push({ id, workspaceId: wsId, parentId: pick(groupId, g.parentId), name: str(g.name, 'Groupe'), order: num(g.order, 0), collapsed: !!g.collapsed, shareOrigin: origin(g, g.id) });
     }
     const refMap: Record<WorkspaceItemKind, Map<string, string>> = { book: bookId, map: mapKey, draft: draftId, plan: planId, argument: argId, study: studyId };
     const seen = new Set<string>();
@@ -515,7 +592,7 @@ export async function importSharePackage(bytes: Uint8Array | ArrayBuffer, opts: 
       const ref = pick(refMap[it.kind], it.refId);
       if (!ref || seen.has(it.kind + ':' + ref)) continue;
       seen.add(it.kind + ':' + ref);
-      wsItems.push({ ...it, id: uid(), workspaceId: wsId, groupId: pick(groupId, it.groupId), kind: it.kind, refId: ref, order: num(it.order, 0), shareOrigin: origin(it, it.id) });
+      wsItems.push({ id: uid(), workspaceId: wsId, groupId: pick(groupId, it.groupId), kind: it.kind, refId: ref, order: num(it.order, 0), shareOrigin: origin(it, it.id) });
     }
   }
 

@@ -118,6 +118,16 @@ function spaceCount(el: Element): number {
   return Math.min(MAX_SPACES, Math.max(1, n));
 }
 
+/**
+ * Budgets de l'import. Le plafond par élément (MAX_SPACES) ne suffit pas : 50 000 éléments <text:s text:c="1000"/>
+ * tiennent dans 35 Ko et produisent des centaines de Mo de HTML (onglet figé, puis résultat vide en silence).
+ * On borne donc le texte total produit ; au-delà, l'import est refusé avec un message clair. Généreux :
+ * 16 millions de caractères, c'est une dizaine de gros romans.
+ */
+export const MAX_ODT_CONTENT_XML = 50 * 1024 ** 2; // content.xml : 50 Mo
+export const MAX_ODT_TEXT_CHARS = 16 * 1000 ** 2;
+const tooBig = () => new Error('Ce fichier .odt est trop volumineux ou piégé (texte démesuré) : import refusé.');
+
 const MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif' };
 
 function toBase64(u8: Uint8Array): string {
@@ -137,6 +147,12 @@ export async function odtToHtml(data: ArrayBuffer): Promise<OdtResult> {
   const read = async (n: string) => (zip.file(n) ? await zip.file(n)!.async('string') : null);
   const contentXml = await read('content.xml');
   if (!contentXml) throw new Error('Fichier .odt invalide (content.xml absent)');
+  if (contentXml.length > MAX_ODT_CONTENT_XML) throw tooBig();
+  let produced = 0; // caractères de texte déjà produits (voir MAX_ODT_TEXT_CHARS)
+  const spend = (n: number) => {
+    produced += n;
+    if (produced > MAX_ODT_TEXT_CHARS) throw tooBig();
+  };
   const parse = (x: string) => new DOMParser().parseFromString(x, 'application/xml');
   const content = parse(contentXml);
   if (content.getElementsByTagName('parsererror').length) throw new Error('Fichier .odt illisible');
@@ -170,11 +186,16 @@ export async function odtToHtml(data: ArrayBuffer): Promise<OdtResult> {
   const inlineText = (e: Element): string => {
     let t = '';
     for (const c of Array.from(e.childNodes)) {
-      if (c.nodeType === 3) t += c.textContent;
-      else if (c.nodeType === 1) {
+      if (c.nodeType === 3) {
+        spend((c.textContent ?? '').length);
+        t += c.textContent;
+      } else if (c.nodeType === 1) {
         const el = c as Element;
-        if (el.localName === 's') t += ' '.repeat(spaceCount(el));
-        else if (el.localName === 'tab' || el.localName === 'line-break') t += ' ';
+        if (el.localName === 's') {
+          const n = spaceCount(el);
+          spend(n);
+          t += ' '.repeat(n);
+        } else if (el.localName === 'tab' || el.localName === 'line-break') t += ' ';
         else if (el.localName !== 'note') t += inlineText(el);
       }
     }
@@ -185,6 +206,7 @@ export async function odtToHtml(data: ArrayBuffer): Promise<OdtResult> {
   const inline = (e: Element, into: HTMLElement) => {
     for (const c of Array.from(e.childNodes)) {
       if (c.nodeType === 3) {
+        spend((c.textContent ?? '').length);
         into.append(out.createTextNode(c.textContent ?? ''));
         continue;
       }
@@ -192,8 +214,11 @@ export async function odtToHtml(data: ArrayBuffer): Promise<OdtResult> {
       const el = c as Element;
       const ln = el.localName;
       if (el.namespaceURI === NS.text) {
-        if (ln === 's') into.append(out.createTextNode(' '.repeat(spaceCount(el) - 1) + ' '));
-        else if (ln === 'tab') into.append(out.createTextNode(' '));
+        if (ln === 's') {
+          const n = spaceCount(el);
+          spend(n);
+          into.append(out.createTextNode(' '.repeat(n - 1) + ' '));
+        } else if (ln === 'tab') into.append(out.createTextNode(' '));
         else if (ln === 'line-break') into.append(out.createElement('br'));
         else if (ln === 'note') {
           if ((el.getAttributeNS(NS.text, 'note-class') || 'footnote') === 'footnote' || true) {

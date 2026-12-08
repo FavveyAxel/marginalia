@@ -133,7 +133,8 @@ const lineInfo = (page, needle) =>
 
 /** Mêmes glyphes, aux arrondis sous-pixel près (0,1 px). */
 function sameGlyphs(a, b) {
-  const num = /-?\d+\.\d+/g;
+  // Nombres entiers compris : la couche est construite par le DOM, qui écrit « 16px » et non « 16.00px ».
+  const num = /-?\d+(?:\.\d+)?/g;
   if (a.replace(num, '#') !== b.replace(num, '#')) return false;
   const x = a.match(num) ?? [];
   const y = b.match(num) ?? [];

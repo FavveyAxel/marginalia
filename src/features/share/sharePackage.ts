@@ -51,7 +51,15 @@ export const SHARE_EXTENSION = 'marginalia';
 
 // Limites de lecture : au-delà, le paquet est refusé avant d'être décompressé (archive piégée).
 const MAX_PACKAGE_BYTES = 1024 ** 3; // 1 Go compressé
-const MAX_UNPACKED_BYTES = 2 * 1024 ** 3; // 2 Go décompressés
+// Dérivé de ce que l'application produit : un paquet reçu ne dépasse pas 1 Go compressé (MAX_PACKAGE_BYTES) ;
+// livres (EPUB, PDF, DOCX, audio), déjà compressés, ou texte brut, compressible 3 à 5 fois. 1,5 Go décompressés
+// couvre donc un paquet complet d'1 Go composé de livres usuels, avec de la marge pour du texte brut ; l'ancienne
+// borne (2 Go) laissait un paquet de 2 Mo en déployer des Go, relus en mémoire.
+const MAX_UNPACKED_BYTES = 1.5 * 1024 ** 3; // 1,5 Go décompressés
+// Une entrée de plus de 64 Mo annoncée avec un taux de compression supérieur à 100 est une bombe, pas un livre
+// (texte brut ~4, EPUB/PDF/DOCX/audio ~1) : refusée avant d'être décompressée.
+const BOMB_MIN_BYTES = 64 * 1024 ** 2;
+const BOMB_RATIO = 100;
 const MAX_DATA_BYTES = 200 * 1024 ** 2; // data.json : 200 Mo
 const MAX_ENTRIES = 20000;
 
@@ -795,7 +803,7 @@ function mapOk(m: Record<string, unknown>): boolean {
     nodes.every((n) => isObj(n) && isId(n.id) && isNum(n.x) && isNum(n.y) && optStr(n.text) && isOptId(n.highlightId) && isOptId(n.conceptId) && optNum(n.w) && optNum(n.h)) &&
     edges.every((e) => isObj(e) && isId(e.id) && isStr(e.source) && isStr(e.target)) &&
     (m.zones === undefined || m.zones === null || (Array.isArray(m.zones) && m.zones.every((z) => isObj(z) && isId(z.id) && isNum(z.x) && isNum(z.y) && isNum(z.w) && isNum(z.h) && optStr(z.title) && optStr(z.color)))) &&
-    (m.viewport === undefined || m.viewport === null || (isObj(m.viewport) && Object.values(m.viewport).every(isNum)))
+    (m.viewport === undefined || m.viewport === null || (isObj(m.viewport) && ['x', 'y', 'zoom'].every((k) => (m.viewport as Record<string, unknown>)[k] === undefined || isNum((m.viewport as Record<string, unknown>)[k]))))
   );
 }
 const planNodesOk = (list: unknown): boolean =>
@@ -893,10 +901,27 @@ function validateManifest(m: Record<string, unknown>): m is Record<string, unkno
  * du manifeste), forme des données. Lève une ShareError au message lisible sinon.
  */
 export async function openSharePackage(bytes: Uint8Array | ArrayBuffer): Promise<OpenedShare> {
+  return openPackage(bytes, true);
+}
+
+/**
+ * Comme openSharePackage, avec les mêmes contrôles (empreintes de chaque fichier joint comprises), mais sans
+ * garder le contenu des fichiers : chacun est décompressé, vérifié puis libéré. Pour l'aperçu et la lecture du
+ * manifeste, qui n'ont pas besoin des octets (un paquet d'1 Go tenait entièrement en mémoire pour rien).
+ */
+export async function inspectSharePackage(bytes: Uint8Array | ArrayBuffer): Promise<Omit<OpenedShare, 'files'>> {
+  const { manifest, data } = await openPackage(bytes, false);
+  return { manifest, data };
+}
+
+async function openPackage(bytes: Uint8Array | ArrayBuffer, keepFiles: boolean): Promise<OpenedShare> {
   if (bytes.byteLength > MAX_PACKAGE_BYTES) throw ERR.tooBig();
   let zip: JSZip;
   try {
-    zip = await JSZip.loadAsync(bytes, { checkCRC32: true });
+    // Pas de checkCRC32 : JSZip décompresse alors TOUTES les entrées au chargement, avant la moindre vérification
+    // de taille (et hors de la limite de zipLimits) : une bombe de quelques Ko y passait des secondes. Chaque
+    // entrée est de toute façon relue plus bas sous plafond, et son empreinte SHA-256 est comparée à celle du manifeste.
+    zip = await JSZip.loadAsync(bytes);
   } catch {
     // Pas une archive, ou archive tronquée / altérée (somme de contrôle fausse).
     const head = bytes instanceof Uint8Array ? bytes.subarray(0, 2) : new Uint8Array(bytes, 0, Math.min(2, bytes.byteLength));
@@ -909,7 +934,10 @@ export async function openSharePackage(bytes: Uint8Array | ArrayBuffer): Promise
     // JSZip retire « ../ » en tête des noms mais garde l'original : c'est lui qu'on juge.
     if (!safeEntryName(e.unsafeOriginalName ?? e.name, e.dir) || (e.unsafeOriginalName && e.unsafeOriginalName !== e.name)) throw ERR.unsafe();
     // Taille annoncée (interne à JSZip) : refus avant de décompresser une archive piégée.
-    unpacked += Number((e as unknown as { _data?: { uncompressedSize?: number } })._data?.uncompressedSize ?? 0);
+    const sizes = (e as unknown as { _data?: { uncompressedSize?: number; compressedSize?: number } })._data;
+    const raw = Number(sizes?.uncompressedSize ?? 0);
+    if (raw > BOMB_MIN_BYTES && raw > BOMB_RATIO * Math.max(1, Number(sizes?.compressedSize ?? 0))) throw ERR.tooBig();
+    unpacked += raw;
   }
   if (unpacked > MAX_UNPACKED_BYTES) throw ERR.tooBig();
   const manifestFile = zip.file('manifest.json');
@@ -950,6 +978,9 @@ export async function openSharePackage(bytes: Uint8Array | ArrayBuffer): Promise
   // Fichiers joints : exactement ceux du manifeste, chacun avec son empreinte, chacun rattaché à un livre joint ou à un écrit.
   const listed = new Set(Object.keys(manifest.integrity.files));
   const files = new Map<string, Uint8Array>();
+  /** Empreinte et taille de chaque fichier joint (de quoi recouper l'empreinte d'un livre sans garder ses octets). */
+  const fileSha = new Map<string, string>();
+  const fileSize = new Map<string, number>();
   // Total réellement décompressé (les tailles annoncées par l'archive peuvent mentir).
   let inflated = dataBytes.byteLength;
   for (const e of entries) {
@@ -963,29 +994,34 @@ export async function openSharePackage(bytes: Uint8Array | ArrayBuffer): Promise
     }
     inflated += b.byteLength;
     if (inflated > MAX_UNPACKED_BYTES) throw ERR.tooBig();
-    if ((await sha256Hex(b)) !== manifest.integrity.files[e.name]) throw ERR.damaged();
-    files.set(e.name, b);
+    const sha = await sha256Hex(b);
+    if (sha !== manifest.integrity.files[e.name]) throw ERR.damaged();
+    fileSha.set(e.name, sha);
+    fileSize.set(e.name, b.byteLength);
+    if (keepFiles) files.set(e.name, b);
   }
-  if (files.size !== listed.size) throw ERR.damaged();
+  if (fileSha.size !== listed.size) throw ERR.damaged();
 
   // Cohérence : chaque livre de data.json est décrit dans le manifeste ; un livre « joint » a tous ses fichiers ;
   // chaque écrit a son .docx ; les références de premier niveau visent des éléments du paquet.
   const entryOf = new Map(manifest.books.map((b) => [b.id, b]));
   const bookIds = new Set(data.books.map((b) => b.id));
   if (entryOf.size !== bookIds.size || ![...bookIds].every((id) => entryOf.has(id))) throw ERR.invalid();
-  for (const b of data.books) if (entryOf.get(b.id)!.included && !bookSourceFiles(b).every((f) => files.has(`files/${b.id}/${f}`))) throw ERR.invalid();
-  for (const d of data.drafts) if (!files.has(`files/${d.id}/${d.fileName}`)) throw ERR.invalid();
+  for (const b of data.books) if (entryOf.get(b.id)!.included && !bookSourceFiles(b).every((f) => fileSha.has(`files/${b.id}/${f}`))) throw ERR.invalid();
+  for (const d of data.drafts) if (!fileSha.has(`files/${d.id}/${d.fileName}`)) throw ERR.invalid();
   const owners = new Set([...data.books.filter((b) => entryOf.get(b.id)!.included).map((b) => b.id), ...data.drafts.map((d) => d.id)]);
-  for (const path of files.keys()) if (!owners.has(path.split('/')[1])) throw ERR.invalid();
+  for (const path of fileSha.keys()) if (!owners.has(path.split('/')[1])) throw ERR.invalid();
   // L'empreinte annoncée d'un livre joint doit être celle de ses fichiers : c'est elle qui fait
   // reconnaître « le même livre » chez le destinataire. Sans ce contrôle, un paquet pouvait remplir un
   // livre « sans fichier » déjà là avec un autre texte, sous le titre et l'empreinte de confiance.
   for (const b of data.books) {
     const e = entryOf.get(b.id)!;
     if (!e.included || withoutFile(b.format)) continue;
-    const datas = bookSourceFiles(b).map((f) => files.get(`files/${b.id}/${f}`));
-    if (datas.some((d) => !d)) throw ERR.invalid();
-    const fp = await fingerprintOf(datas.map((d) => toArrayBuffer(d!)));
+    // Même calcul que fingerprintOf, à partir des empreintes déjà vérifiées de chaque fichier.
+    const names = bookSourceFiles(b).map((f) => `files/${b.id}/${f}`);
+    if (names.some((n) => !fileSha.has(n))) throw ERR.invalid();
+    const shas = names.map((n) => fileSha.get(n)!);
+    const fp = { sha256: shas.length === 1 ? shas[0] : await sha256Hex(shas.join('\n')), size: names.reduce((n, k) => n + fileSize.get(k)!, 0) };
     if (e.sha256 && (fp.sha256 !== e.sha256 || (typeof e.size === 'number' && e.size !== fp.size))) throw ERR.damaged();
   }
   if (!data.highlights.every((h) => bookIds.has(h.bookId)) || !data.studies.every((x) => bookIds.has(x.bookId))) throw ERR.invalid();
@@ -1011,7 +1047,7 @@ export function describeCounts(c: ShareCounts, booksIncluded: boolean): string {
 
 /** Valide un paquet reçu et en donne un aperçu lisible (rien n'est importé). */
 export async function readSharePackage(bytes: Uint8Array | ArrayBuffer): Promise<SharePreview> {
-  const { manifest, data } = await openSharePackage(bytes);
+  const { manifest, data } = await inspectSharePackage(bytes);
   const s = useStore.getState();
   const books: SharePreview['books'] = [];
   // Recherches indexées une fois (pas de parcours de toute la liste pour chaque livre du paquet).

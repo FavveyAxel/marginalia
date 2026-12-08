@@ -3,7 +3,7 @@
 // Pour sélectionner un tableau / objet dérivé : useStore(useShallow(sel)).
 // ─────────────────────────────────────────────────────────────
 import { create, type StateCreator } from 'zustand';
-import { MAX_SPACE_WORDS, mergeCapsule, parseCapsule, rememberCapsule, splitDb, withoutCapsule, type Capsule, type SpaceMemory } from './spaces';
+import { MAX_SPACE_WORDS, isSpaceWord, mergeCapsule, parseCapsule, rememberCapsule, splitDb, withoutCapsule, type Capsule, type SpaceMemory } from './spaces';
 import { diagError } from './diagScrub';
 import type {
   ActivityEntry,
@@ -1687,11 +1687,15 @@ export function openSpaceWords(): string[] {
   for (const [id, words] of spaceWords) if (openSpaces.has(id)) for (const w of words) out.add(w);
   return [...out];
 }
-/** Ajoute un mot au dictionnaire de l'espace `wsId` (ouvert) ; false si l'espace n'est pas ouvert. */
+/**
+ * Ajoute un mot au dictionnaire de l'espace `wsId` (ouvert) ; false si l'espace n'est pas ouvert. Un mot
+ * que la capsule ne garderait pas à la relecture (isSpaceWord) n'y entre pas : ajouté pour la session
+ * seulement, comme dans un espace fermé entre-temps.
+ */
 export function addSpaceWord(wsId: string, word: string): boolean {
   if (!openSpaces.has(wsId)) return false;
   const words = spaceWords.get(wsId) ?? [];
-  if (!words.includes(word) && words.length < MAX_SPACE_WORDS) {
+  if (isSpaceWord(word) && !words.includes(word) && words.length < MAX_SPACE_WORDS) {
     spaceWords.set(wsId, [...words, word]);
     scheduleSave();
   }

@@ -104,4 +104,17 @@ ok(norm(splitDb(bLocked, ['A']).capsules.A) === norm(capsules.A), 'un autre espa
 ok(parseCapsule('{"v":1,"wsId":"X"}', 'A') === null && parseCapsule('[]', 'A') === null && parseCapsule('{', 'A') === null, 'capsule d’un autre espace ou mal formée : refusée');
 const evil = parseCapsule(JSON.stringify({ v: 1, wsId: 'A', wsItems: [{ id: 'e', workspaceId: 'P', kind: 'draft', refId: 'd-normal' }], groups: [{ id: 'g', workspaceId: 'P' }], maps: { __proto__: { nodes: [] } }, books: [null, 3, { id: 5 }] }), 'A');
 ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length === 0 && {}.nodes === undefined, 'capsule piégée : rien d’étranger à l’espace, pas de pollution de prototype');
+
+// Dictionnaire d'un espace : ce que addSpaceWord garde, parseCapsule le relit (aucun mot perdu en route).
+{
+  const store = await import(path.join(ROOT, 'src/lib/store.ts'));
+  store.spaceOpened('ws-mots', null);
+  const words = ['court', 'm'.repeat(100), 'l'.repeat(101), 'x'.repeat(5000)];
+  for (const w of words) store.addSpaceWord('ws-mots', w);
+  const kept = store.openSpaceWords();
+  const back = parseCapsule(JSON.stringify({ v: 1, wsId: 'ws-mots', dictionary: kept }), 'ws-mots');
+  ok(kept.includes('court') && kept.includes('m'.repeat(100)), 'dictionnaire d’un espace : mots ajoutés', kept.map((w) => w.length));
+  ok(back && back.dictionary.length === kept.length && kept.every((w) => back.dictionary.includes(w)), 'dictionnaire d’un espace : tout mot gardé à l’ajout est relu de la capsule', { ajout: kept.map((w) => w.length), relu: back && back.dictionary.map((w) => w.length) });
+}
 console.log(process.exitCode ? '\nDes vérifications ont échoué.' : '\nToutes les vérifications sont passées.');
+process.exit(process.exitCode || 0);

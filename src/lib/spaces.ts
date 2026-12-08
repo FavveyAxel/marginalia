@@ -38,7 +38,8 @@ export interface Capsule {
 }
 /** Mots du dictionnaire d'une capsule : bornés (texte venu du disque). */
 export const MAX_SPACE_WORDS = 5000;
-const isWord = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= 100;
+/** Mot gardé dans le dictionnaire d'un espace : même règle à l'ajout (addSpaceWord) et à la relecture. */
+export const isSpaceWord = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= 100;
 
 const ARRAYS = ['books', 'highlights', 'concepts', 'arguments', 'studies', 'plans', 'drafts', 'cards', 'groups', 'wsItems', 'bookmarks', 'trash', 'activity', 'mapVersions'] as const;
 
@@ -245,7 +246,7 @@ export function parseCapsule(json: string, wsId: string): Capsule | null {
   // Rien d'étranger : ce qui est rangé dans un espace l'est dans celui-ci.
   out.wsItems = out.wsItems.filter((i) => i.workspaceId === wsId);
   out.groups = out.groups.filter((g) => g.workspaceId === wsId);
-  if (Array.isArray(raw.dictionary)) out.dictionary = [...new Set(raw.dictionary.filter(isWord))].slice(0, MAX_SPACE_WORDS);
+  if (Array.isArray(raw.dictionary)) out.dictionary = [...new Set(raw.dictionary.filter(isSpaceWord))].slice(0, MAX_SPACE_WORDS);
   return out;
 }
 

@@ -2,7 +2,7 @@
 // (electron/collab-iroh.cjs), en Node pur, sans réseau local commun : la découverte locale ne trouve
 // rien, l'invité retrouve l'hôte par le seul code (annuaire en mémoire à la place de celui de n0, iroh
 // en 127.0.0.1 sans relais : le conteneur de test n'a pas accès à Internet).
-// Vérifie : rejoindre avec le code à 6 chiffres ; accord de l'hôte ; messages dans les deux sens ;
+// Vérifie : rejoindre avec le code de 12 caractères ; accord de l'hôte ; messages dans les deux sens ;
 // 5 Mo d'un coup ; coupure puis reconnexion (nouveau flux iroh) ; nouveau code (l'ancien point d'accès
 // sert encore aux reconnexions) ; code faux → introuvable puis 10 s d'attente ; rien de lisible dans
 // ce qui part sur les flux iroh (ni code, ni prénoms, ni titre, ni contenu) ; réglage coupé → local seul.
@@ -47,7 +47,7 @@ const hostNet = mkNet();
 ok(hostNet.supported(), 'module iroh chargé', hostNet.loadError && hostNet.loadError.message);
 
 const hostEv = [];
-const host = collab.createCollabHost({ emit: (e) => hostEv.push(e), port: 0, udpPort: 47900 + Math.floor(Math.random() * 50), awayMs: 8000, waitMs: 0, scrypt: COST, internet: hostNet });
+const host = collab.createCollabHost({ emit: (e) => hostEv.push(e), port: 0, udpPort: 6128 + Math.floor(Math.random() * 4), awayMs: 8000, waitMs: 0, scrypt: COST, internet: hostNet });
 const mkGuest = (name, extra = {}) => {
   const ev = [];
   const net = mkNet();
@@ -56,7 +56,7 @@ const mkGuest = (name, extra = {}) => {
 };
 
 const st = await host.start({ meta: { title: 'Parjure', shareId: 'ws-abc' }, profile: { name: 'Léa', color: '#c2410c' } });
-ok(st.open && /^\d{6}$/.test(st.code) && st.internet === true, 'session ouverte avec un code à 6 chiffres, joignable par Internet', { code: st.code, internet: st.internet });
+ok(st.open && /^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{12}$/.test(st.code) && st.internet === true, 'session ouverte avec un code de 12 caractères, joignable par Internet', { code: st.code, internet: st.internet });
 
 // ── 1. Rejoindre par Internet avec le code ──
 const marc = mkGuest('Marc');
@@ -96,7 +96,7 @@ ok(Buffer.from(hostEv.filter((e) => e.type === 'message')[1].bytes).toString() =
 
 // ── 4. Code faux : introuvable, puis 10 s d'attente ──
 const intrus = mkGuest('Intrus');
-const wrong = String((Number(st.code) + 1) % 1e6).padStart(6, '0');
+const wrong = st.code.slice(0, 11) + (st.code[11] === 'Z' ? 'Y' : 'Z'); // un seul caractère de différence
 const tw = Date.now();
 const e1 = await errOf(intrus.g.find(wrong, { profile: { name: 'Intrus' } }));
 ok(e1 && e1.code === 'not-found' && /ni sur ce réseau ni par Internet/.test(e1.message), 'code faux : « Aucune session trouvée… ni par Internet »', [e1 && e1.message, Date.now() - tw]);

@@ -49,7 +49,7 @@ const errOf = (p) => p.then(() => null, (e) => e);
 const mkcall = (port, src = '127.0.0.1') => (method, p, body) =>
   new Promise((res, rej) => {
     const b = body ? Buffer.from(JSON.stringify(body)) : null;
-    const r = http.request({ host: src, port, agent: false, path: '/mg-collab/v1/' + p, method, headers: b ? { 'content-type': 'application/json', 'content-length': b.length } : {} }, (x) => {
+    const r = http.request({ host: src, port, agent: false, path: '/mg-collab/v2/' + p, method, headers: b ? { 'content-type': 'application/json', 'content-length': b.length } : {} }, (x) => {
       let d = '';
       x.on('data', (c) => (d += c));
       x.on('end', () => res({ status: x.statusCode, json: (() => { try { return JSON.parse(d); } catch { return d; } })() }));
@@ -70,7 +70,7 @@ async function wrongProof(call) {
 }
 
 const ev = [];
-const host = C.createCollabHost({ emit: (e) => ev.push(e), port: 5770, udpPort: 5771, scrypt: COST, waitMs: 0, codeTtlMs: TTL, awayMs: 30000 });
+const host = C.createCollabHost({ emit: (e) => ev.push(e), port: 6120, udpPort: 6121, scrypt: COST, waitMs: 0, codeTtlMs: TTL, awayMs: 30000 });
 const mkGuest = (name, extra = {}) => {
   const gev = [];
   const g = C.createCollabGuest({ emit: (e) => gev.push(e), scrypt: COST, waitMs: 0, retryForMs: 20000, deviceName: () => `PC-${name}`, ...extra });
@@ -188,7 +188,7 @@ const hostNet = iroh && mkNet();
 if (!hostNet || !hostNet.supported()) ok(true, 'module iroh absent : étape Internet sautée');
 else {
   const iev = [];
-  const ihost = C.createCollabHost({ emit: (e) => iev.push(e), port: 5772, udpPort: 5773, scrypt: COST, waitMs: 0, codeTtlMs: 3000, awayMs: 30000, internet: hostNet });
+  const ihost = C.createCollabHost({ emit: (e) => iev.push(e), port: 6122, udpPort: 6123, scrypt: COST, waitMs: 0, codeTtlMs: 3000, awayMs: 30000, internet: hostNet });
   const mkIGuest = (name) => {
     const gev = [];
     const net = mkNet();
@@ -236,7 +236,7 @@ else {
   await wait(200);
   ok(await until(() => registry.size === 0, 5000), 'hôte arrêté : plus rien de publié', registry.size);
   // Second hôte : quand personne n'est venu par l'ancien point d'accès, il est fermé dès le remplacement.
-  const jhost = C.createCollabHost({ emit: () => {}, port: 5774, udpPort: 5775, scrypt: COST, waitMs: 0, codeTtlMs: 2000, internet: hostNet });
+  const jhost = C.createCollabHost({ emit: () => {}, port: 6124, udpPort: 6125, scrypt: COST, waitMs: 0, codeTtlMs: 2000, internet: hostNet });
   const jst = await jhost.start({ meta: {}, profile: { name: 'Hôte' } });
   await until(() => registry.size >= per, 8000);
   await until(() => jhost.info().code !== jst.code && jhost.info().internet, 15000);

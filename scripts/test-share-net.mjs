@@ -1,4 +1,4 @@
-// Partage entre deux Marginalia par code à 6 chiffres (electron/share-net.cjs), en Node pur : émetteur et
+// Partage entre deux Marginalia par code de 12 caractères (electron/share-net.cjs), en Node pur : émetteur et
 // destinataire dans le même processus, sur 127.0.0.1. Découverte par diffusion UDP réelle
 // (127.255.255.255, adresse de diffusion de la boucle locale, via MARGINALIA_E2E_LAN=127.0.0.1) et par
 // adresse saisie. Transfert de 5 Mo identique ; accord de l'émetteur (rien ne part avant ; refus ; délai) ;
@@ -58,7 +58,7 @@ dgram.Socket.prototype.send = function (msg, ...rest) {
     times.push(Math.round(performance.now() - t));
   }
   const med = times.sort((a, b) => a - b)[1];
-  ok(med > 100, `scrypt N=2^17 r=8 p=1 : ${med} ms par essai (médiane de ${times.join(', ')}) → 10^6 codes ≈ ${((med * 1e6) / 3600000 / 24).toFixed(1)} jours-cœur`);
+  ok(med > 100, `scrypt N=2^17 r=8 p=1 : ${med} ms par essai (médiane de ${times.join(', ')}) → 31^12 codes ≈ ${((med * 31 ** 12) / 1000 / 3600 / 24 / 365).toExponential(1)} années-cœur`);
 }
 
 // ── Fonctions pures ──
@@ -78,12 +78,13 @@ const codes = [];
 {
   const st = await sender.start({ bytes: payload, meta: META });
   codes.push(st.code);
-  ok(/^\d{6}$/.test(st.code) && st.expiresAt - Date.now() > 115000 && st.expiresAt - Date.now() <= 120000, 'envoi ouvert : code à 6 chiffres, valable 2 minutes', { code: st.code, port: st.port });
+  ok(/^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{12}$/.test(st.code) && st.expiresAt - Date.now() > 115000 && st.expiresAt - Date.now() <= 120000, 'envoi ouvert : code de 12 caractères (sans 0, 1, O, I, L), valable 2 minutes', { code: st.code, port: st.port });
   ok(st.port === share.HTTP_PORT && st.discovery === true, 'ports : HTTP 47802, découverte UDP 47803 active', st);
   ok(st.addresses.includes(`127.0.0.1:${st.port}`), 'adresse à saisir en secours affichée', st.addresses);
 
   const t0 = Date.now();
-  const found = await receiver.findShare(st.code.slice(0, 3) + ' ' + st.code.slice(3));
+  // Saisie comme on la tape : minuscules, groupes séparés par une espace et un tiret.
+  const found = await receiver.findShare(`${st.code.slice(0, 4)} ${st.code.slice(4, 8)}-${st.code.slice(8)}`.toLowerCase());
   ok(found.meta.title === META.title && found.meta.counts.notes === 913577 && found.size === payload.length, 'trouvé par diffusion UDP : métadonnées lues avant acceptation', { ms: Date.now() - t0, from: found.from });
   ok(udpSent.some((u) => u.to === '127.255.255.255'), 'la requête est partie en diffusion (127.255.255.255)');
   const req = sendEvents.find((e) => e.type === 'request');
@@ -188,15 +189,28 @@ const codes = [];
   const st = await s4.start({ bytes: crypto.randomBytes(1000), meta: { title: 't' } });
   codes.push(st.code);
   const manualAddress = `127.0.0.1:${st.port}`;
-  const wrong = String((Number(st.code) + 1) % 1000000).padStart(6, '0');
+  const A = share.code.CODE_ALPHABET;
+  const wrong = st.code.slice(0, 11) + A[(A.indexOf(st.code[11]) + 1) % A.length];
   const w = await errOf(r4.findShare(wrong, { manualAddress }));
   ok(w && w.code === 'bad-code' && /^Code incorrect/.test(w.message), 'code faux refusé', w && w.message);
   ok(!ev.some((e) => e.type === 'request' || e.type === 'progress' || e.type === 'done'), 'code faux : aucune demande chez l’émetteur, aucun octet du paquet envoyé', ev.map((e) => e.type));
-  // Codes faux dont l'indice de 4 bits correspond : la preuve est présentée et comptée.
+  // Codes faux dont l'indice de 4 bits correspond : la preuve est présentée et comptée. On les choisit
+  // d'avance (indice calculé hors ligne, comme le ferait un attaquant) : un code faux dont l'indice ne
+  // correspond pas laisse un défi en attente (15 s de garde) et, au-delà de 8 depuis la même adresse,
+  // l'ouverture répond « busy » (bornes de test-net-dos.mjs).
+  const H = share.handshake;
+  const hello = await fetch(`http://127.0.0.1:${st.port}/mg-share/v2/hello`).then((r) => r.json());
+  const hid = Buffer.from(hello.id, 'base64url');
+  const hsalt = Buffer.from(hello.salt, 'base64url');
+  const want = H.hintOf(await H.codeKeys(st.code, hsalt, LOW), hid, H.canonicalN(hid));
+  const guesses = [];
+  while (guesses.length < 6) {
+    const g = share.code.newCode();
+    if (g !== st.code && H.hintOf(await H.codeKeys(g, hsalt, LOW), hid, H.canonicalN(hid)) === want) guesses.push(g);
+  }
   const seen = [];
-  for (let c = 0; c < 1000000 && !seen.includes('tries'); c++) {
-    const guess = String(c).padStart(6, '0');
-    if (guess === st.code) continue;
+  for (const guess of guesses) {
+    if (seen.includes('tries')) break;
     const e = await errOf(r4.findShare(guess, { manualAddress }));
     if (e && e.remaining !== undefined) seen.push(`reste ${e.remaining}`);
     if (e && e.code === 'tries') seen.push('tries');
@@ -226,27 +240,31 @@ const codes = [];
 
 // ── 6. Adresses non locales ──
 {
-  const e = await errOf(receiver.findShare('123456', { manualAddress: '8.8.8.8:47802' }));
+  const e = await errOf(receiver.findShare(share.code.newCode(), { manualAddress: '8.8.8.8:47802' }));
   ok(e && e.code === 'not-local' && /pas sur le réseau local/.test(e.message), 'destinataire : adresse publique refusée sans connexion', e && e.message);
   // L'émetteur refuse une connexion qui ne vient pas du réseau local (filtre imposé : 127.0.0.1 vue comme publique).
   const s6 = share.createShareSender({ emit: () => {}, isLocal: () => false });
   const st = await s6.start({ bytes: Buffer.from('x'), meta: {} });
   codes.push(st.code);
-  const status = await new Promise((res) => http.get(`http://127.0.0.1:${st.port}/mg-share/v1/hello`, (r) => { r.resume(); res(r.statusCode); }).on('error', () => res(0)));
+  const status = await new Promise((res) => http.get(`http://127.0.0.1:${st.port}/mg-share/v2/hello`, (r) => { r.resume(); res(r.statusCode); }).on('error', () => res(0)));
   ok(status === 403, 'émetteur : requête HTTP d’une adresse non locale refusée (403)', status);
   const e2 = await errOf(receiver.findShare(st.code));
   ok(e2 && e2.code === 'not-found' && e2.message.startsWith('Aucun envoi trouvé avec ce code sur ce réseau'), 'émetteur : découverte ignorée pour une adresse non locale', e2 && e2.message);
   s6.stop();
-  const bad = await errOf(receiver.findShare('12a456'));
-  ok(bad && bad.code === 'format', 'code mal formé : « 6 chiffres »', bad && bad.message);
+  const bad = await errOf(receiver.findShare('ABCD-EFGH-JK'));
+  ok(bad && bad.code === 'format' && bad.message === share.MSG.format, 'code mal formé : « 12 caractères »', bad && bad.message);
+  const old = await errOf(receiver.findShare('735-700'));
+  ok(old && old.code === 'old-code' && /ancienne version de Marginalia/.test(old.message) && /Mettez à jour Marginalia des deux côtés/.test(old.message), 'ancien code à 6 chiffres : message clair (mise à jour des deux côtés)', old && old.message);
+  const chars = await errOf(receiver.findShare('ABCD-EFGH-JKM0'));
+  ok(chars && chars.code === 'format' && /jamais 0, 1, O, I ni L/.test(chars.message), 'code avec 0 / O / 1 / I / L : message clair', chars && chars.message);
 }
 
 // ── 7. Aucun secret en clair dans le trafic capturé ──
 {
   const all = Buffer.concat(wire);
   ok(all.length > payload.length, 'trafic capturé (TCP + UDP)', `${(all.length / 1048576).toFixed(1)} Mo, ${wire.length} écritures, ${udpSent.length} datagrammes`);
-  ok(['POST /mg-share/v1/prove', 'GET /mg-share/v1/data', '"box":"', '"proof":"', '"dev":"'].every((x) => all.includes(Buffer.from(x))), 'la capture contient bien les requêtes du destinataire et les réponses de l’émetteur');
-  ok(codes.every((c) => !all.includes(Buffer.from(c))), 'aucun des codes en clair sur le réseau', codes);
+  ok(['POST /mg-share/v2/prove', 'GET /mg-share/v2/data', '"box":"', '"proof":"', '"dev":"'].every((x) => all.includes(Buffer.from(x))), 'la capture contient bien les requêtes du destinataire et les réponses de l’émetteur');
+  ok(codes.every((c) => !all.includes(Buffer.from(c)) && !all.includes(Buffer.from(share.code.groupCode(c)))), 'aucun des codes en clair sur le réseau (ni d’un bloc, ni groupé)', codes);
   const hits = SECRETS.filter((x) => all.includes(Buffer.from(x, 'utf8')) || all.includes(Buffer.from(x, 'latin1')) || all.includes(Buffer.from(JSON.stringify(x).slice(1, -1))));
   ok(hits.length === 0, 'ni titre, ni compteurs, ni nom d’appareil en clair', hits);
   let leaks = 0;
@@ -256,7 +274,8 @@ const codes = [];
   }
   ok(leaks === 0, 'aucun extrait du paquet (400 fenêtres de 32 octets) en clair', leaks);
   const udpText = udpSent.map((u) => u.data);
-  ok(udpText.every((t) => { const j = JSON.parse(t); return Object.keys(j).every((k) => ['mg', 'v', 'id', 'port', 'salt'].includes(k)); }), 'UDP : seulement mg, v, id opaque, port et sel', udpText.slice(0, 2));
+  ok(udpText.every((t) => { const j = JSON.parse(t); return Object.keys(j).every((k) => ['mg', 'v', 'id', 'port', 'salt', 'probe'].includes(k)) && (j.probe === undefined || j.probe === 2); }), 'UDP : seulement mg, v, id opaque, port, sel (et « probe: 2 » sur la question v1 qui repère un ancien émetteur)', udpText.slice(0, 3));
+  ok(!udpText.some((t) => JSON.parse(t).mg === 'share!' && JSON.parse(t).v === 1), 'aucune réponse v1 : l’émetteur ne parle plus l’ancien protocole');
 }
 
 net.Socket.prototype.write = origWrite;

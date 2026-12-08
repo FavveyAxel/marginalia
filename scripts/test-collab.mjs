@@ -191,7 +191,7 @@ try {
   await A.page.waitForSelector('[data-testid="collab-code"]', { timeout: 30000 });
   const code = await A.page.getAttribute('[data-testid="collab-code"]', 'data-code');
   const codeText = (await A.page.textContent('[data-testid="collab-code"]')).trim();
-  ok(/^\d{6}$/.test(code) && codeText === `${code.slice(0, 3)}-${code.slice(3)}`, 'Léa : code affiché d’un bloc « 735-700 »', codeText);
+  ok(/^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{12}$/.test(code) && codeText === `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8)}`, 'Léa : code de 12 caractères affiché en trois groupes « ABCD-EFGH-JKMN »', codeText);
   const expiry = (await A.page.textContent('[data-testid="collab-code-expiry"]')).replace(/\s+/g, ' ');
   ok(/Valable jusqu’à \d\d:\d\d, puis remplacé automatiquement/.test(expiry), 'Léa : validité du code affichée (remplacé automatiquement)', expiry);
   await shotBoth(A.page, '[data-testid="collab-dialog"]', '02-hote-code');
@@ -203,7 +203,8 @@ try {
     await X.page.waitForSelector('[data-testid="join-form"]');
     await X.page.fill('[data-testid="collab-name"]', name);
     await X.page.click(`.cl-swatch[data-color="${color}"]`);
-    await X.page.fill('[data-testid="join-code"]', code.slice(0, 3) + ' ' + code.slice(3));
+    // Comme on le dicte : minuscules, groupes séparés par des espaces.
+    await X.page.fill('[data-testid="join-code"]', `${code.slice(0, 4)} ${code.slice(4, 8)} ${code.slice(8)}`.toLowerCase());
     if (address) {
       await X.page.click('.br-trouble summary'); // aide repliée : « Rien n’est trouvé ? »
       await X.page.click('text=Saisir une adresse');
@@ -213,8 +214,17 @@ try {
     await X.page.click('[data-testid="join-go"]');
     return shown;
   }
+  // Ancien code à 6 chiffres (« 735-700 ») : message clair dès la saisie, « Rejoindre » ne cherche rien.
+  await B.page.evaluate(() => window.__store.getState().navigate({ name: 'import' }));
+  await B.page.click('[data-testid="import-collab-open"]');
+  await B.page.waitForSelector('[data-testid="join-form"]');
+  await B.page.fill('[data-testid="collab-name"]', 'Marc');
+  await B.page.fill('[data-testid="join-code"]', '735-700');
+  const eOld = await B.page.waitForSelector('[data-testid="join-error"]', { timeout: 5000 }).then((x) => x.textContent(), () => '');
+  ok(/ancienne version de Marginalia/.test(eOld) && /Mettez à jour Marginalia des deux côtés/.test(eOld), 'Marc : code à 6 chiffres saisi → « … ancienne version … Mettez à jour Marginalia des deux côtés »', eOld);
+  await B.page.keyboard.press('Escape');
   const shownB = await joinUi(B, 'Marc', '#1d4ed8', { address: `127.0.0.1:${proxyPort}` });
-  ok(shownB === `${code.slice(0, 3)}-${code.slice(3)}`, 'Marc : le code saisi « 735 700 » s’affiche « 735-700 »', shownB);
+  ok(shownB === `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8)}`, 'Marc : le code saisi « abcd efgh jkmn » s’affiche « ABCD-EFGH-JKMN »', shownB);
   await B.page.waitForSelector('[data-testid="join-asking"]', { timeout: 30000 });
   await shotBoth(B.page, '[data-testid="join-dialog"]', '03-invite-attente');
   await A.page.waitForSelector('[data-testid="collab-request"]', { timeout: 20000 });

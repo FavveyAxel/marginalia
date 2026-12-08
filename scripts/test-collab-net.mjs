@@ -16,6 +16,23 @@ process.env.MARGINALIA_E2E_LAN = '127.0.0.1';
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const require = createRequire(import.meta.url);
 const collab = require(path.join(ROOT, 'electron/collab-net.cjs'));
+const share = require(path.join(ROOT, 'electron/share-net.cjs'));
+const H = share.handshake;
+const CODE_RE = /^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{12}$/;
+/** Codes faux dont l'indice de 4 bits coïncide avec celui du vrai : leur preuve est présentée et comptée. */
+async function sameHintCodes(port, realCode, count, cost = share.SCRYPT) {
+  const hello = await fetch(`http://127.0.0.1:${port}/mg-collab/v2/hello`).then((r) => r.json());
+  const id = Buffer.from(hello.id, 'base64url');
+  const salt = Buffer.from(hello.salt, 'base64url');
+  const n = H.canonicalN(id);
+  const want = H.hintOf(await H.codeKeys(realCode, salt, cost), id, n);
+  const out = [];
+  while (out.length < count) {
+    const c = share.code.newCode();
+    if (c !== realCode && H.hintOf(await H.codeKeys(c, salt, cost), id, n) === want) out.push(c);
+  }
+  return out;
+}
 
 const ok = (c, m, extra = '') => {
   console.log((c ? 'OK   ' : 'ÉCHEC ') + m + (extra !== '' ? ' — ' + (typeof extra === 'string' ? extra : JSON.stringify(extra)) : ''));
@@ -58,7 +75,7 @@ const mkGuest = (name) => {
 };
 
 const st = await host.start({ meta: { title: 'Parjure', shareId: 'ws-abc' }, profile: { name: 'Léa', color: '#c2410c' } });
-ok(/^\d{6}$/.test(st.code) && st.port > 0 && st.discovery && st.members.length === 1 && st.members[0].host, 'hôte : session ouverte, code, port, découverte', { port: st.port });
+ok(CODE_RE.test(st.code) && st.port > 0 && st.discovery && st.members.length === 1 && st.members[0].host, 'hôte : session ouverte, code, port, découverte', { port: st.port });
 const codes = [st.code];
 
 /** Rejoint : find (diffusion ou adresse) → l'hôte accepte → canal ouvert. */
@@ -135,7 +152,8 @@ ok(host.info().members.length === 5, 'départ volontaire : la place est libéré
 
 // ── 4. Code faux ; 5 essais → code fermé ; nouveau code ──
 const wrongs = mkGuest('Intrus');
-const wrong = String((Number(codes[0]) + 1) % 1e6).padStart(6, '0');
+const AL = share.code.CODE_ALPHABET;
+const wrong = codes[0].slice(0, 11) + AL[(AL.indexOf(codes[0][11]) + 1) % AL.length];
 const ew = await errOf(wrongs.g.find(wrong, { manualAddress: `127.0.0.1:${host.info().port}` }));
 ok(ew && ew.code === 'bad-code', 'code faux (adresse saisie) : « Code incorrect »', ew && ew.message);
 // Attente de 10 s entre deux codes (comportement par défaut de l'invité) : le second essai est refusé tout de suite.
@@ -148,11 +166,11 @@ ok(ew && ew.code === 'bad-code', 'code faux (adresse saisie) : « Code incorrect
   ok(impatient.waitLeft() >= 9, 'temps restant exposé (waitLeft)', impatient.waitLeft());
   impatient.leave();
 }
-// Les preuves fausses : on rejoue la poignée de main avec un mauvais code via la diffusion (indice différent :
-// ignoré sans essai), puis par adresse : l'indice 4 bits peut coïncider ; on force 5 preuves fausses par codes voisins.
+// Les preuves fausses : un code faux dont l'indice de 4 bits diffère est écarté sans essai ; on choisit donc
+// 5 codes faux dont l'indice coïncide (1 sur 16) : leur preuve est présentée et comptée.
 let tries = 0;
-for (let i = 2; i < 400 && host.info().codeState === 'open'; i++) {
-  const c = String((Number(codes[0]) + i) % 1e6).padStart(6, '0');
+for (const c of await sameHintCodes(host.info().port, codes[0], 5)) {
+  if (host.info().codeState !== 'open') break;
   const e = await errOf(wrongs.g.find(c, { manualAddress: `127.0.0.1:${host.info().port}` }));
   if (e && (e.code === 'bad-code' || e.code === 'tries')) tries++;
 }
@@ -162,7 +180,7 @@ ok(etries && etries.code === 'tries', 'même le bon code est refusé ensuite («
 ok(host.info().members.length === 5, 'les présents restent');
 const nc = await host.newCode();
 codes.push(nc.code);
-ok(/^\d{6}$/.test(nc.code) && nc.code !== codes[0] && nc.codeState === 'open', 'nouveau code');
+ok(CODE_RE.test(nc.code) && nc.code !== codes[0] && nc.codeState === 'open', 'nouveau code');
 
 // ── 5. Invité coupé : il continue, revient seul (jeton), sans nouvel accord ──
 const before = hostEv.filter((e) => e.type === 'request').length;
@@ -226,8 +244,8 @@ ok(eAfter && eAfter.code === 'not-found', 'après l’arrêt : session introuvab
 
 // ── 8. Rien en clair ──
 const all = Buffer.concat(wire);
-ok(all.includes(Buffer.from('POST /mg-collab/v1/prove')) && all.includes(Buffer.from('mg-collab')), 'la capture contient bien la poignée de main', { octets: all.length });
-ok(codes.every((c) => !all.includes(Buffer.from(c))), 'aucun code en clair', codes);
+ok(all.includes(Buffer.from('POST /mg-collab/v2/prove')) && all.includes(Buffer.from('mg-collab')), 'la capture contient bien la poignée de main', { octets: all.length });
+ok(codes.every((c) => !all.includes(Buffer.from(c)) && !all.includes(Buffer.from(share.code.groupCode(c)))), 'aucun code en clair (ni d’un bloc, ni groupé)', codes);
 const hits = SECRETS.filter((x) => all.includes(Buffer.from(x)));
 ok(hits.length === 0, 'ni prénoms, ni titre, ni appareil, ni texte en clair', hits);
 let leaks = 0;

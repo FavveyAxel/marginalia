@@ -2,13 +2,17 @@
 // Lance l'exécutable en autotest (--mg-self-test : interface prête, dist/ servi depuis app.asar, rendu PDF,
 // aucun plantage), avec les variables de développement et de test posées, qui doivent être ignorées ; puis
 // vérifie les fusibles : ELECTRON_RUN_AS_NODE ignoré, --inspect et --remote-debugging-port refusés.
+// Sous Linux, en plus : fusibles lus dans l'exécutable (= build.electronFuses de package.json), et un
+// dossier resources/app mis à la place de app.asar refusé (OnlyLoadAppFromAsar). L'intégrité de app.asar
+// (EnableEmbeddedAsarIntegrityValidation) n'est appliquée par Electron que sous macOS et Windows : sous
+// Linux, le test le constate (information, pas un échec).
 // Code de sortie 0 = OK.
 //
 // Usage :
 //   node scripts/smoke-packaged.mjs                  # détecte l'exécutable dans release/builder/
 //   node scripts/smoke-packaged.mjs <exécutable>…    # un ou plusieurs exécutables explicites
 // Sous Linux sans écran : DISPLAY=:99 (Xvfb :99 -screen 0 1440x900x24 &).
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -40,6 +44,24 @@ const ASSETS = [
   'ocr/lang/eng.traineddata.gz',
   'pdfjs/cmaps/78-H.bcmap',
 ];
+
+// Fusibles d'Electron (ordre du « fuse wire », version 1) et valeurs attendues (package.json).
+const FUSE_SENTINEL = Buffer.from('dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX', 'latin1');
+const FUSE_ORDER = ['runAsNode', 'enableCookieEncryption', 'enableNodeOptionsEnvironmentVariable', 'enableNodeCliInspectArguments', 'enableEmbeddedAsarIntegrityValidation', 'onlyLoadAppFromAsar', 'loadBrowserProcessSpecificV8Snapshot', 'grantFileProtocolExtraPrivileges'];
+/** Fusibles écrits dans un binaire Electron : { nom: true/false } ; null si le binaire n'en porte pas. */
+function readFuses(file) {
+  const b = fs.readFileSync(file);
+  const i = b.indexOf(FUSE_SENTINEL);
+  if (i < 0 || b[i + FUSE_SENTINEL.length] !== 1) return null;
+  const n = b[i + FUSE_SENTINEL.length + 1];
+  const wire = b.subarray(i + FUSE_SENTINEL.length + 2, i + FUSE_SENTINEL.length + 2 + n).toString('latin1');
+  return Object.fromEntries(FUSE_ORDER.map((k, j) => [k, wire[j] === '1' ? true : wire[j] === '0' ? false : null]));
+}
+/** Copie de l'app à côté (liens durs : rapide, l'original n'est jamais modifié). */
+function linkCopy(dir, to) {
+  const r = spawnSync('cp', ['-al', dir, to]);
+  if (r.status !== 0) throw new Error('copie de l’app impossible');
+}
 
 /** Lance l'exécutable et attend sa fin ; { code, out } (sortie standard et d'erreur mêlées). */
 function run(exe, args, env, ms) {
@@ -125,6 +147,40 @@ async function smoke(exe) {
       const f = path.join(tmp, `rapport-debug-${flag.replace(/\W/g, '')}.json`);
       const d = await run(exe, [...base, flag, `--mg-self-test=${f}`], {}, 60_000);
       ok(!fs.existsSync(f) && d.code !== 0, `${flag} refusé (code ${d.code})`);
+    }
+
+    if (process.platform === 'linux') {
+      // 4. Fusibles écrits dans l'exécutable : ceux de package.json (build.electronFuses).
+      const want = pkg.build?.electronFuses || {};
+      const got = readFuses(exe);
+      ok(!!got, 'fusibles présents dans l’exécutable');
+      if (got) for (const k of FUSE_ORDER) if (k in want) ok(got[k] === want[k], `fusible ${k} = ${want[k]} (lu : ${got[k]})`);
+
+      // 5. OnlyLoadAppFromAsar : un dossier resources/app à la place de app.asar n'est pas chargé.
+      const appDir = path.dirname(exe);
+      const copy = path.join(tmp, 'app-dossier');
+      linkCopy(appDir, copy);
+      fs.rmSync(path.join(copy, 'resources', 'app.asar'));
+      const fake = path.join(copy, 'resources', 'app');
+      fs.mkdirSync(fake, { recursive: true });
+      const marker = path.join(tmp, 'app-dossier-charge.txt');
+      fs.writeFileSync(path.join(fake, 'package.json'), JSON.stringify({ name: 'faux', main: 'main.js' }));
+      fs.writeFileSync(path.join(fake, 'main.js'), `require('fs').writeFileSync(${JSON.stringify(marker)}, 'chargé'); require('electron').app.quit();`);
+      const f = await run(path.join(copy, path.basename(exe)), [...base], {}, 60_000);
+      ok(!fs.existsSync(marker) && f.code !== 0, `dossier resources/app à la place de app.asar : refusé (code ${f.code})`);
+
+      // 6. Intégrité de app.asar : appliquée par Electron sous macOS et Windows seulement. Constaté ici.
+      const copy2 = path.join(tmp, 'app-modifiee');
+      linkCopy(appDir, copy2);
+      const asar = path.join(copy2, 'resources', 'app.asar');
+      const bytes = fs.readFileSync(asar); // nouvelle copie (lien dur rompu avant l'écriture)
+      fs.rmSync(asar);
+      const at = bytes.indexOf(Buffer.from('Autotest'));
+      if (at > 0) bytes[at] ^= 0x20;
+      fs.writeFileSync(asar, bytes);
+      const file = path.join(tmp, 'rapport-asar-modifie.json');
+      await run(path.join(copy2, path.basename(exe)), [...base, `--mg-self-test=${file}`], {}, 120_000);
+      console.log(fs.existsSync(file) ? 'INFO   app.asar modifié : l’app démarre (Linux : intégrité de app.asar non appliquée par Electron)' : 'OK     app.asar modifié : refusé');
     }
   } catch (e) {
     ok(false, `exception : ${String(e && e.message).split('\n')[0]}`);

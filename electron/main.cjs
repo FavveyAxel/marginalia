@@ -1570,6 +1570,7 @@ const sp = {
   pending: new Set(), // fichiers entrés dans un espace, pas encore scellés (écrit dans la base : reprise après coupure)
   fresh: new Set(), // éléments nouveaux scellés dès leur première écriture (storeFile { space }), pas encore cités par une capsule
   gens: new Map(), // id d'espace ouvert → génération de sa dernière capsule (voir le repère, spaces-anchor.json)
+  v2: new Set(), // espaces ouverts dont tous les fichiers sont au format MGLSPC2 (noté dans la capsule : FILES_V2)
   keysLost: false, // des capsules sans clés (base modifiée, ou restauration partielle) : aucun nouveau mot de passe
   base: null, // dernière base reçue de l'interface (sans les champs ci-dessus)
   meta: { version: null, items: null },
@@ -1892,6 +1893,7 @@ function absorbSpaces(data) {
   sp.pending.clear();
   sp.fresh.clear();
   sp.gens.clear();
+  sp.v2.clear();
   sp.keysLost = false;
   sp.ks = null;
   sp.base = null;
@@ -2198,6 +2200,67 @@ async function transferSpaceFiles(id, from, to) {
   sp.pending.delete(id);
 }
 const spaceReady = (ws) => sp.skLoaded && sp.unlocked.has(ws);
+/** Drapeaux de la prochaine capsule de l'espace (voir spaces.cjs). */
+const capFlags = (wsId) => (sp.v2.has(wsId) ? spacesKit.FILES_V2 : 0);
+async function syncDir(dir) {
+  let fh;
+  try {
+    fh = await fsp.open(dir, 'r');
+    await fh.sync();
+  } catch {
+    /* Windows : un dossier ne s'ouvre pas ainsi ; le renommage y est déjà durable */
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+/**
+ * Fichiers de l'espace encore au format MGLSPC1 (3.59 : emplacement non authentifié) convertis en
+ * MGLSPC2. Pour chacun : version convertie par le processus des secrets (rouverte et comparée là-bas),
+ * écrite à côté (.mgl2.tmp, fsync), RELUE sur le disque et vérifiée (empreinte du contenu en clair), puis
+ * renommée à la place de l'original. Un arrêt à n'importe quel moment laisse l'original ou la version
+ * convertie, lisibles l'un comme l'autre ; la conversion reprend au déverrouillage suivant.
+ * Rend true si plus aucun fichier de l'espace n'est au format MGLSPC1 (rien d'illisible ni d'échoué).
+ */
+async function upgradeSpaceFiles(wsId) {
+  let clean = true;
+  for (const id of ownedBy(wsId)) {
+    const dir = path.join(libraryRoot(), id);
+    const all = await zipkit.listFiles(dir).catch(() => []);
+    // Restes d'une conversion interrompue avant le renommage : l'original est toujours là.
+    for (const f of all) if (f.rel.endsWith('.mgl2.tmp')) await fsp.rm(f.full, { force: true }).catch(() => {});
+    for (const f of all) {
+      if (f.rel.endsWith('.tmp')) continue;
+      await withFileLock(f.full, async () => {
+        const buf = await fsp.readFile(f.full).catch(() => null);
+        if (!buf || !spacesKit.isLegacyFile(buf)) return;
+        const ctx = fileCtx(id, f.rel);
+        const tmp = f.full + '.mgl2.tmp';
+        try {
+          const r = await secretsCall('spUpgradeFile', { wsId, buf, ctx });
+          const fh = await fsp.open(tmp, 'w');
+          try {
+            await fh.writeFile(bufOf(r.buf));
+            await fh.sync();
+          } finally {
+            await fh.close();
+          }
+          crashPoint('file-upgrade-tmp');
+          const back = await fsp.readFile(tmp);
+          if (!spacesKit.isSealed(back) || spacesKit.isLegacyFile(back)) throw new Error('relecture : format inattendu');
+          if ((await secretsCall('spFileHash', { wsId, buf: back, ctx })) !== r.hash) throw new Error('relecture : contenu différent');
+          await fsp.rename(tmp, f.full);
+          await syncDir(path.dirname(f.full));
+          crashPoint('file-upgrade-renamed');
+        } catch (e) {
+          clean = false;
+          await fsp.rm(tmp, { force: true }).catch(() => {});
+          diag('espaces', 'conversion d’un fichier MGLSPC1', e && e.message);
+        }
+      });
+    }
+  }
+  return clean;
+}
 /**
  * Fichier à écrire : `data` = octets (fichier commun) ou poignée d'un contenu déposé par le rendu dans le
  * processus des secrets (fichier d'un espace : scellé là-bas, ce processus ne reçoit que le chiffré).
@@ -2296,7 +2359,7 @@ async function saveWithSpacesNow(json, meta, extra) {
     if (!spacesKit.isSpaceId(wsId) || !h) throw new Error('Espace invalide');
     if (!spaceReady(wsId)) throw new SpaceLockedError();
     const gen = (sp.gens.get(wsId) || 0) + 1;
-    const r = await secretsCall('spSealCapsule', { wsId, h, gen, flags: 0 });
+    const r = await secretsCall('spSealCapsule', { wsId, h, gen, flags: capFlags(wsId) });
     if (sp.hashes.get(wsId) === r.hash && sp.blobs.has(wsId)) continue;
     const now = new Set(r.fileIds.filter((id) => spacesKit.isSpaceId(id) && !fileInMain(id)));
     got.set(wsId, { hash: r.hash, blob: r.blob, gen, ids: new Set(r.ids), now });
@@ -2373,6 +2436,7 @@ async function saveWithSpacesNow(json, meta, extra) {
     sp.hashes.delete(wsId);
     sp.ids.delete(wsId);
     sp.gens.delete(wsId);
+    sp.v2.delete(wsId);
     sp.unlocked.delete(wsId);
     dropped.push(wsId);
   }
@@ -2507,21 +2571,8 @@ async function openSpaceContent(wsId) {
     } else anchorOk = mark.n === c.gen;
   }
   sp.gens.set(wsId, gen);
-  // Ancien format (sans génération), ou capsule plus ancienne que le repère : rescellée au format courant,
-  // avec une génération au-dessus du repère (l'avertissement est donné une fois, pas à chaque ouverture).
-  let resealed = false;
-  if ((c.legacy || gen > c.gen) && sp.base != null) {
-    try {
-      const r = await secretsCall('spResealCapsule', { wsId, blob: sp.blobs.get(wsId), gen: gen + 1, flags: 0 });
-      if (r.hash !== c.hash) throw new Error('empreinte différente');
-      sp.blobs.set(wsId, r.blob);
-      sp.gens.set(wsId, gen + 1);
-      resealed = true;
-      crashPoint('capsule-reseal');
-    } catch (e) {
-      diag('espaces', 'capsule non rescellée', e && e.message);
-    }
-  }
+  if (c.flags & spacesKit.FILES_V2) sp.v2.add(wsId);
+  else sp.v2.delete(wsId);
   // La liste des fichiers de l'espace est refaite d'après la capsule (authentifiée) : celle de la base
   // est en clair, donc modifiable. Un fichier que la capsule cite et qui n'était plus noté est repris
   // (et scellé s'il était resté en clair) ; un fichier noté que la capsule ne cite pas est relâché.
@@ -2548,6 +2599,26 @@ async function openSpaceContent(wsId) {
   }
   // Reprise : des fichiers de l'espace pas encore scellés (coupure pendant un enregistrement).
   await sealSpaceFiles(wsId, ownedBy(wsId)).catch((e) => diag('espaces', 'scellement des fichiers', e && e.message));
+  // Fichiers MGLSPC1 (3.59) : convertis ; tous convertis et vérifiés, la capsule le note (FILES_V2) et
+  // un fichier MGLSPC1 de cet espace est désormais refusé.
+  if (!sp.v2.has(wsId) && (await upgradeSpaceFiles(wsId).catch((e) => (diag('espaces', 'conversion des fichiers', e && e.message), false)))) sp.v2.add(wsId);
+  // Capsule rescellée telle quelle (même contenu), avec une génération au-dessus du repère, si elle est
+  // à l'ancien format, plus ancienne que le repère (l'avertissement n'est donné qu'une fois), ou si la
+  // conversion des fichiers vient d'aboutir.
+  let resealed = false;
+  if ((c.legacy || gen > c.gen || capFlags(wsId) !== (c.flags & spacesKit.FILES_V2)) && sp.base != null) {
+    try {
+      const flags = capFlags(wsId);
+      const r = await secretsCall('spResealCapsule', { wsId, blob: sp.blobs.get(wsId), gen: gen + 1, flags });
+      if (r.hash !== c.hash) throw new Error('empreinte différente');
+      sp.blobs.set(wsId, r.blob);
+      sp.gens.set(wsId, gen + 1);
+      resealed = true;
+      crashPoint('capsule-reseal');
+    } catch (e) {
+      diag('espaces', 'capsule non rescellée', e && e.message);
+    }
+  }
   let saved = false;
   if (sp.base != null) {
     try {
@@ -2682,6 +2753,8 @@ const spaceOps = {
       if (!(await spaceSecret(secret, 'spUnlock'))) return badSecret();
       sp.skLoaded = true;
     } else if (!sp.skLoaded || !secrets.cur) return fail('Mot de passe requis.');
+    // Espace qui devient chiffré : ses fichiers seront tous scellés au format MGLSPC2.
+    if (!sp.blobs.has(wsId)) sp.v2.add(wsId);
     sp.unlocked.add(wsId);
     sp.unlockedAt = Date.now();
     return { ok: true };

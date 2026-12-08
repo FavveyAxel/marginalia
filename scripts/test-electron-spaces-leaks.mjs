@@ -12,12 +12,15 @@
 //   6. Élément nouveau réclamé par un espace, rangé dans la base commune après le verrouillage de l'espace :
 //      il redevient commun (clé encore là : tout de suite ; sinon au déverrouillage suivant), lisible après
 //      un redémarrage sans le mot de passe ; une écriture échouée ne laisse pas de propriétaire fantôme.
+//   7. Transcription d'une vidéo ajoutée à l'espace (premier fichier de l'élément) : demandée scellée dès sa
+//      première écriture (faux serveur des plateformes sur le port 5981, jamais le vrai réseau).
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-leaks.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import { createRequire } from 'node:module';
+import http from 'node:http';
 
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
@@ -461,6 +464,49 @@ try {
   await encryptPub();
   ok(await waitFile(false), 'rechiffré dans la même session : la mémoire quitte de nouveau le disque');
   await quit();
+
+  // ── 7. Transcription d'une vidéo de l'espace : premier fichier de l'élément, scellé dès l'écriture ──
+  const VPORT = 5981;
+  const vserver = http.createServer((rq, res) => {
+    const u = new URL(rq.url, 'http://x');
+    const json = (o) => (res.writeHead(200, { 'Content-Type': 'application/json' }), res.end(JSON.stringify(o)));
+    if (u.pathname === '/yt/youtubei/v1/player') { rq.resume(); return rq.on('end', () => json({ captions: { playerCaptionsTracklistRenderer: { captionTracks: [{ baseUrl: `http://127.0.0.1:${VPORT}/yt/api/timedtext?v=ZzEspaceVid&lang=fr`, languageCode: 'fr' }] } }, videoDetails: { lengthSeconds: '60' } })); }
+    if (u.pathname === '/yt/api/timedtext') return json({ events: [{ tStartMs: 0, dDurationMs: 3000, segs: [{ utf8: `${SECRET}-TRANSCRIPTION` }] }] });
+    res.writeHead(404).end();
+  });
+  await new Promise((r, j) => vserver.once('error', j).listen(VPORT, '127.0.0.1', r));
+  try {
+    await launch({ MARGINALIA_E2E_VIDEO_BASE: `http://127.0.0.1:${VPORT}` });
+    await unlock(seed.prive);
+    // Les écritures de fichiers demandées par le rendu (identifiant, nom, espace demandé) sont notées.
+    await app.evaluate(({ ipcMain }) => {
+      const m = ipcMain._invokeHandlers;
+      const h = m.get('marginalia:storeFile');
+      globalThis.__mgStores = [];
+      m.set('marginalia:storeFile', (e, ...a) => { globalThis.__mgStores.push({ id: a[0], file: a[1], space: (a[3] && a[3].space) || null }); return h(e, ...a); });
+    });
+    const vid = await st((ws) => {
+      const s = window.__store.getState();
+      const id = 'zzvideo' + Date.now().toString(36);
+      const now = Date.now();
+      s.insert('books', { id, title: 'Vidéo de l’espace', author: '', format: 'video', video: { provider: 'youtube', id: 'ZzEspaceVid', url: 'https://www.youtube.com/watch?v=ZzEspaceVid' }, fileName: '', originalName: '', size: 0, addedAt: now, lastOpenedAt: null, progress: 0, position: null, cover: null, edition: { publisher: 'YouTube', year: '', translator: '', place: '', pageOffset: 0 } });
+      s.addToWorkspace(ws, null, 'book', id);
+      s.openBook(id);
+      return id;
+    }, seed.prive);
+    await page.waitForSelector('[data-testid="video-transcript-fetch"]', { timeout: 30000 });
+    await page.click('[data-testid="video-transcript-fetch"]');
+    await page.waitForFunction((id) => window.__store.getState().books.find((b) => b.id === id)?.video?.transcript, vid, { timeout: 20000 });
+    const calls = await app.evaluate(() => globalThis.__mgStores);
+    const tr = calls.find((c) => c.id === vid && c.file === 'transcript.json');
+    ok(!!tr && tr.space === seed.prive, 'transcription d’une vidéo de l’espace : écrite scellée dès la première écriture (espace demandé)', tr || calls);
+    ok(libFiles(vid).length === 1 && plainLib(vid).length === 0, 'transcription d’une vidéo de l’espace : jamais en clair sur le disque', plainLib(vid));
+    await flush();
+    await lockSpace(seed.prive);
+    await quit();
+  } finally {
+    vserver.close();
+  }
   const finalLeak = diskHas(SECRET);
   ok(finalLeak.length === 0, 'fin : le texte secret n’est nulle part en clair sur le disque', finalLeak);
 } catch (e) {

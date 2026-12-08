@@ -5,7 +5,7 @@
 import { useEffect, useState } from 'react';
 import { create } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
-import { uid, useStore } from '../../lib/store';
+import { newItemSpace, uid, useStore } from '../../lib/store';
 import { host, type VideoCue } from '../../lib/platform';
 import type { Book, CategoryId, Highlight, HtmlAnchor, VideoInfo, VideoProvider } from '../../lib/types';
 
@@ -263,7 +263,11 @@ async function readTranscript(bookId: string): Promise<TranscriptLine[] | null> 
 
 async function saveTranscript(bookId: string, lines: TranscriptLine[], info: { lang: string; auto: boolean }) {
   const data = new TextEncoder().encode(JSON.stringify({ v: 1, ...info, lines }));
-  await host.storeFile(bookId, TRANSCRIPT_FILE, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer);
+  // Vidéo d'un espace chiffré ouvert (souvent ajoutée à l'instant, la transcription est son premier fichier) :
+  // scellée dès son écriture (voir HostApi.storeFile) ; déjà à un espace, elle y reste.
+  const st = useStore.getState();
+  const space = st.wsItems.filter((i) => i.kind === 'book' && i.refId === bookId).map((i) => newItemSpace(i.workspaceId, st)).find(Boolean);
+  await host.storeFile(bookId, TRANSCRIPT_FILE, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer, space ? { space } : undefined);
 }
 
 export const videoOnline = () => useStore.getState().settings.videoOnline !== false;

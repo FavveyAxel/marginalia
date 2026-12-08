@@ -15,7 +15,7 @@
 //  tous         : 'recs' { recs } (éléments de l'espace, records.ts), 'fetch' / 'files' (livre ou écrit inconnu)
 // ─────────────────────────────────────────────────────────────
 import { host, type CollabEvent, type CollabMember } from '../../lib/platform';
-import { flushPendingSave, sealedBookIds, setWriteGuard, useStore, type State } from '../../lib/store';
+import { flushPendingSave, newItemSpace, sealedBookIds, setWriteGuard, useStore, type State } from '../../lib/store';
 import type { Book, Draft, WorkspaceItem, WorkspaceItemKind } from '../../lib/types';
 import JSZip from 'jszip';
 import { bookExtraFiles, bookFingerprint, bookSourceFiles, buildSharePackage, fingerprintOf, findLocalBook, findLocalVideoBook, openSharePackage, safeVideoInfo, sha256Hex, shareableDocx, withoutFile } from '../share/sharePackage';
@@ -799,6 +799,11 @@ async function onFiles(head: Head, body: Uint8Array) {
   const free = (id: string) => !st.books.some((b) => b.id === id) && !st.drafts.some((d) => d.id === id);
   const id = free(g) && SAFE.test(g) ? g : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   const origin = id === g ? {} : { shareOrigin: { shareId: s.shareId, srcId: g } };
+  // Espace partagé chiffré et ouvert : le premier fichier d'un élément reçu (nouveau, ou livre « sans
+  // fichier » complété) est scellé dès son écriture, jamais en clair (voir HostApi.storeFile). Rangé
+  // finalement hors de l'espace, il redevient commun ; déjà à un espace, il y reste.
+  const space = newItemSpace(s.workspaceId);
+  const inSpace = space ? { space } : undefined;
   if (c === 'book') {
     const video = meta.format === 'video';
     const videoInfo = video ? safeVideoInfo(meta.video) : null;
@@ -836,7 +841,7 @@ async function onFiles(head: Head, body: Uint8Array) {
     if (local && local.missing && !missing && !proven) local = null;
     const theirs = { title: String(meta.title ?? 'Sans titre').slice(0, 500), author: String(meta.author ?? '').slice(0, 500), originalName: String(meta.originalName ?? '').slice(0, 300), cover: typeof meta.cover === 'string' && /^data:image\/(png|jpe?g|webp|gif|avif);base64,/.test(meta.cover) ? meta.cover : null, edition: meta.edition && typeof meta.edition === 'object' ? meta.edition : null };
     if (local && local.missing && !missing) {
-      for (const f of files) await host.storeFile(local.id, f.name, f.data);
+      for (const f of files) await host.storeFile(local.id, f.name, f.data, inSpace);
       const fileName = SAFE.test(String(meta.fileName)) ? String(meta.fileName) : files[0]?.name ?? local.fileName;
       const target = local.id;
       useStore.getState().applyExternal((cur) => ({
@@ -854,7 +859,7 @@ async function onFiles(head: Head, body: Uint8Array) {
       s.records.addAlias('book', g, local.id);
       keepAsMine(s, local);
     } else {
-      if (!paper && !missing) for (const f of files) await host.storeFile(id, f.name, f.data);
+      if (!paper && !missing) for (const f of files) await host.storeFile(id, f.name, f.data, inSpace);
       const now = Date.now();
       const fileName = paper ? '' : SAFE.test(String(meta.fileName)) ? String(meta.fileName) : files[0]?.name ?? 'source.bin';
       const book: Book = {
@@ -885,7 +890,7 @@ async function onFiles(head: Head, body: Uint8Array) {
     const f = files[0];
     if (!f) return;
     const fileName = SAFE.test(String(meta.fileName)) ? String(meta.fileName) : 'document.docx';
-    await host.storeFile(id, fileName, f.data);
+    await host.storeFile(id, fileName, f.data, inSpace);
     const now = Date.now();
     const d: Draft = { id, title: String(meta.title ?? 'Sans titre').slice(0, 300), fileName, externalPath: null, wordCount: Number(meta.wordCount) || 0, template: null, createdAt: now, updatedAt: now, ...(typeof meta.wordGoal === 'number' ? { wordGoal: meta.wordGoal } : {}), ...origin };
     useStore.getState().applyExternal((cur) => ({ drafts: [...cur.drafts, d] }));

@@ -104,6 +104,16 @@ export async function hostileSamples() {
     add('F4', 'EPUB sommaire XHTML <style> de 7 000 accolades', 'book', await epub(OPF(item('c', 'c.xhtml') + NAV_ITEM, '<itemref idref="c"/>'), { 'c.xhtml': XH('<p>x</p>'), 'nav.xhtml': XH('<nav epub:type="toc"><ol><li><a href="c.xhtml">C</a></li></ol></nav>', `<title>t</title>${deepCss}`) }), { format: 'epub' });
   }
 
+  // R1 : commentaires en masse (fin « --!> » cherchée jusqu'au bout du fichier à chaque « <!-- » : 400 Ko, 32 s)
+  {
+    const cm = '<p>' + '<!---->x'.repeat(50000);
+    add('R1', 'HTML 50 000 commentaires vides (400 Ko)', 'book', html(cm), { format: 'html', expect: { chapters: 1 } });
+    add('R1', 'HTML 100 000 commentaires sans « --!> » (2 Mo)', 'book', html('<p>' + '<!-- section -->x'.repeat(100000)), { format: 'html', expect: { chapters: 1 } });
+    add('R1', 'HTML 100 000 commentaires fermés par « --!> » (2 Mo)', 'book', html('<p>' + '<!-- section --!>x'.repeat(100000)), { format: 'html', expect: { chapters: 1 } });
+    add('R1', 'métadonnées HTML 50 000 commentaires vides', 'meta', html(cm), { file: 'x.html' });
+    add('R1', 'EPUB chapitre text/html à 100 000 commentaires', 'book', await epub(OPF('<item id="c" href="c.html" media-type="text/html"/>', '<itemref idref="c"/>'), { 'c.html': '<p>' + '<!-- c -->x'.repeat(100000) }), { format: 'epub', expect: { chapters: 1 } });
+  }
+
   // F5 : XML mal formé dans un DOCX ouvert comme livre (xmldom de mammoth)
   {
     const hdr = `<?xml version="1.0" encoding="UTF-8"?><w:document ${W}><w:body>`;
@@ -235,6 +245,9 @@ export async function legitSamples() {
     }
     add('HTML négligé (mises en forme mal imbriquées)', 'html', Buffer.from(body + '</body></html>'), { chapters: 1 });
   }
+  // documents riches en commentaires : CMS (un commentaire avant et après chaque section), export Word (mso)
+  add('HTML de CMS de 2 Mo (commentaires par section)', 'html', Buffer.from(cmsHtml(2e6)));
+  add('HTML exporté de Word de 1 Mo (commentaires conditionnels mso)', 'html', Buffer.from(wordHtml(1e6)));
   add('DOCX discours (fixture)', 'docx', fx('discours.docx'));
   return out;
 }
@@ -249,4 +262,59 @@ export function fixtureSamples() {
     ['discours-notes.md', 'md'],
     ['premiere-partie.txt', 'txt'],
   ].map(([n, format]) => ({ name: 'fixture ' + n, format, data: fx(n) }));
+}
+
+/** HTML de CMS d'environ `size` caractères : un commentaire d'ouverture et de fermeture par section. */
+export function cmsHtml(size) {
+  let s = '<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Gros document</title><!-- generator: cms --></head><body><!-- header --><main>';
+  for (let i = 0; s.length < size; i++) {
+    s += `<!-- section ${i} --><section class="s"><h2 id="h${i}">Section ${i}</h2><div class="row"><div class="col"><p class="n">${words(60, i)} <a href="#h${i}">lien</a> <em>${words(8, i)}</em></p><ul><li>${words(9, i)}</li><li>${words(7, i + 1)}</li></ul></div></div></section><!-- /section ${i} -->\n`;
+  }
+  return s + '</main><!-- footer --></body></html>';
+}
+
+/** HTML « Enregistrer sous… page web » de Word d'environ `size` caractères : commentaires conditionnels mso. */
+export function wordHtml(size) {
+  let s = `<html xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"><head><meta http-equiv=Content-Type content="text/html; charset=utf-8"><meta name=ProgId content=Word.Document><title>Export Word</title><!--[if gte mso 9]><xml><o:DocumentProperties><o:Author>Moi</o:Author></o:DocumentProperties></xml><![endif]--><style><!-- /* Font Definitions */ @font-face {font-family:"Cambria Math";} p.MsoNormal {margin:0cm; font-size:12.0pt;} @page WordSection1 {size:595.3pt 841.9pt;} div.WordSection1 {page:WordSection1;} --></style><!--[if gte mso 10]><style>table.MsoNormalTable {mso-style-name:"Tableau Normal";}</style><![endif]--></head><body lang=FR style='tab-interval:35.4pt'><div class=WordSection1>`;
+  for (let i = 0; s.length < size; i++) {
+    s += `<p class=MsoListParagraphCxSpFirst style='text-indent:-18.0pt;mso-list:l0 level1 lfo1'><![if !supportLists]><span style='font-family:Symbol'><span style='mso-list:Ignore'>·<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp; </span></span></span><![endif]><span style='mso-bidi-font-size:11.0pt'>Item ${i}<o:p></o:p></span></p>`;
+    s += `<p class=MsoNormal><font face=Arial size=2><span style='font-size:10.0pt'>${words(40, i)}</span></font><!--[if supportFields]><span style='mso-element:field-begin'></span> PAGE <![endif]--><o:p>&nbsp;</o:p></p>`;
+  }
+  return s + '</div></body></html>';
+}
+
+// ── Linéarité de la garde de structure (sourceGuard.sourceTooComplex) ──
+// Chaque construction est répétée jusqu'à la taille voulue (préfixe + motif × n + suffixe) ; le temps de la
+// garde doit croître linéairement avec la taille. Une recherche relancée jusqu'à la fin du fichier à chaque
+// occurrence (fin de commentaire « --!> » cherchée à chaque « <!-- ») la rendait quadratique.
+export function guardConstructs() {
+  const c = (name, html, unit, pre = '', post = '') => ({ name, html, unit, pre, post });
+  return [
+    c('commentaires vides <!---->', true, '<!---->x', '<p>'),
+    c('commentaires sans « --!> »', true, '<!-- section -->x', '<p>'),
+    c('commentaires fermés par « --!> » seulement', true, '<!-- section --!>x', '<p>'),
+    c('« <!-- » × n puis une seule fin', true, '<!-- x ', '<p>', '-->'),
+    c('commentaire non fermé en fin de fichier', true, '<p>texte</p>', '', '<!-- '),
+    c('commentaires conditionnels Word (mso)', true, '<!--[if gte mso 9]><xml><o:p>x</o:p></xml><![endif]--><p class=MsoNormal>t<o:p></o:p></p><![if !supportLists]>·<![endif]>'),
+    c('<![CDATA[ hors SVG', true, '<![CDATA[x>y', '<p>'),
+    c('<![CDATA[ dans du SVG', true, '<![CDATA[x]]>', '<svg>'),
+    c('<![CDATA[ non fermé dans du SVG', true, '<text>x</text>', '<svg>', '<![CDATA['),
+    c('<script> non fermés', true, '<script>a<b ', '<p>'),
+    c('contenus bruts non fermés variés', true, '<script>x<style>y<textarea>z<title>t<xmp>u<noembed>v<noframes>w<iframe>i', '<p>'),
+    c('<script> fermés', true, '<script>if (a<b) x="<p>";</script>t', '<p>'),
+    c('<title> en SVG (pas de contenu brut)', true, '<title>x', '<svg>'),
+    c('guillemet d’attribut non fermé en fin de fichier', true, '<p class="a">t</p>', '', '<p title="x'),
+    c('attributs entre guillemets en série', true, '<p title="a > b" data-x=\'c\'>t</p>'),
+    c('valeurs d’attribut qui enchaînent les balises', true, '<p title="'),
+    c('balise non fermée en fin de fichier', true, '<p>t</p>', '', '<p a=b'),
+    c('déclarations <!DOCTYPE> et <?xml ?>', true, '<!DOCTYPE html><?xml version="1.0"?>t'),
+    c('déclarations <!x> et <?x>', true, '<!x><?x>t<!'),
+    c('« < » dans le texte', true, 'a < b <= c <1 '),
+    c('balises fermantes orphelines', true, '</x>', '<p>'),
+    c('mises en forme fermées', true, '<b>x</b><i>y</i>'),
+    c('mises en forme mal imbriquées (adoption)', true, '<a href=x><div>y</a></div>'),
+    c('XML : commentaires', false, '<!-- c -->x', '<r>'),
+    c('XML : CDATA', false, '<![CDATA[x]]>', '<r>'),
+    c('XML : balises préfixées auto-fermées', false, '<x:p a="1"/>', '<r>'),
+  ];
 }

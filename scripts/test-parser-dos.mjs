@@ -13,7 +13,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
-import { hostileSamples, legitSamples } from './parser-dos-samples.mjs';
+import { cmsHtml, guardConstructs, hostileSamples, legitSamples, wordHtml } from './parser-dos-samples.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const PORT = Number(process.env.PARSER_DOS_PORT) || 5910;
@@ -69,6 +69,31 @@ window.__dos = {
     const t0 = performance.now();
     const r = await m.extractMetadata({ name, data });
     return { ms: performance.now() - t0, ok: true, title: r.title };
+  },
+  async guard(c, sizes, mod) {
+    const g = await import(mod);
+    const res = [];
+    for (const size of sizes) {
+      const src = c.pre + c.unit.repeat(Math.ceil(size / c.unit.length)) + c.post;
+      let ms = Infinity, refused;
+      for (let k = 0; k < 3; k++) { const t0 = performance.now(); refused = g.sourceTooComplex(src, c.html); ms = Math.min(ms, performance.now() - t0); }
+      res.push({ size: src.length, ms, refused });
+    }
+    return res;
+  },
+  async overhead(src, guardMod, parseMod) {
+    const g = await import(guardMod), p = await import(parseMod);
+    let guard = Infinity, parse = Infinity, ok = true, chapters = 0;
+    for (let k = 0; k < 3; k++) { const t0 = performance.now(); ok = !g.sourceTooComplex(src, true) && ok; guard = Math.min(guard, performance.now() - t0); }
+    const data = new TextEncoder().encode(src).buffer;
+    for (let k = 0; k < 2; k++) {
+      const t0 = performance.now();
+      const r = await p.parseBook({ id: 'x', format: 'html', fileName: 'source.html', title: 'Livre', author: '', size: 0 }, data);
+      parse = Math.min(parse, performance.now() - t0);
+      chapters = r.chapters.length;
+      for (const u of r.urls) URL.revokeObjectURL(u);
+    }
+    return { guard, parse, ok, chapters };
   },
   async merge(n, noBase, mod) {
     const m = await import(mod);
@@ -132,6 +157,28 @@ try {
     const r = await call('book', [s.data.toString('base64'), s.format, '/' + MODULES.parse], 120000);
     const counts = Object.entries(s.expect).every(([k, v]) => r[k] === v);
     ok(r.ok && counts, `${s.name} (${(s.data.length / 1024).toFixed(0)} Ko)`, fmtR(r) + (counts ? '' : ` attendu ${JSON.stringify(s.expect)}`));
+  }
+  if (!BASE) {
+    // Garde de structure : temps linéaire en la taille de la source, pour chaque construction (3 tailles,
+    // ×4 à chaque fois : le temps ne doit pas être multiplié par plus de ~6 ; plancher de 3 ms contre le bruit).
+    console.log('Garde de structure : temps linéaire (1, 4 et 16 millions de caractères)');
+    const sizes = [1e6, 4e6, 16e6];
+    for (const c of guardConstructs()) {
+      const r = await call('guard', [c, sizes, '/src/features/reader/html/sourceGuard.ts'], 60000);
+      if (!Array.isArray(r)) {
+        ok(false, `garde linéaire : ${c.name}`, fmtR(r));
+        continue;
+      }
+      const t = r.map((x) => Math.max(3, x.ms));
+      const ratios = [t[1] / t[0], t[2] / t[1]];
+      ok(ratios.every((q) => q < 6) && r[2].ms < 2000, `garde linéaire : ${c.name}`, r.map((x) => `${(x.size / 1e6).toFixed(0)} M : ${x.ms.toFixed(0)} ms${x.refused ? ' (refusé)' : ''}`).join(', ') + ` — ×${ratios.map((q) => q.toFixed(1)).join(', ×')}`);
+    }
+    // Surcoût de la garde sur de gros documents légitimes riches en commentaires : moins de 10 % de l'ouverture.
+    console.log('Garde de structure : surcoût sur de gros documents à commentaires');
+    for (const [name, src] of [['HTML de CMS de 20 Mo (commentaire par section)', cmsHtml(20e6)], ['HTML exporté de Word de 5 Mo (mso)', wordHtml(5e6)]]) {
+      const r = await call('overhead', [src, '/src/features/reader/html/sourceGuard.ts', '/' + MODULES.parse], 120000);
+      ok(r.ok && r.guard < 0.1 * r.parse, name, r.parse ? `garde ${Math.round(r.guard)} ms pour ${Math.round(r.parse)} ms d'ouverture (${((100 * r.guard) / r.parse).toFixed(1)} %), ${r.chapters} ch.` : fmtR(r));
+    }
   }
   {
     // fusion ordinaire : 400 paragraphes, quelques retouches de chaque côté, rapide et sans perte

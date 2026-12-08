@@ -267,6 +267,18 @@ export function sourceTooComplex(src: string, html: boolean, opts: GuardOptions 
     return reopened > MAX_ELEMENTS;
   };
   const foreign = () => has('svg') || has('math');
+  // Prochaine occurrence connue de chaque fin de commentaire (-1 : plus aucune). Rechercher « --!> » jusqu'au
+  // bout du fichier à chaque « <!-- » (un document qui n'en a pas) rendait le balayage quadratique : un HTML
+  // de 20 Mo à un commentaire par section prenait 50 s. Une recherche n'est refaite qu'une fois la position
+  // mémorisée dépassée : les zones parcourues ne se recouvrent pas, le coût total reste linéaire.
+  const nextEnd = new Map<string, number>();
+  const findFrom = (pat: string, from: number) => {
+    const known = nextEnd.get(pat);
+    if (known !== undefined && (known < 0 || known >= from)) return known;
+    const at = src.indexOf(pat, from);
+    nextEnd.set(pat, at);
+    return at;
+  };
   let textFrom = 0;
   for (let i = src.indexOf('<'); i >= 0; i = src.indexOf('<', i + 1)) {
     if (src.startsWith('<!--', i)) {
@@ -275,8 +287,8 @@ export function sourceTooComplex(src: string, html: boolean, opts: GuardOptions 
       if (html && src[i + 4] === '>') end = i + 5;
       else if (html && src.startsWith('->', i + 4)) end = i + 6;
       else {
-        const a = src.indexOf('-->', i + 4);
-        const b = html ? src.indexOf('--!>', i + 4) : -1;
+        const a = findFrom('-->', i + 4);
+        const b = html ? findFrom('--!>', i + 4) : -1;
         end = a >= 0 && (b < 0 || a < b) ? a + 3 : b >= 0 ? b + 4 : -1;
       }
       // sans fin : tout le reste est un commentaire, pour l'analyseur aussi

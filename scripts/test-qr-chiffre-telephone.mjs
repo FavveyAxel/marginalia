@@ -1,7 +1,8 @@
 // Échanges par QR code chiffrés, vus du téléphone : les deux pages (electron/wifi-page.html,
-// electron/wifi-send.html) ouvertes dans Chromium en taille téléphone (390 × 844), sur une adresse
-// http qui n'est PAS un contexte sécurisé (nom « marginalia-test.lan » dirigé vers 127.0.0.1 : comme
-// http://192.168.x.y, crypto.subtle n'y existe pas). Vrai aller-retour à travers les pages : envoi
+// electron/wifi-send.html) ouvertes dans Chromium en taille téléphone (390 × 844), à l'adresse que
+// montre le QR code (http://192.168.1.24:port : IP littérale, seul en-tête Host que le serveur admet,
+// contre le « DNS rebinding ») : PAS un contexte sécurisé, crypto.subtle n'y existe pas. Le relais sert
+// de mandataire HTTP au contexte du navigateur : la requête arrive au serveur comme celle d'un téléphone. Vrai aller-retour à travers les pages : envoi
 // d'une photo, d'une grosse image (plusieurs blocs) et d'un texte ; téléchargement de deux PDF (le
 // second sur plusieurs blocs). Tout passe par un relais qui garde le trafic (rien en clair) et qui
 // sait l'altérer (bloc modifié en chemin : refusé des deux côtés). Lien sans fragment ou mauvaise
@@ -22,7 +23,7 @@ process.env.MARGINALIA_E2E = '1';
 process.env.MARGINALIA_E2E_LAN = '192.168.1.24';
 const require = createRequire(import.meta.url);
 const wifi = require(path.join(ROOT, 'electron/wifi.cjs'));
-const HOST = 'marginalia-test.lan';
+const HOST = process.env.MARGINALIA_E2E_LAN; // adresse « Wi-Fi » des liens (QR code)
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
 let failed = 0;
 let passed = 0;
@@ -53,17 +54,18 @@ const relayR = await captureProxy(() => rInfo.port);
 const relayS = await captureProxy(() => sInfo.port);
 const KR = keyOf(rInfo.urls[0].url);
 const KS = keyOf(sInfo.urls[0].url);
-const urlR = (frag) => `http://${HOST}:${relayR.port}${rInfo.path}${frag}`;
-const urlS = (frag) => `http://${HOST}:${relayS.port}${sInfo.path}${frag}`;
+const urlR = (frag) => `http://${HOST}:${rInfo.port}${rInfo.path}${frag}`;
+const urlS = (frag) => `http://${HOST}:${sInfo.port}${sInfo.path}${frag}`;
 
 const browser = await chromium.launch({
   executablePath: '/opt/pw-browsers/chromium',
   // Système de fichiers en UTF-8, comme sur un téléphone : sans cela (LANG vide dans le conteneur),
   // Chromium remplace tout nom accentué par « download », même avec Content-Disposition.
   env: { ...process.env, LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' },
-  args: ['--no-sandbox', '--no-proxy-server', `--host-resolver-rules=MAP ${HOST} 127.0.0.1`],
+  args: ['--no-sandbox'],
 });
-const phone = () => browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, userAgent: IPHONE, acceptDownloads: true, locale: 'fr-FR' });
+// Tout le trafic du « téléphone » passe par le relais (mandataire HTTP), qui le garde et sait l'altérer.
+const phone = (relay) => browser.newContext({ proxy: { server: `http://127.0.0.1:${relay.port}` }, viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, userAgent: IPHONE, acceptDownloads: true, locale: 'fr-FR' });
 const errors = [];
 /** Page neuve ; garde les requêtes qu'elle fait (pour vérifier que rien ne part sans clé). */
 async function open(ctx, url) {
@@ -79,7 +81,7 @@ async function open(ctx, url) {
 try {
   // ── Contexte non sécurisé : la règle qui impose une bibliothèque embarquée ──
   {
-    const ctx = await phone();
+    const ctx = await phone(relayR);
     const { page } = await open(ctx, urlR(`#k=${Buffer.from(KR).toString('base64url')}`));
     const env = await page.evaluate(() => ({ secure: window.isSecureContext, subtle: typeof (window.crypto && window.crypto.subtle), grv: typeof window.crypto.getRandomValues, nacl: typeof window.nacl, mg: typeof window.mgCrypt }));
     ok(env.secure === false && env.subtle === 'undefined' && env.grv === 'function', 'adresse http locale : pas un contexte sécurisé, crypto.subtle absent, getRandomValues présent', env);
@@ -94,7 +96,7 @@ try {
     ['envoi, sans fragment', '', urlS, '07-envoi-sans-cle.png'],
     ['envoi, mauvaise clé', `#k=${Buffer.from(nacl.randomBytes(32)).toString('base64url')}`, urlS, null],
   ]) {
-    const ctx = await phone();
+    const ctx = await phone(url === urlR ? relayR : relayS);
     const { page, reqs } = await open(ctx, url(frag));
     await page.waitForTimeout(800);
     const msg = await page.locator('#nokey').innerText().catch(() => '');
@@ -111,7 +113,7 @@ try {
   }
 
   // ── Réception : vrai envoi depuis la page ──
-  const ctx = await phone();
+  const ctx = await phone(relayR);
   const { page, reqs } = await open(ctx, urlR(`#k=${Buffer.from(KR).toString('base64url')}`));
   await page.waitForTimeout(300);
   ok(!(await page.locator('#nokey').isVisible()) && (await page.locator('#computer').innerText()) === os.hostname().replace(/\.local$/i, '').slice(0, 60), 'bonne clé : nom de l’ordinateur déchiffré et affiché');
@@ -168,7 +170,7 @@ try {
   await ctx.close();
 
   // ── Envoi au téléphone : téléchargement réel par la page ──
-  const ctx2 = await phone();
+  const ctx2 = await phone(relayS);
   const s = await open(ctx2, urlS(`#k=${Buffer.from(KS).toString('base64url')}`));
   await s.page.waitForSelector('#files li', { timeout: 10000 });
   const items = await s.page.$$eval('#files li strong', (xs) => xs.map((x) => x.textContent));
@@ -189,7 +191,7 @@ try {
   ok(!s.reqs.some((r) => /Explication|Annexes|Descartes/.test(r)), 'aucune requête ne porte un nom de document', s.reqs);
   await shot(s.page, '08-envoi-telecharge.png');
   // Document altéré en chemin : la page refuse de l'enregistrer.
-  const ctx3 = await phone();
+  const ctx3 = await phone(relayS);
   const s3 = await open(ctx3, urlS(`#k=${Buffer.from(KS).toString('base64url')}`));
   await s3.page.waitForSelector('#files li');
   let flippedDown = false;

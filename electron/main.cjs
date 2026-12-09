@@ -2700,8 +2700,7 @@ function reportBlocked(blocked) {
     const many = ids.length > 1;
     if (common)
       notify(
-        `${many ? 'Les fichiers de documents restent chiffrés' : 'Le fichier d’un document reste chiffré'}{éléments}${exitWhy(c, ws || null)}. ` +
-          `Seul ${many ? 'leur fichier est' : 'son fichier est'} protégé : ${many ? 'ces documents figurent' : 'ce document figure'} dans la base commune (titre, notes, liens).`,
+        `${many ? 'Ces documents sont' : 'Ce document est'} dans la base commune (titre, notes, liens, lisibles sans mot de passe){éléments}, mais ${many ? 'leurs fichiers restent chiffrés' : 'son fichier reste chiffré'}${exitWhy(c, ws || null)}.`,
         'error',
         ids,
       );

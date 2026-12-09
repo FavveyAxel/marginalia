@@ -1,5 +1,5 @@
 // Modèle dérivé des espaces : arborescence, résolution des éléments, déplacements, cascades.
-import { noteRemoval, noteShare } from '../../lib/spaceExits';
+import { noteEntry, noteRemoval, noteShare } from '../../lib/spaceExits';
 import { useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore, type State } from '../../lib/store';
@@ -388,11 +388,14 @@ export function moveItems(ids: string[], workspaceId: string, groupId: string | 
       for (const id of other) {
         const it = next.find((x) => x.id === id)!;
         // Gestes de sortie (voir src/lib/spaceExits.ts) : retiré de son espace, rangé dans l'autre.
-        noteRemoval(st.workspaces, it.workspaceId, it.refId);
-        noteShare(st.workspaces, workspaceId, it.refId);
+        noteRemoval(st.workspaces, it.workspaceId, it.id, it.kind, it.refId);
+        noteShare(st.workspaces, workspaceId, it.kind, it.refId);
         const dup = next.find((x) => x.workspaceId === workspaceId && x.kind === it.kind && x.refId === it.refId);
         if (dup) drop.add(id);
-        else patch.set(id, { workspaceId, groupId, order: order++ });
+        else {
+          patch.set(id, { workspaceId, groupId, order: order++ });
+          noteEntry(st.workspaces, workspaceId, id);
+        }
       }
       next = next.filter((x) => !drop.has(x.id)).map((x) => (patch.has(x.id) ? { ...x, ...patch.get(x.id)! } : x));
       return {

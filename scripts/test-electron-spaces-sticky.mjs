@@ -15,6 +15,17 @@
 //   9. (personne honnête, sans falsification) étiquette un extrait commun existant d'un concept que P
 //      contient : le nom du concept ne va pas dans db.json (journal compris), et aucun avertissement de
 //      modification aux ouvertures suivantes.
+//   10–13. un geste sur un enregistrement forgé : fiche portant l'identifiant d'Alpha rangée (10),
+//      rangement de P en double (11) ou d'une autre nature (12) retiré, retrait d'Alpha puis « Annuler »
+//      (13) : Alpha reste scellé, son titre hors de db.json ; les rangements forgés de P ne sont pas repris.
+//   14–18. livre de P : entrée « carte » forgée dans P (14) ; sans falsification, entrée « carte » du livre
+//      retirée par l'interface alors qu'une fiche commune cite le livre (15), livre retiré puis « Annuler »
+//      (16), témoin (17) ; fiche forgée portant l'identifiant du livre, déplacée par l'interface (18) :
+//      ni titre, ni extrait, ni note dans db.json.
+//   19. carte commune qui recopie le nom d'un concept et le titre d'un écrit de P : chiffrée avec P (dit),
+//      elle le reste après la suppression de l'écrit et du concept ; rangée par la personne dans un espace
+//      ordinaire, elle redevient commune (dit).
+//   20. partage d'un élément qu'un autre espace chiffré verrouillé range : gardé, et c'est dit.
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-sticky.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -469,7 +480,7 @@ try {
     await H.idle();
     if (corrupt) {
       const told = await H.said(/« Autre » est illisible/);
-      ok(!!told && /reste chiffré même retiré/.test(told), `${tag} : dit à l’ouverture de P (capsule de Q illisible, ce que P contient y reste)`, told);
+      ok(!!told && /reste chiffré, même retiré de l’espace ou rangé dans un espace ordinaire/.test(told), `${tag} : dit à l’ouverture de P (capsule de Q illisible, ce que P contient y reste)`, told);
     }
     await H.leave(P, A);
     await settle(H);
@@ -529,6 +540,275 @@ try {
       ok(!said.some((m) => TAMPER.test(m)), `${tag} : ${round} ouverture, aucun avertissement de modification (geste de la personne)`, said);
       ok(still, `${tag} : ${round} ouverture, l’étiquette est toujours là`);
     }
+  }
+
+  // ── 10–13. Geste sur un enregistrement forgé (Alpha, écrit que P contient ; rangement ordinaire forgé) ──
+  for (const [n, mode] of [
+    [10, 'collide'],
+    [11, 'dup'],
+    [12, 'broken'],
+    [13, 'undo'],
+  ]) {
+    if (!want(n)) continue;
+    const tag = `${n}. ${mode}`;
+    const H = profile('g' + mode);
+    await H.launch();
+    const s = await H.seed(['Alpha', 'Beta']);
+    const P = s.ws;
+    const A = s.ids.Alpha;
+    await H.st(({ id, t }) => window.__store.getState().patch('drafts', id, { title: t }), { id: A, t: A_TITLE });
+    await H.flush();
+    await H.encrypt(P);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    const O2 = await H.st(() => window.__store.getState().createWorkspace('Ordinaire2').id);
+    await H.flush();
+    await H.quit();
+    const fA = path.join(H.LIB, A, 'document.docx');
+    const d = H.db();
+    const now = Date.now();
+    d.wsItems.push({ id: 'wsEvilO', workspaceId: O, groupId: null, kind: 'draft', refId: A, order: 0, addedAt: now });
+    if (mode === 'dup') d.wsItems.push({ id: 'wsEvilP', workspaceId: P, groupId: null, kind: 'draft', refId: A, order: 9, addedAt: now });
+    if (mode === 'broken') d.wsItems.push({ id: 'wsEvilP', workspaceId: P, groupId: null, kind: 'study', refId: A, order: 9, addedAt: now });
+    if (mode === 'collide') d.studies = [...(d.studies || []), { id: A, bookId: 'nobook', title: 'Fiche à ranger', probleme: '', these: '', enjeu: '', movements: [], createdAt: now, updatedAt: now }];
+    fs.writeFileSync(H.DB, JSON.stringify(d));
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    if (mode === 'dup' || mode === 'broken') {
+      const told = await H.said(/ne confirme pas : il n’est pas repris/);
+      const shown = await H.st(() => window.__store.getState().wsItems.some((i) => i.id === 'wsEvilP'));
+      ok(!!told && !shown, `${tag} : rangement de P absent de la capsule : pas repris, la personne est prévenue`, told);
+      await H.st(() => window.__store.getState().removeFromWorkspace('wsEvilP'));
+    }
+    if (mode === 'undo') {
+      await H.leave(P, A);
+      await wait(300);
+      await H.st(() => window.__store.getState().undo());
+    }
+    if (mode === 'collide') await H.st(({ O2, A }) => window.__store.getState().addToWorkspace(O2, null, 'study', A), { O2, A });
+    await settle(H);
+    await wait(1500);
+    await H.idle();
+    const back = await H.st(({ P, A }) => window.__store.getState().wsItems.some((i) => i.workspaceId === P && i.kind === 'draft' && i.refId === A), { P, A });
+    await H.quit();
+    ok(H.fmt(fA) === 'v2' && !inDb(H, A_TITLE), `${tag} : Alpha scellé, titre absent de db.json`, H.fmt(fA));
+    ok(back && (await holds(H, P, A)), `${tag} : Alpha toujours dans P (rangement et capsule)`);
+    if (mode === 'dup' || mode === 'broken') ok(!H.db().wsItems.some((i) => i.id === 'wsEvilP'), `${tag} : la base commune est réécrite sans le rangement forgé`);
+  }
+
+  // ── 14–18. Livre que P contient (extrait, note) : entrée « carte », retrait annulé, fiche forgée ──
+  const bookCase = async (mode) => {
+    const H = profile('b' + mode);
+    await H.launch();
+    const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+    const B = await importBook(H, P, 'discours.epub');
+    await H.st(({ B }) => {
+      const s = window.__store.getState();
+      s.patch('books', B, { title: 'BOOKSECRET titre' });
+      s.addHighlight({ bookId: B, text: 'EXTRAITSECRET 77', note: 'NOTESECRETE 77', color: 'yellow', cfi: '', chapterHref: '' });
+    }, { B });
+    await H.flush();
+    await H.encrypt(P);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    const O2 = await H.st(() => window.__store.getState().createWorkspace('Ordinaire2').id);
+    await H.flush();
+    await H.quit();
+    return { H, P, B, O, O2 };
+  };
+  const SECRETS = ['BOOKSECRET', 'EXTRAITSECRET', 'NOTESECRETE'];
+  const leakedB = (H) => SECRETS.filter((x) => inDb(H, x));
+  // Relation honnête (P ouvert) : carte du livre rangée dans P, fiche commune sur le livre rangée dans O.
+  const honestSetup = async ({ H, P, B, O }) => {
+    await H.launch();
+    await H.unlockUi(P);
+    await H.idle();
+    const now = Date.now();
+    await H.st(({ P, O, B, now }) => {
+      const s = window.__store.getState();
+      s.addToWorkspace(P, null, 'map', B);
+      s.insert('studies', { id: 'sthonest', bookId: B, title: 'Ma fiche commune', probleme: '', these: '', enjeu: '', movements: [], createdAt: now, updatedAt: now });
+      window.__store.getState().addToWorkspace(O, null, 'study', 'sthonest');
+    }, { P, O, B, now });
+    await settle(H);
+    await H.quit();
+  };
+  for (const [n, mode] of [
+    [14, 'mapentry'],
+    [15, 'honestmap'],
+    [16, 'honestundo'],
+    [17, 'honestctl'],
+    [18, 'honestcollide'],
+  ]) {
+    if (!want(n)) continue;
+    const tag = `${n}. ${mode}`;
+    const c = await bookCase(mode);
+    const { H, P, B, O } = c;
+    const now = Date.now();
+    if (mode === 'mapentry') {
+      const evil = H.db();
+      evil.studies = evil.studies || [];
+      evil.studies.push({ id: 'stforged1', bookId: B, title: 'Fiche', probleme: '', these: '', enjeu: '', movements: [], createdAt: now, updatedAt: now });
+      evil.wsItems.push({ id: 'wsforgedO', workspaceId: O, groupId: null, kind: 'study', refId: 'stforged1', order: 0, addedAt: now });
+      evil.wsItems.push({ id: 'wsforgedP', workspaceId: P, groupId: null, kind: 'map', refId: B, order: 5, addedAt: now });
+      fs.writeFileSync(H.DB, JSON.stringify(evil));
+    } else {
+      await honestSetup(c);
+      ok(!leakedB(H).length, `${tag} : relation honnête faite, rien dans db.json`, leakedB(H));
+      if (mode === 'honestcollide') {
+        const evil = H.db();
+        evil.studies.push({ id: B, bookId: 'nobook', title: 'Fiche à classer', probleme: '', these: '', enjeu: '', movements: [], createdAt: now, updatedAt: now });
+        evil.wsItems.push({ id: 'wsforgedO', workspaceId: O, groupId: null, kind: 'study', refId: B, order: 3, addedAt: now });
+        fs.writeFileSync(H.DB, JSON.stringify(evil));
+      }
+    }
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    const mapItem = await H.st(({ P, B }) => window.__store.getState().wsItems.find((i) => i.workspaceId === P && i.kind === 'map' && i.refId === B)?.id ?? null, { P, B });
+    if (mode === 'mapentry') {
+      ok(!mapItem, `${tag} : entrée « carte » forgée dans P : pas reprise`);
+    } else if (mode === 'honestmap') {
+      // Par l'interface : clic droit sur la carte « Carte » dans P, « Retirer de l’espace ».
+      ok(!!mapItem, `${tag} : l’entrée « carte » du livre est dans P`);
+      await H.st((P) => window.__store.getState().navigate({ name: 'workspace', workspaceId: P, groupId: null }), P);
+      await H.page.waitForSelector(`[data-sel-id="${mapItem}"]`, { timeout: 15000 });
+      await H.page.click(`[data-sel-id="${mapItem}"]`, { button: 'right' });
+      await H.page.getByRole('menuitem', { name: 'Retirer de l’espace' }).click();
+    } else if (mode === 'honestundo') {
+      await H.st(({ P, B }) => {
+        const s = window.__store.getState();
+        const it = s.wsItems.find((i) => i.workspaceId === P && i.kind === 'book' && i.refId === B);
+        s.removeFromWorkspace(it.id);
+      }, { P, B });
+      await wait(300);
+      await H.st(() => window.__store.getState().undo());
+    } else if (mode === 'honestcollide') {
+      // Par l'interface : la « fiche » forgée de O, clic droit, « Déplacer vers… » un autre espace ordinaire.
+      await H.st((O) => window.__store.getState().navigate({ name: 'workspace', workspaceId: O, groupId: null }), O);
+      await H.page.waitForSelector('[data-sel-id="wsforgedO"]', { timeout: 15000 });
+      await H.page.click('[data-sel-id="wsforgedO"]', { button: 'right' });
+      await H.page.getByRole('menuitem', { name: 'Déplacer vers…' }).click();
+      await H.page.waitForSelector('.ws-move-list');
+      await H.page.locator('.ws-move-row.ws-move-space', { hasText: 'Ordinaire2' }).click();
+    }
+    await settle(H);
+    await wait(1500);
+    await H.idle();
+    const said = await saidAll(H);
+    const inP = await H.st(({ P, B }) => window.__store.getState().wsItems.some((i) => i.workspaceId === P && i.kind === 'book' && i.refId === B), { P, B });
+    const moved = mode === 'honestcollide' ? await H.st((O2) => window.__store.getState().wsItems.some((i) => i.id === 'wsforgedO' && i.workspaceId === O2), c.O2) : true;
+    await H.quit();
+    ok(!leakedB(H).length, `${tag} : ni le titre du livre, ni l’extrait, ni la note dans db.json`, leakedB(H));
+    ok(allSealed(H, B), `${tag} : fichiers du livre scellés`, H_TREE(H, B));
+    ok(inP && (await holds(H, P, B)), `${tag} : le livre reste dans P`);
+    ok(!said.some((m) => /dans la base commune \(titre/.test(m)), `${tag} : aucun avis « dans la base commune »`, said);
+    if (mode === 'honestcollide') ok(moved, `${tag} : la fiche forgée a bien été déplacée par la personne (geste fait)`);
+    if (mode === 'honestmap') ok(H.db().studies.some((x) => x.id === 'sthonest'), `${tag} : la fiche commune reste commune`);
+  }
+
+  // ── 19. Carte commune qui recopie le texte d'un concept et d'un écrit que P contient, puis supprimés ──
+  if (want(19)) {
+    const tag = '19. carte absorbée';
+    const H = profile('absorb');
+    await H.launch();
+    const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    const B = await importBook(H, P, 'discours.epub');
+    await H.st((P) => window.__store.getState().navigate({ name: 'workspace', workspaceId: P, groupId: null }), P);
+    await wait(300);
+    await H.st(async () => window.__store.getState().importFiles([{ name: 'Journal.md', data: new TextEncoder().encode('# Journal\n\nDRAFTBODY texte.\n').buffer }]));
+    await wait(1000);
+    const ids = await H.st(({ B, P }) => {
+      const s = window.__store.getState();
+      const D = s.drafts[0].id;
+      s.patch('drafts', D, { title: 'DRAFTSECRET journal' });
+      if (!s.wsItems.some((i) => i.workspaceId === P && i.refId === D)) s.addToWorkspace(P, null, 'draft', D);
+      const K = s.addConcept('KSECRET liberté');
+      s.addHighlight({ bookId: B, text: 'extrait', note: '', color: 'yellow', cfi: '', chapterHref: '' });
+      const st = window.__store.getState();
+      st.updateHighlight(st.highlights.find((h) => h.bookId === B).id, { conceptIds: [K.id] });
+      return { K: K.id, D };
+    }, { B, P });
+    await H.flush();
+    await H.encrypt(P);
+    await H.quit();
+    const SEC = ['KSECRET', 'DRAFTSECRET'];
+    const leaked = () => SEC.filter((x) => inDb(H, x));
+    ok(!leaked().length, `${tag} : concept et écrit dans P`);
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    const now = Date.now();
+    await H.st(({ O, K, D, now }) => {
+      const st = window.__store.getState();
+      const k = st.concepts.find((c) => c.id === K);
+      const d = st.drafts.find((x) => x.id === D);
+      window.__store.setState((s) => ({ maps: { ...s.maps, mapHonest: { id: 'mapHonest', kind: 'board', title: 'Tableau commun', bookId: '', bookIds: [], nodes: [{ id: 'n1', highlightId: null, text: k.name, x: 0, y: 0, conceptId: K }, { id: 'n2', highlightId: null, text: 'idée commune', x: 200, y: 0 }, { id: 'n3', highlightId: null, text: d.title, x: 0, y: 200, doc: { kind: 'draft', id: D } }], edges: [], createdAt: now, updatedAt: now } } }));
+      window.__store.getState().addToWorkspace(O, null, 'map', 'mapHonest');
+    }, { O, K: ids.K, D: ids.D, now });
+    await settle(H);
+    const told = await H.said(/recopie du texte de « Privé »/);
+    ok(!!told && /Tableau commun/.test(told), `${tag} : la personne est prévenue (carte chiffrée avec l’espace)`, told);
+    ok(!leaked().length && !H.db().maps.mapHonest, `${tag} : carte absorbée, rien dans db.json`);
+    await H.st(({ D }) => window.__store.getState().trashDelete('draft', D), { D: ids.D });
+    await settle(H);
+    await H.st(({ K }) => window.__store.getState().trashDelete('concept', K), { K: ids.K });
+    await settle(H);
+    await wait(1000);
+    ok(!leaked().length && !H.db().maps.mapHonest, `${tag} : écrit puis concept mis à la corbeille : la carte (texte recopié) reste chiffrée, rien dans db.json`, leaked());
+    await H.quit();
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé de nouveau`);
+    await H.idle();
+    // Geste sur la carte elle-même : rangée dans un autre espace ordinaire, elle redevient commune (dit).
+    const O2 = await H.st(() => window.__store.getState().createWorkspace('Ordinaire2').id);
+    await H.st((O2) => window.__store.getState().addToWorkspace(O2, null, 'map', 'mapHonest'), O2);
+    await settle(H);
+    const out = await H.said(/redevenue commune/);
+    await H.quit();
+    ok(!!out && !!H.db().maps.mapHonest && leaked().length > 0, `${tag} : rangée par la personne dans un espace ordinaire : commune, avec son texte, et c’est dit`, out);
+  }
+
+  // ── 20. Partage d'un élément qu'un autre espace chiffré, verrouillé, range aussi : dit ──
+  if (want(20)) {
+    const tag = '20. partage épinglé';
+    const H = profile('pinshare');
+    await H.launch();
+    const s = await H.seed(['Alpha', 'Beta']);
+    const P = s.ws;
+    const A = s.ids.Alpha;
+    await H.encrypt(P);
+    const Q = await H.st(() => window.__store.getState().createWorkspace('Autre').id);
+    await H.flush();
+    await H.encrypt(Q, false);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    await H.flush();
+    await H.quit();
+    await H.launch();
+    await H.unlockUi(P);
+    await H.idle();
+    await H.unlockUi(Q);
+    await H.idle();
+    await H.addTo(Q, A);
+    await settle(H);
+    await H.st(({ id, t }) => window.__store.getState().patch('drafts', id, { title: t }), { id: A, t: A_TITLE });
+    await settle(H);
+    await H.quit();
+    const fA = path.join(H.LIB, A, 'document.docx');
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(P), `${tag} : P seul déverrouillé`);
+    await H.idle();
+    await H.addTo(O, A);
+    await settle(H);
+    const said = await H.said(/n’est pas devenu commun/);
+    await H.quit();
+    ok(!!said && /Autre/.test(said), `${tag} : la personne sait qu’Alpha n’est pas devenu commun (Q verrouillé le range)`, said);
+    ok(H.fmt(fA) === 'v2' && !inDb(H, A_TITLE), `${tag} : Alpha scellé, titre absent de db.json`);
   }
 } catch (e) {
   console.log('ÉCHEC exception — ' + (e && e.stack ? e.stack : e));

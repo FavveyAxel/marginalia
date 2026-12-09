@@ -27,12 +27,14 @@
 //      tant qu'il l'est (il deviendrait illisible), le message le nomme ; issue : remis dans P puis retiré.
 //  10. Ancienne capsule de P (qui cite Alpha) remise, Alpha passé depuis à Q (verrouillé), retiré des
 //      propriétaires ; repère remis avec elle (rien ne se voit) ou supprimé (avertissement) ; seul P
-//      ouvert, puis retrait du chiffrement de P ou sortie d'Alpha : Alpha reste scellé par Q.
+//      ouvert, puis retrait du chiffrement de P (refusé : Q cite Alpha) ou sortie d'Alpha : Alpha reste
+//      scellé par Q.
 //  11. Ancien fichier MGLSPC1 d'Alpha (Q, verrouillé) glissé dans le dossier de Beta (P) : ni lu, ni
 //      converti, ni transféré ; sortie de Beta ou retrait du chiffrement de P : rien d'Alpha en clair.
 //  12. Sortie notée dans la capsule de P puis arrêt ; Alpha mis dans Q (P verrouillé) ; le chiffré de P
 //      remis, Alpha retiré des propriétaires et noté : P ouvert, la note ne vaut pas (Q cite Alpha).
-//  13. Alpha dans P et dans Q, Q verrouillé, retrait du chiffrement de P : Alpha transféré à Q.
+//  13. Alpha dans P et dans Q, Q verrouillé, retrait du chiffrement de P : refusé (rien ne change, le
+//      message nomme Alpha et Q) ; Alpha retiré de P, Q ouvert : il passe à Q ; le retrait est accepté.
 //  14. Passage de P à Q interrompu, entrée de P retirée du repère : pas terminé tant que P n'a pas été
 //      ouvert (avertissement), terminé ensuite.
 //  15. Sortie décidée, fichier illisible juste après, relance : la note prise à la décision suffit.
@@ -779,8 +781,11 @@ try {
       ok(await H.unlockUi(P), `${tag} : P seul déverrouillé`);
       await H.idle();
       if (v.anchor === 'supprimé') ok(!!(await H.said(/repère de version est absent/)), `${tag} : la personne est prévenue (repère absent), avant tout effet`);
-      if (v.act === 'retrait') await dropUi(H, P);
-      else {
+      let said10 = null;
+      if (v.act === 'retrait') {
+        await dropUi(H, P);
+        said10 = await H.said(/n’a pas été retiré/);
+      } else {
         await H.leave(P, A);
         await H.flush();
         await H.flush();
@@ -789,7 +794,9 @@ try {
       ok(H.fmt(fA) !== 'clair' && (await sealer(H, fA, [P, Q])) === Q, `${tag} : Alpha jamais en clair, toujours scellé par Q`, H.fmt(fA));
       await H.quit();
       ok(await citedBy(H, Q, A), `${tag} : la capsule de Q cite toujours Alpha`);
-      if (v.act === 'retrait') ok(!(H.db().sealedSpaces || {})[P] && H.db().spaceOwners[A] === Q, `${tag} : P n’est plus chiffré ; Alpha reste à Q`, { owner: H.db().spaceOwners[A], P, Q, sealedP: !!(H.db().sealedSpaces || {})[P] });
+      // Ancienne capsule de P et capsule de Q citent toutes deux Alpha : le retrait du chiffrement de P est
+      // refusé (rien ne change), le message nomme Q.
+      if (v.act === 'retrait') ok(!!(H.db().sealedSpaces || {})[P] && !!said10 && /Autre/.test(said10) && !fs.readFileSync(H.DB, 'utf8').includes('SECRET-DANS-Q'), `${tag} : retrait du chiffrement de P refusé (Q cite Alpha) ; P reste chiffré, rien dans la base commune`, said10);
       await H.launch();
       ok(await H.unlockUi(Q), `${tag} : Q déverrouillé`);
       await H.idle();
@@ -915,10 +922,29 @@ try {
     await H.launch();
     ok(await H.unlockUi(P), '13. P seul déverrouillé (Q verrouillé)');
     await H.idle();
+    await H.capture();
     await dropUi(H, P);
-    ok(H.fmt(fA) !== 'clair' && (await sealer(H, fA, [P, Q])) === Q, '13. retrait du chiffrement de P : Alpha, que Q cite, est transféré à Q (scellé), pas rendu lisible', H.fmt(fA));
+    const said13 = await H.said(/n’a pas été retiré/);
+    ok(!!said13 && /Autre/.test(said13) && /Alpha/.test(said13) && /Rien n’a changé/.test(said13), '13. retrait du chiffrement de P refusé : le message nomme Alpha et Q', said13);
+    ok(!!H.db().sealedSpaces[P] && (await sealer(H, fA, [P, Q])) === P && !JSON.stringify(H.db().drafts).includes(A), '13. rien n’a changé : P chiffré, Alpha scellé par P, absent des écrits communs', H.fmt(fA));
     await H.quit();
-    ok(!(H.db().sealedSpaces || {})[P] && H.db().spaceOwners[A] === Q, '13. P n’est plus chiffré ; Alpha est à Q', { owner: H.db().spaceOwners[A] });
+    await H.launch();
+    ok(await H.unlockUi(P), '13. P déverrouillé');
+    await H.idle();
+    ok(await H.unlockUi(Q), '13. Q déverrouillé');
+    await H.idle();
+    await H.leave(P, A);
+    await H.flush();
+    await H.flush();
+    await H.idle();
+    await H.quit();
+    ok((await sealer(H, fA, [P, Q])) === Q, '13. Alpha retiré de P, Q ouvert : passé à Q (scellé)', H.fmt(fA));
+    await H.launch();
+    ok(await H.unlockUi(P), '13. P déverrouillé (Q verrouillé)');
+    await H.idle();
+    await dropUi(H, P);
+    await H.quit();
+    ok(!(H.db().sealedSpaces || {})[P] && H.db().spaceOwners[A] === Q && (await sealer(H, fA, [P, Q])) === Q, '13. retrait du chiffrement de P accepté ; Alpha reste à Q', { owner: H.db().spaceOwners[A] });
     await H.launch();
     ok(await H.unlockUi(Q), '13. Q déverrouillé');
     await H.idle();

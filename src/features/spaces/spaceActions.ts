@@ -55,7 +55,7 @@ export async function unlockSpace(wsId: string, secret: string | null): Promise<
         return { ok: false, error: 'Le contenu de cet espace est illisible.' };
       }
     }
-    spaceOpened(wsId, capsule);
+    spaceOpened(wsId, capsule, r.alsoIn);
     return { ok: true };
   } catch (e) {
     return fail(e);

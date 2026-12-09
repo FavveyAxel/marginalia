@@ -492,10 +492,10 @@ export interface SpacesApi {
   /** Choisit le mot de passe commun ; la clé de secours n'est rendue que cette fois. */
   setup(password: string): Promise<{ ok: true; recoveryKey: string } | { ok: false; error: string }>;
   /** Mot de passe ou clé de secours ; rend le contenu de l'espace (capsule JSON), null s'il est encore vide. */
-  unlock(wsId: string, secret: string): Promise<{ ok: true; capsule: string | null } | { ok: false; error: string; waitMs?: number }>;
-  unlockTouchId(wsId: string): Promise<{ ok: true; capsule: string | null } | { ok: false; error: string }>;
+  unlock(wsId: string, secret: string): Promise<{ ok: true; capsule: string | null; alsoIn?: Record<string, string[]> } | { ok: false; error: string; waitMs?: number }>;
+  unlockTouchId(wsId: string): Promise<{ ok: true; capsule: string | null; alsoIn?: Record<string, string[]> } | { ok: false; error: string }>;
   /** Rendu neuf : contenu d'un espace resté déverrouillé pendant le verrouillage d'un autre. */
-  reopen?(wsId: string): Promise<{ ok: true; capsule: string | null } | { ok: false; error: string }>;
+  reopen?(wsId: string): Promise<{ ok: true; capsule: string | null; alsoIn?: Record<string, string[]> } | { ok: false; error: string }>;
   /**
    * Verrouille ; le rendu est ensuite remplacé par un processus neuf (sa mémoire, qui a tenu le contenu,
    * disparaît), qui reprend à `route`.

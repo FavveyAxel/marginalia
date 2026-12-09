@@ -141,9 +141,30 @@ function cleanReleased(r) {
 }
 
 /**
+ * Ce que cite la capsule (« c »), pour la règle de sortie des fichiers : { h : éléments à fichiers qu'elle
+ * contient, r : rangés dans l'espace, s : rangés mais partagés dans un espace ordinaire (liste « shared »
+ * de l'interface ; absente des capsules d'avant cette liste) }. Calculé au scellement depuis le contenu ;
+ * le processus des secrets le lit sans analyser le contenu d'une capsule verrouillée. Identifiants
+ * seulement. Les versions précédentes ignorent ce champ.
+ */
+function cleanCites(c) {
+  if (!c || typeof c !== 'object' || Array.isArray(c)) return null;
+  const list = (x) => (Array.isArray(x) ? [...new Set(x.filter(isSpaceId))].sort() : null);
+  const h = list(c.h);
+  const r = list(c.r);
+  if (!h || !r) return null;
+  const s = list(c.s);
+  return s ? { h, r, s } : { h, r };
+}
+/** « c » d'une capsule (objet JSON de l'interface) : voir cleanCites. */
+function capsuleCitesOf(capsule) {
+  const c = capsule && typeof capsule === 'object' ? capsule : {};
+  return cleanCites({ h: [...capsuleFileOwners(c)], r: [...capsuleRanged(c)], s: Array.isArray(c.shared) ? c.shared : undefined });
+}
+/**
  * `json` : texte ou octets UTF-8 de l'interface (un objet JSON). `opts.gen` : génération (entier ≥ 0),
- * `opts.flags` : drapeaux (FILES_V2), `opts.released` : sorties de l'espace (voir cleanReleased), ajoutés
- * en fin d'objet avant le scellement.
+ * `opts.flags` : drapeaux (FILES_V2), `opts.released` : sorties de l'espace (voir cleanReleased),
+ * `opts.cites` : voir cleanCites ; ajoutés en fin d'objet avant le scellement.
  */
 function sealCapsule(sk, wsId, json, opts = {}) {
   const gen = opts.gen === undefined ? 0 : opts.gen;
@@ -159,7 +180,9 @@ function sealCapsule(sk, wsId, json, opts = {}) {
   const empty = bytes[start] === 0x7b; // « {} »
   const rel = cleanReleased(opts.released);
   const relText = Object.keys(rel).length ? `,"r":${JSON.stringify(rel)}` : '';
-  const meta = Buffer.from(`${empty ? '' : ','}"__mgl":{"g":${gen},"f":${flags}${relText}}}`, 'utf8');
+  const cites = cleanCites(opts.cites);
+  const citesText = cites ? `,"c":${JSON.stringify(cites)}` : '';
+  const meta = Buffer.from(`${empty ? '' : ','}"__mgl":{"g":${gen},"f":${flags}${relText}${citesText}}}`, 'utf8');
   const full = Buffer.concat([bytes.subarray(0, end - 1), meta]);
   const packed = zlib.deflateRawSync(full, { level: 6 });
   try {
@@ -196,16 +219,16 @@ function openCapsuleInfo(sk, wsId, b64) {
       const o = JSON.parse('{' + full.subarray(at).toString('utf8'));
       const x = o && o.__mgl;
       const keys = x && typeof x === 'object' ? Object.keys(x) : [];
-      if (x && keys.length <= 3 && keys.every((k) => k === 'g' || k === 'f' || k === 'r') && isGen(x.g) && Number.isInteger(x.f) && x.f >= 0 && x.f <= 255) m = x;
+      if (x && keys.length <= 4 && keys.every((k) => k === 'g' || k === 'f' || k === 'r' || k === 'c') && isGen(x.g) && Number.isInteger(x.f) && x.f >= 0 && x.f <= 255) m = x;
     } catch {
       m = null;
     }
   }
-  if (!m) return { bytes: full, gen: 0, flags: 0, released: {}, legacy: true };
+  if (!m) return { bytes: full, gen: 0, flags: 0, released: {}, cites: null, legacy: true };
   const comma = full[at - 1] === 0x2c;
   const bytes = Buffer.concat([full.subarray(0, comma ? at - 1 : at), Buffer.from('}')]);
   full.fill(0);
-  return { bytes, gen: m.g, flags: m.f, released: cleanReleased(m.r), legacy: false };
+  return { bytes, gen: m.g, flags: m.f, released: cleanReleased(m.r), cites: cleanCites(m.c), legacy: false };
 }
 /** Capsule ouverte, en octets UTF-8 (effaçables, contrairement à une chaîne). */
 function openCapsuleBytes(sk, wsId, b64) {
@@ -292,4 +315,4 @@ function capsuleIds(capsule) {
 }
 
 const isLegacyFile = (buf) => hasMagic(buf, MAGIC);
-module.exports = { cleanReleased, MAGIC, MAGIC2, FILES_V2, isLegacyFile, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleRanged, capsuleIds };
+module.exports = { cleanReleased, MAGIC, MAGIC2, FILES_V2, isLegacyFile, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleRanged, capsuleCitesOf, cleanCites, capsuleIds };

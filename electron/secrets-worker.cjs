@@ -139,29 +139,42 @@ const macEq = (a, b) => typeof a === 'string' && typeof b === 'string' && a.leng
 // ── Capsules de TOUS les espaces chiffrés (verrouillés compris) ──
 // Le processus principal tient ici une copie des capsules chiffrées de la base (spCapsules, à chaque
 // changement). Avec la clé maîtresse, elles s'ouvrent toutes : seuls leur génération, la liste des
-// éléments qu'elles citent et leurs sorties notées en sont gardés (jamais le contenu), pour la règle de
-// sortie ci-dessous. Un espace « verrouillé » dans l'interface n'est pas déverrouillé pour autant : rien
-// de son contenu n'est rendu.
-const caps = new Map(); // espace → { blob, info: { gen, legacy, holds: Set, ranges: Set, released } | null, err }
+// éléments qu'elles citent et leurs sorties notées en sont gardés, pour la règle de sortie ci-dessous.
+// Un espace « verrouillé » dans l'interface n'est pas déverrouillé pour autant : rien de son contenu
+// n'est rendu ni gardé. Ce que ce processus en lit : la capsule porte, hors du contenu, la liste
+// authentifiée des identifiants qu'elle cite (« c », voir spaces.cjs cleanCites), lue sans analyser le
+// contenu. Exposition qui reste : une capsule sans cette liste (écrite avant elle, ou par une version
+// précédente) est déchiffrée et analysée ici une fois — titres et textes passent alors dans la mémoire de
+// ce processus le temps de l'analyse (tampon effacé, chaînes JavaScript laissées au ramasse-miettes) ;
+// seuls les identifiants sont gardés. Elle reçoit la liste au premier enregistrement de l'espace ouvert.
+const caps = new Map(); // espace → { blob, info: { gen, legacy, holds: Set, ranges: Set, shared: Set|null, released } | null, err }
 /**
- * La capsule cite l'élément : elle le contient, ou l'espace le range — sauf s'il est aussi rangé dans un
- * espace ordinaire (`plain`, d'après la base commune) : il est alors commun (partage de la base, voir
- * src/lib/spaces.ts), et seule la capsule qui le contient compte.
+ * La capsule cite l'élément : elle le contient, ou l'espace le range — sauf si l'espace l'a partagé dans
+ * un espace ordinaire (`shared`, liste authentifiée de la capsule, écrite quand l'utilisateur l'a décidé,
+ * l'espace ouvert) : il est alors commun, et seule la capsule qui le contient compte. Jamais d'après la
+ * base commune : un rangement dans un espace ordinaire ajouté à db.json ne fait sortir aucun fichier.
+ * Capsule sans liste `shared` (écrite avant elle) : elle cite tout ce que l'espace range, jusqu'à son
+ * prochain enregistrement ouvert (un partage d'avant reste lisible : son fichier est déjà en clair).
  */
-const citesId = (info, id, plain) => info.holds.has(id) || (info.ranges.has(id) && !(plain && plain.has(id)));
+const citesId = (info, id) => info.holds.has(id) || (info.ranges.has(id) && !(info.shared && info.shared.has(id)));
 function capInfo(ws) {
   const c = caps.get(ws);
   if (!c) return null;
   if (!c.info && !c.err) {
     try {
       const o = spacesKit.openCapsuleInfo(needSk(), ws, c.blob);
-      let parsed;
-      try {
-        parsed = JSON.parse(o.bytes.toString('utf8'));
-      } finally {
-        o.bytes.fill(0);
+      let lists = o.cites;
+      if (lists) o.bytes.fill(0);
+      else {
+        let parsed;
+        try {
+          parsed = JSON.parse(o.bytes.toString('utf8'));
+        } finally {
+          o.bytes.fill(0);
+        }
+        lists = spacesKit.capsuleCitesOf(parsed || {});
       }
-      c.info = { gen: o.gen, legacy: !!o.legacy, holds: spacesKit.capsuleFileOwners(parsed || {}), ranges: spacesKit.capsuleRanged(parsed || {}), released: spacesKit.cleanReleased(o.released || {}) };
+      c.info = { gen: o.gen, legacy: !!o.legacy, holds: new Set(lists.h), ranges: new Set(lists.r), shared: lists.s ? new Set(lists.s) : null, released: spacesKit.cleanReleased(o.released || {}) };
     } catch (e) {
       if (e && e.code === 'MG_SPACE_LOCKED') throw e;
       c.err = String((e && e.message) || e);
@@ -201,7 +214,7 @@ function suspectOf(ws, anchors) {
  *     elle note la sortie de CE fichier (chemin et empreinte du chiffré) — sauf retrait du chiffrement ;
  *   • fichier MGLSPC1 (rien ne le lie à sa place) : seulement si la capsule de `from` cite l'élément, ou
  *     si l'élément vient de quitter `from` dans cette session (`left`) ; jamais rendu en clair sans retrait.
- * « Cite » : voir citesId (contient, ou range sans que l'élément soit aussi dans un espace ordinaire).
+ * « Cite » : voir citesId (contient, ou range sans l'avoir partagé, d'après la capsule seule).
  * Une capsule qui cite l'élément le garde scellé, même suspecte : ce refus est dit en premier.
  * Une capsule illisible : refus. La quarantaine (`from` = QUARANTINE) n'a pas de capsule : elle passe à un
  * espace qui cite l'élément, ou en clair si aucune capsule ne le cite.
@@ -218,8 +231,7 @@ function exitRule(a) {
   const to = a.to || null;
   if (to !== null && (!caps.has(to) || to === from)) return refuse('MG_BADKEY', to);
   for (const w of caps.keys()) if (capInfo(w).err) return refuse('MG_CAPSULE', w);
-  const common = new Set(Array.isArray(a.plain) ? a.plain : []);
-  const citing = [...caps.keys()].filter((w) => citesId(capInfo(w).info, id, common));
+  const citing = [...caps.keys()].filter((w) => citesId(capInfo(w).info, id));
   const legacy = spacesKit.isLegacyFile(b);
   const drop = a.drop === true && from !== QUARANTINE;
   // Une capsule qui cite l'élément le garde scellé, même suspecte (« citer pour sceller ») : dit d'abord.
@@ -233,7 +245,7 @@ function exitRule(a) {
     if (legacy && !citing.includes(from) && a.left !== from) return refuse('MG_V1_FOREIGN', from);
   }
   if (to) {
-    if (!citesId(capInfo(to).info, id, common)) return refuse('MG_NOT_CITED', to);
+    if (!citesId(capInfo(to).info, id)) return refuse('MG_NOT_CITED', to);
     if (suspectOf(to, a.anchors)) return refuse('MG_SUSPECT', to);
   } else {
     if (from !== QUARANTINE) {
@@ -365,7 +377,7 @@ const ops = {
     const parsed = JSON.parse(json); // lève : capsule illisible
     const hash = sha256(bytes);
     bytes.fill(0);
-    return { hash, gen, flags, released, legacy, ids: listOf(spacesKit.capsuleIds(parsed)), fileIds: listOf(spacesKit.capsuleFileOwners(parsed)), rh: putReveal(json) };
+    return { hash, gen, flags, released, legacy, ids: listOf(spacesKit.capsuleIds(parsed)), fileIds: listOf(spacesKit.capsuleFileOwners(parsed)), ranged: listOf(spacesKit.capsuleRanged(parsed)), rh: putReveal(json) };
   },
   spSealCapsule({ wsId, h, gen, flags, released }) {
     const k = needSk();
@@ -373,7 +385,7 @@ const ops = {
     try {
       const capsule = JSON.parse(bytes.toString('utf8'));
       if (!capsule || typeof capsule !== 'object' || Array.isArray(capsule)) throw new Error('Espace invalide');
-      return { hash: sha256(bytes), blob: spacesKit.sealCapsule(k, wsId, bytes, { gen, flags, released }), ids: listOf(spacesKit.capsuleIds(capsule)), fileIds: listOf(spacesKit.capsuleFileOwners(capsule)) };
+      return { hash: sha256(bytes), blob: spacesKit.sealCapsule(k, wsId, bytes, { gen, flags, released, cites: spacesKit.capsuleCitesOf(capsule) }), ids: listOf(spacesKit.capsuleIds(capsule)), fileIds: listOf(spacesKit.capsuleFileOwners(capsule)) };
     } finally {
       bytes.fill(0);
     }
@@ -389,9 +401,11 @@ const ops = {
     try {
       const hash = sha256(old.bytes);
       const want = spacesKit.cleanReleased(released);
-      const out = spacesKit.sealCapsule(k, wsId, old.bytes, { gen, flags, released: want });
+      // Liste des citations gardée, ou calculée depuis le contenu (capsule écrite avant elle).
+      const cites = old.cites || spacesKit.capsuleCitesOf(JSON.parse(old.bytes.toString('utf8')));
+      const out = spacesKit.sealCapsule(k, wsId, old.bytes, { gen, flags, released: want, cites });
       const back = spacesKit.openCapsuleInfo(k, wsId, out);
-      const same = sha256(back.bytes) === hash && back.gen === gen && back.flags === flags && !back.legacy && JSON.stringify(back.released) === JSON.stringify(want);
+      const same = sha256(back.bytes) === hash && back.gen === gen && back.flags === flags && !back.legacy && JSON.stringify(back.released) === JSON.stringify(want) && JSON.stringify(back.cites) === JSON.stringify(cites);
       back.bytes.fill(0);
       if (!same) throw new Error('Capsule rescellée : vérification échouée');
       return { blob: out, hash };
@@ -426,12 +440,11 @@ const ops = {
     return caps.size;
   },
   /** Espaces dont la capsule cite chacun des éléments `ids` (verrouillés compris) ; capsule illisible : `bad`. */
-  spCiting({ ids, plain }) {
-    const pl = new Set(Array.isArray(plain) ? plain : []);
+  spCiting({ ids }) {
     const out = {};
     const bad = [];
     for (const w of caps.keys()) if (capInfo(w).err) bad.push(w);
-    for (const id of Array.isArray(ids) ? ids : []) out[id] = [...caps.keys()].filter((w) => !bad.includes(w) && citesId(capInfo(w).info, id, pl));
+    for (const id of Array.isArray(ids) ? ids : []) out[id] = [...caps.keys()].filter((w) => !bad.includes(w) && citesId(capInfo(w).info, id));
     return { citing: out, bad };
   },
   /** État de chaque capsule (génération, suspecte ou non : voir suspectOf), sans rien de son contenu. */
@@ -469,7 +482,7 @@ const ops = {
     if (!spacesKit.isLegacyFile(b) || typeof ctx !== 'string') throw new Error('Conversion : fichier inattendu');
     const id = ctx.slice(0, ctx.indexOf('/'));
     const c = capInfo(wsId);
-    if (!c || c.err || (!citesId(c.info, id, null) && left !== wsId)) {
+    if (!c || c.err || (!citesId(c.info, id) && left !== wsId)) {
       const e = new Error('Ancien fichier chiffré (format d’avant la 3.63) d’un autre document : pas converti.');
       e.code = 'MG_V1_FOREIGN';
       throw e;

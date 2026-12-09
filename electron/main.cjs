@@ -2209,11 +2209,16 @@ function secretsCallWiping(op, args, bytes, opts) {
 //       – MGLSPC1 (rien ne le lie à sa place) : seulement si la capsule de son espace cite l'élément, ou
 //         s'il vient d'en sortir dans cette session ; jamais rendu en clair sans retrait du chiffrement.
 //     « Cite » : la capsule contient l'élément, OU l'espace le range (un élément rangé dans deux espaces
-//     chiffrés n'est contenu que par une capsule) — sauf s'il est aussi rangé dans un espace ordinaire :
-//     il est alors commun, comme le veut le partage de la base (src/lib/spaces.ts), et seule la capsule
-//     qui le contient compte (voir plainRanged, citesId). Retrait du chiffrement de P : un élément que range
-//     un autre espace chiffré lui est transféré (scellé), jamais rendu lisible ; retiré de P alors que Q
-//     (verrouillé) le range : il reste scellé.
+//     chiffrés n'est contenu que par une capsule) sans l'avoir partagé. Partager dans un espace ordinaire
+//     un élément d'un espace chiffré est une décision de sortie : elle n'existe que dans la capsule
+//     (liste « shared », écrite par l'interface quand la personne range l'élément ailleurs, l'espace
+//     ouvert) ; la base commune n'en décide jamais (voir citesId, exitRule). Une capsule écrite avant
+//     cette liste cite tout ce que l'espace range, jusqu'à son prochain enregistrement ouvert.
+//     Retrait du chiffrement de P : refusé si un élément de P est cité par la capsule d'un autre espace
+//     chiffré (voir dropSpaceFiles) ; la personne le retire d'abord de l'un des deux.
+//     L'interface fait de même pour le contenu de la capsule (voir SpaceGuard, src/lib/spaces.ts) : ce
+//     qu'une capsule contenait ne devient pas commun parce que la base commune, à l'ouverture, le disait
+//     rangé ou utilisé dans un espace ordinaire ; seul un geste de la session le fait sortir.
 //     Rien de ce qui est en clair sur le disque (base, listes des propriétaires et des éléments notés,
 //     corbeille, quarantaine.json) ne peut faire écrire en clair un contenu scellé, ni le faire passer à un
 //     autre espace : au pire, ces listes font tenter un scellement, une reprise, ou un message.
@@ -2224,6 +2229,10 @@ function secretsCallWiping(op, args, bytes, opts) {
 // l'est (voir le repère). Un ancien fichier MGLSPC1 d'un élément d'un espace, posé par quelqu'un qui a
 // accès au disque dans le dossier d'un AUTRE élément du même espace, s'y ouvre (rien ne le lie à sa
 // place) : il est converti pour cet élément, et sortirait avec lui si la personne le retire de l'espace.
+// Capsule écrite avant la liste « shared » : à son premier déverrouillage, les éléments que l'espace range
+// SANS les contenir et que la base commune dit rangés dans un espace ordinaire sont notés partagés (ils
+// étaient déjà communs, en clair) et la personne le voit ; une base modifiée avant ce déverrouillage peut
+// donc faire noter partagé un élément déjà commun, jamais un élément qu'une capsule contient.
 // La place voulue change AVANT les fichiers (la base est écrite d'abord) : une panne au milieu laisse les
 // fichiers d'un élément à deux places, tous lisibles, car un fichier se lit d'après son en-tête (voir
 // decodeFile), jamais d'après la seule liste des propriétaires. Un fichier qui ne s'ouvre pas est signalé
@@ -2302,30 +2311,9 @@ async function syncCapsules() {
 }
 const anchorsObj = async () => Object.fromEntries(await readAnchor());
 /** Espaces chiffrés dont la capsule cite chacun des éléments `ids` (verrouillés compris). */
-async function citingOf(ids, { raw = false } = {}) {
+async function citingOf(ids) {
   await syncCapsules();
-  return secretsCall('spCiting', { ids: [...ids], plain: raw ? [] : [...plainRanged()] });
-}
-/**
- * Éléments à fichiers rangés dans un espace ordinaire (non chiffré), d'après la base commune : communs
- * d'après le partage de la base, même si un espace chiffré les range aussi (voir citesId, processus des
- * secrets). La base est en clair : la liste ne peut que retirer la protection « rangé seulement » ; un
- * élément que la capsule d'un espace CONTIENT reste cité.
- */
-let plainCache = { base: undefined, ids: new Set() };
-function plainRanged() {
-  if (plainCache.base !== sp.base) {
-    const ids = new Set();
-    try {
-      const db = sp.base == null ? null : JSON.parse(sp.base);
-      const open = new Set((db && Array.isArray(db.workspaces) ? db.workspaces : []).filter((w) => w && !w.encrypted && typeof w.id === 'string').map((w) => w.id));
-      for (const i of db && Array.isArray(db.wsItems) ? db.wsItems : []) if (i && open.has(i.workspaceId) && (i.kind === 'draft' || i.kind === 'book') && spacesKit.isSpaceId(i.refId)) ids.add(i.refId);
-    } catch {
-      /* base illisible : rien n'est commun par rangement */
-    }
-    plainCache = { base: sp.base, ids };
-  }
-  return plainCache.ids;
+  return secretsCall('spCiting', { ids: [...ids] });
 }
 /** État des capsules (génération, suspecte) d'après le repère : voir suspectOf (processus des secrets). */
 async function capsuleStates() {
@@ -2340,7 +2328,7 @@ async function capsuleStates() {
 async function exitFile(id, rel, buf, from, to, { drop = false, check = false } = {}) {
   if (!sp.skLoaded || !secrets.cur) throw itemError('MG_SPACE_LOCKED', 'clé absente', { ws: from });
   await syncCapsules();
-  const r = await secretsCall('spExit', { id, rel: relKey(rel), ctx: fileCtx(id, rel), buf, from, to: to || null, anchors: await anchorsObj(), unlocked: [...sp.unlocked], plain: [...plainRanged()], drop, left: sp.leaving.get(id) || null, check });
+  const r = await secretsCall('spExit', { id, rel: relKey(rel), ctx: fileCtx(id, rel), buf, from, to: to || null, anchors: await anchorsObj(), unlocked: [...sp.unlocked], drop, left: sp.leaving.get(id) || null, check });
   if (!r || !r.ok) throw itemError((r && r.code) || 'MG_BADKEY', 'sortie refusée', { ws: (r && r.ws) || null });
   return r;
 }
@@ -2536,9 +2524,8 @@ async function reconcileFileLocked(id, f, target, { force = null } = {}) {
         }
         return await reconcileFileLocked(id, f, null, { force });
       }
-      const { citing } = await citingOf([id]);
-      const other = (citing[id] || []).find((w) => w !== force);
-      if (other) return await transfer(other, true);
+      // Un élément qu'un autre espace chiffré cite aussi ne va pas jusqu'ici (retrait refusé, voir
+      // dropSpaceFiles) ; s'il y arrivait, la règle de sortie le garderait scellé (MG_CITED).
       drop = true;
     }
     const plain = bufOf((await exitFile(id, f.rel, buf, from, null, { drop })).buf);
@@ -2703,6 +2690,37 @@ async function dropSpaceFiles(wsId) {
   // nouveaux de cette session. Un élément qui en est sorti n'est rendu que si sa sortie est notée (comme
   // toujours : la liste des éléments notés, en clair, ne décide de rien).
   const owned = ownedBy(wsId);
+  // Élément de l'espace qu'un autre espace chiffré range aussi (sa capsule le cite, verrouillé ou non) :
+  // le retrait est refusé, rien ne change. Le rendre lisible ou le passer à l'autre espace serait une
+  // décision que la personne n'a pas prise (et, l'autre espace verrouillé, son titre irait dans la base
+  // commune) ; elle choisit en le retirant de l'un des deux espaces.
+  if (owned.length) {
+    const { citing } = await citingOf(owned);
+    const shared = new Map(); // autre espace → éléments
+    for (const id of owned) {
+      for (const w of citing[id] || []) {
+        if (w === wsId) continue;
+        if (!shared.has(w)) shared.set(w, []);
+        shared.get(w).push(id);
+        break;
+      }
+    }
+    if (shared.size) {
+      const [other, ids] = [...shared][0];
+      const all = [...shared.values()].flat();
+      const name = spaceName(wsId);
+      const oname = spaceName(other);
+      const many = all.length > 1;
+      notify(
+        `Le chiffrement de ${name ? `l’espace « ${name} »` : 'cet espace'} n’a pas été retiré : ${many ? 'des documents sont' : 'un document est'} aussi ${many ? 'rangés' : 'rangé'} dans l’espace chiffré ${oname ? `« ${oname} »` : 'un autre espace chiffré'}{éléments}. ` +
+          `Rien n’a changé. Pour retirer le chiffrement, ${sp.unlocked.has(other) ? '' : `déverrouillez ${oname ? `« ${oname} »` : 'cet autre espace'} et `}retirez ${many ? 'ces documents' : 'ce document'} de l’un des deux espaces : ` +
+          `${many ? 'ils resteront chiffrés' : 'il restera chiffré'} dans l’autre, ou ${many ? 'deviendront lisibles' : 'deviendra lisible'} avec le reste.`,
+        'error',
+        ids.length === all.length ? ids : all,
+      );
+      throw itemError('MG_CITED', 'élément rangé aussi dans un autre espace chiffré', { ws: other });
+    }
+  }
   const leaving = [...sp.pending].filter((id) => !sp.owners.has(id));
   // Écrit de la base commune encore chiffré avec la clé de cet espace, sans sortie notée : il ne serait
   // plus lisible une fois l'espace ordinaire, et rien n'autorise à l'écrire en clair. Le retrait attend
@@ -3490,18 +3508,9 @@ async function saveWithSpacesNow(json, meta, extra) {
   const dropped = [];
   for (const wsId of drop) {
     if (!sp.blobs.has(wsId) && !ownedBy(wsId).length) continue;
-    // Fichiers déjà tous rendus lisibles (dropSpaceFiles) : les éléments sont communs ; sauf ceux qu'un
-    // autre espace chiffré cite aussi : leurs fichiers lui ont été transférés (scellés), ils sont à lui.
-    const mine = ownedBy(wsId);
-    // Rangement brut : l'espace retiré devient ordinaire, mais c'est l'autre espace qui garde les fichiers.
-    const { citing } = mine.length ? await citingOf(mine, { raw: true }) : { citing: {} };
-    for (const id of mine) {
-      const other = (citing[id] || []).find((w) => w !== wsId);
-      if (other) {
-        sp.owners.set(id, other);
-        sp.pending.add(id);
-        continue;
-      }
+    // Fichiers déjà tous rendus lisibles (dropSpaceFiles, qui refuse le retrait si un autre espace
+    // chiffré cite un de ces éléments) : les éléments sont communs.
+    for (const id of ownedBy(wsId)) {
       sp.owners.delete(id);
       settled(id);
     }
@@ -3673,7 +3682,10 @@ async function openSpaceContent(wsId) {
     // Repère absent (jamais écrit, mis de côté par une restauration, ou supprimé) alors que la base a des
     // capsules à génération : rien ne dit que cette capsule est la dernière ; on ne s'en sert pas pour
     // rendre quoi que ce soit lisible (même règle dans le processus des secrets, voir suspectOf).
-    warning = 'Impossible de vérifier que le contenu de cet espace est le plus récent : son repère de version est absent (restauration d’une sauvegarde, ou dossier des données modifié).';
+    warning =
+      'Impossible de vérifier que le contenu de cet espace est le plus récent : son repère de version est absent ' +
+      '(enregistrement interrompu par un arrêt ou une panne juste après le premier chiffrement d’un espace, restauration d’une sauvegarde, ou dossier des données modifié). ' +
+      'Il est recréé maintenant ; si vous n’avez rien restauré et qu’aucun arrêt n’a eu lieu, vérifiez vos documents.';
     diag('espaces', 'repère absent', { notes: hasNotes });
     suspect = true;
   }
@@ -3747,7 +3759,20 @@ async function openSpaceContent(wsId) {
   if (saved && (resealed || !anchorOk || others.length)) await updateAnchor(resealed || !anchorOk ? [wsId, ...others] : others);
   if (warning) notify(warning, 'error');
   scheduleUpkeep(wsId);
-  return warning ? { ok: true, capsule, warning } : { ok: true, capsule };
+  // Éléments de cette capsule qu'un AUTRE espace chiffré cite (verrouillé compris), d'après les capsules
+  // authentifiées : l'interface les garde dans cet espace (voir SpaceGuard, src/lib/spaces.ts).
+  const alsoIn = {};
+  try {
+    const ids = [...new Set([...c.fileIds, ...(c.ranged || [])])].filter(spacesKit.isSpaceId);
+    const { citing } = ids.length ? await citingOf(ids) : { citing: {} };
+    for (const id of ids) {
+      const ws = (citing[id] || []).filter((w) => w !== wsId);
+      if (ws.length) alsoIn[id] = ws;
+    }
+  } catch (e) {
+    diag('espaces', 'citations des autres espaces', e && e.message);
+  }
+  return warning ? { ok: true, capsule, warning, alsoIn } : { ok: true, capsule, alsoIn };
 }
 /** Itinéraire où le rendu neuf reprend (identifiants seulement), après un verrouillage. */
 function routeParam(route) {

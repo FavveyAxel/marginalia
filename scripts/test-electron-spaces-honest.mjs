@@ -14,6 +14,19 @@
 //      P est ouvert et Q verrouillé (partage gardé) : il devient commun quand les deux sont ouverts
 //      ensemble, dans les deux ordres (E) — 2a : Q ouvert pendant que P l'est ; 2b : P verrouillé, Q seul,
 //      puis P. Le message affiché au partage le dit.
+//   3. Gestes dans la session même du chiffrement, sans verrouiller ni rouvrir d'abord : fiche commune sur un
+//      livre de P rangée dans O, écrit commun de O ajouté à P, partage d'un écrit de P : le livre reste
+//      chiffré (titre, extrait), aucun avertissement aux ouvertures suivantes.
+//   4. Livre de P (fiche commune sur lui dans O) déplacé vers Q, chiffré aussi : par « Déplacer vers… »
+//      (4a), et par les gestes du store suivis d'un arrêt aussitôt (4b) : jamais commun entre les deux,
+//      aucun avertissement à la relance.
+//   5. (U3) Version publiée : P verrouillé, Q ouvert, un écrit de Q rangé dans P. Cette version, P puis Q
+//      et Q puis P : le rangement n'est jamais perdu (en attente tant que Q est verrouillé), il est repris
+//      quand les deux sont ouverts, l'écrit reste chiffré ; aucun message n'accuse ni ne ment.
+//   6. Trois espaces chiffrés : partage d'un écrit, déplacé entre espaces ordinaires (« Déplacer vers… »),
+//      mis à la corbeille puis restauré ; livre d'un troisième espace ; relances dans plusieurs ordres.
+//   À chaque étape des sections 3 à 6 : aucun titre, extrait ni note de ce qui est chiffré dans db.json
+//   (journal compris) ni dans db.json.bak.
 // MARGINALIA_TEST_ONLY=1,2 : ces sections seulement. MARGINALIA_OLD_ROOT : version précédente construite
 // (electron/, dist/, node_modules/) ; absent : construite ici (git archive de MARGINALIA_OLD_REF).
 // Prérequis : npx vite build ; Xvfb ; git. Lancer : xvfb-run -a node scripts/test-electron-spaces-honest.mjs
@@ -30,7 +43,7 @@ const only = String(process.env.MARGINALIA_TEST_ONLY || '').split(',').filter(Bo
 const want = (n) => !only.length || only.includes(String(n));
 let OLD = process.env.MARGINALIA_OLD_ROOT ? path.resolve(process.env.MARGINALIA_OLD_ROOT) : '';
 let builtOld = '';
-if (want(1) && !OLD) {
+if ((want(1) || want(5)) && !OLD) {
   const ref = process.env.MARGINALIA_OLD_REF || 'bd0055e';
   builtOld = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-old-'));
   try {
@@ -48,7 +61,7 @@ if (want(1) && !OLD) {
     process.exit(1);
   }
 }
-if (want(1) && !fs.existsSync(path.join(OLD, 'dist', 'index.html'))) {
+if ((want(1) || want(5)) && !fs.existsSync(path.join(OLD, 'dist', 'index.html'))) {
   console.log(`ÉCHEC MARGINALIA_OLD_ROOT (${OLD}) ne désigne pas une version précédente construite (dist/index.html absent).`);
   process.exit(1);
 }
@@ -247,6 +260,61 @@ function invariants(H, tag, ids, O, base, labels = {}) {
   ok(!acc.length, `${tag} : aucun avertissement de modification`, acc.map((m) => m.slice(0, 160)));
 }
 
+/** Rien de ce qui est chiffré (`secrets`) dans db.json (journal compris) ni dans db.json.bak. */
+function noLeak(H, tag, secrets) {
+  const read = (f) => {
+    try {
+      return fs.readFileSync(f, 'utf8');
+    } catch {
+      return '';
+    }
+  };
+  const db = read(H.DB);
+  const bak = read(H.DB + '.bak');
+  const hit = secrets.filter((x) => db.includes(x) || bak.includes(x));
+  const where = hit.map((x) => {
+    const paths = [];
+    const walk = (v, p) => {
+      if (typeof v === 'string') {
+        if (v.includes(x)) paths.push(p);
+      } else if (v && typeof v === 'object') for (const [k, w] of Object.entries(v)) walk(w, p + '.' + k);
+    };
+    try {
+      walk(JSON.parse(db), 'db');
+    } catch {}
+    try {
+      walk(JSON.parse(bak), 'bak');
+    } catch {}
+    return [x, paths.slice(0, 4)];
+  });
+  return ok(!hit.length, `${tag} : rien de chiffré dans db.json (journal compris) ni db.json.bak`, where);
+}
+const noTamper = (H, tag) => {
+  const acc = H.said.filter((m) => TAMPER.test(m));
+  return ok(!acc.length, `${tag} : aucun avertissement de modification`, acc.map((m) => m.slice(0, 200)));
+};
+/** « Déplacer vers… » (menu contextuel) du rangement `itemId` affiché dans `fromWs`, vers l'espace nommé `dest`. */
+async function moveUi(H, fromWs, itemId, dest) {
+  await H.nav(fromWs);
+  await H.page.waitForSelector(`[data-sel-id="${itemId}"]`, { timeout: 15000 });
+  await H.page.click(`[data-sel-id="${itemId}"]`, { button: 'right' });
+  await H.page.getByRole('menuitem', { name: 'Déplacer vers…' }).click();
+  await H.page.waitForSelector('.ws-move-list');
+  await H.page.locator('.ws-move-row.ws-move-space', { hasText: dest }).first().click();
+  await wait(500);
+  await H.flush();
+  await H.idle();
+  await H.flush();
+}
+const itemOf = (H, ws, id) => H.st(({ ws, id }) => window.__store.getState().wsItems.find((i) => i.workspaceId === ws && i.refId === id)?.id ?? null, { ws, id });
+const newStudy = (H, O, K, id) =>
+  H.st(({ O, K, id }) => {
+    const s = window.__store.getState();
+    const now = Date.now();
+    s.insert('studies', { id, bookId: K, title: 'Fiche commune', probleme: '', these: '', enjeu: '', movements: [], createdAt: now, updatedAt: now });
+    window.__store.getState().addToWorkspace(O, null, 'study', id);
+  }, { O, K, id });
+
 try {
   // ══ 1. Données de la version publiée, puis cette version, dans tous les ordres ══
   if (want(1)) {
@@ -396,6 +464,241 @@ try {
       await Hb.lock(w);
     }
     await Hb.quit();
+  }
+
+  // ══ 3. Gestes dans la session même du chiffrement (sans verrouiller ni rouvrir d'abord) ══
+  if (want(3)) {
+    const H = profile('encsession');
+    await H.launch();
+    const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+    const Q = await H.st(() => window.__store.getState().createWorkspace('Autre').id);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    const ids = { ...(await importDrafts(H, P, ['A', 'B'])) };
+    Object.assign(ids, await importDrafts(H, Q, ['F']));
+    Object.assign(ids, await importDrafts(H, O, ['X']));
+    ids.K = await importBook(H, P);
+    await H.st((K) => window.__store.getState().addHighlight({ bookId: K, text: 'HON~extrait~K3', note: 'HON~note~K3', color: 'yellow', cfi: '', chapterHref: '' }), ids.K);
+    await H.flush();
+    await H.encrypt(P, true);
+    await H.encrypt(Q, false);
+    const SEC = [T('B'), T('K'), T('F'), 'HON~extrait~K3', 'HON~note~K3'];
+    noLeak(H, '3. P et Q viennent d’être chiffrés', SEC);
+    // Session du chiffrement : fiche commune sur K rangée dans O ; X (commun) ajouté à P ; A partagé dans O.
+    await newStudy(H, O, ids.K, 'honstudy3');
+    await addTo(H, P, 'draft', ids.X);
+    await addTo(H, O, 'draft', ids.A);
+    await H.flush();
+    await H.idle();
+    await H.flush();
+    await H.collect();
+    noLeak(H, '3. session du chiffrement : fiche commune sur K, X ajouté à P, A partagé', SEC);
+    const d3 = H.db();
+    ok(d3.studies.some((x) => x.id === 'honstudy3') && !d3.books.some((b) => b.id === ids.K) && H.bookFiles(ids.K).every((x) => x === 'sealed'), '3. la fiche est commune ; le livre K reste chiffré (fiche commune sur lui), fichiers scellés');
+    ok([ids.A, ids.X].every((id) => d3.drafts.some((x) => x.id === id)) && H.fmt(ids.A) === 'plain' && H.fmt(ids.X) === 'plain', '3. A (partagé) et X (commun ajouté à P) sont communs');
+    const told = H.said.find((m) => /base commune \(titre, notes/.test(m) && m.includes(T('K')));
+    ok(!told, '3. aucun message « dans la base commune » pour K (il n’y passe pas)', told);
+    noTamper(H, '3. session du chiffrement');
+    const base = diskState(H, ids, O);
+    await H.lock(P);
+    noLeak(H, '3. P verrouillé', SEC);
+    ok(await H.unlock(P), '3. P rouvert');
+    invariants(H, '3. P rouvert', ids, O, base);
+    noLeak(H, '3. P rouvert', SEC);
+    await H.lock(P);
+    await H.lock(Q);
+    await H.quit();
+    await H.launch();
+    for (const w of [Q, P]) ok(await H.unlock(w), `3. relance : ${w === P ? 'P' : 'Q'} déverrouillé`);
+    invariants(H, '3. relance, Q puis P', ids, O, base);
+    noLeak(H, '3. relance, Q puis P', SEC);
+    await H.quit();
+  }
+
+  // ══ 4. Livre déplacé d'un espace chiffré à un autre ══
+  if (want(4)) {
+    for (const via of ['ui', 'quit']) {
+      const tag = `4${via === 'ui' ? 'a' : 'b'}`;
+      const H = profile('move' + via);
+      await H.launch();
+      const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+      const Q = await H.st(() => window.__store.getState().createWorkspace('Autre').id);
+      const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+      const ids = { ...(await importDrafts(H, P, ['B'])) };
+      Object.assign(ids, await importDrafts(H, Q, ['F']));
+      ids.K = await importBook(H, P);
+      await H.st((K) => window.__store.getState().addHighlight({ bookId: K, text: 'HON~extrait~K4', note: 'HON~note~K4', color: 'yellow', cfi: '', chapterHref: '' }), ids.K);
+      await H.flush();
+      await H.encrypt(P, true);
+      await H.encrypt(Q, false);
+      const SEC = [T('B'), T('K'), T('F'), 'HON~extrait~K4', 'HON~note~K4'];
+      // Session ordinaire (déverrouillé depuis la capsule) : fiche commune sur K rangée dans O.
+      await H.lock(P);
+      ok(await H.unlock(P), `${tag}. P déverrouillé (Q ouvert)`);
+      await newStudy(H, O, ids.K, 'honstudy4');
+      await H.flush();
+      await H.idle();
+      noLeak(H, `${tag}. fiche commune sur K (dans P)`, SEC);
+      const base = diskState(H, ids, O);
+      const pItem = await itemOf(H, P, ids.K);
+      if (via === 'ui') await moveUi(H, P, pItem, 'Autre');
+      else {
+        await H.st(({ P, Q, K }) => {
+          const s = window.__store.getState();
+          s.addToWorkspace(Q, null, 'book', K);
+          const it = s.wsItems.find((i) => i.workspaceId === P && i.refId === K);
+          window.__store.getState().removeFromWorkspace(it.id);
+        }, { P, Q, K: ids.K });
+        await wait(300);
+        await H.flush();
+        await H.idle();
+      }
+      const where = await H.st((K) => window.__store.getState().wsItems.filter((i) => i.refId === K).map((i) => i.workspaceId), ids.K);
+      ok(where.length === 1 && where[0] === Q, `${tag}. K rangé dans Q seulement`, where);
+      await H.collect();
+      const told = H.said.find((m) => /base commune \(titre, notes/.test(m) && m.includes(T('K')));
+      ok(!told, `${tag}. aucun message « dans la base commune » pour K (il ne passe pas par elle)`, told);
+      noLeak(H, `${tag}. K déplacé de P vers Q`, SEC);
+      ok(H.bookFiles(ids.K).every((x) => x === 'sealed'), `${tag}. fichiers de K scellés`);
+      if (via === 'quit') {
+        await H.quit();
+        noLeak(H, `${tag}. arrêt aussitôt après le déplacement`, SEC);
+        await H.launch();
+        ok(await H.unlock(Q), `${tag}. relance : Q déverrouillé seul`);
+        ok(await H.st((K) => window.__store.getState().books.some((b) => b.id === K), ids.K), `${tag}. relance, Q seul : K est dans Q`);
+        noLeak(H, `${tag}. relance, Q seul`, SEC);
+        ok(await H.unlock(P), `${tag}. relance : P déverrouillé aussi`);
+      } else {
+        await H.lock(P);
+        noLeak(H, `${tag}. P verrouillé`, SEC);
+        await H.lock(Q);
+        ok(await H.unlock(Q), `${tag}. Q déverrouillé seul`);
+        ok(await H.st((K) => window.__store.getState().books.some((b) => b.id === K), ids.K), `${tag}. Q seul : K est dans Q`);
+      }
+      invariants(H, `${tag}. après le déplacement`, ids, O, base);
+      noLeak(H, `${tag}. après le déplacement`, SEC);
+      await H.quit();
+    }
+  }
+
+  // ══ 5. (U3) Rangement fait par la version publiée, dans P verrouillé, d'un écrit de Q ouvert ══
+  if (want(5)) {
+    const H0 = profile('u3');
+    await H0.launch(OLD);
+    const P = await H0.st(() => window.__store.getState().createWorkspace('Privé').id);
+    const Q = await H0.st(() => window.__store.getState().createWorkspace('Autre').id);
+    const O = await H0.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    const ids = { ...(await importDrafts(H0, P, ['B'])) };
+    Object.assign(ids, await importDrafts(H0, Q, ['Y']));
+    await H0.flush();
+    await H0.encrypt(P, true);
+    await H0.encrypt(Q, false);
+    await H0.lock(P);
+    await addTo(H0, P, 'draft', ids.Y);
+    await H0.flush();
+    await H0.idle();
+    await H0.lock(Q);
+    await H0.quit();
+    const pY = H0.db().wsItems.filter((i) => i.workspaceId === P && i.refId === ids.Y);
+    ok(pY.length === 1, '5. version publiée : l’écrit Y de Q rangé dans P verrouillé (référence)');
+    const SEC = [T('B'), T('Y')];
+    // (La version publiée écrit le titre de Y dans le journal de db.json en le rangeant dans P verrouillé :
+    // cette version le range avec l'élément dès l'ouverture. Référence : rien en clair.)
+    const oldLeak = SEC.filter((x) => H0.dbText().includes(x));
+    console.log(`     5. version publiée : en clair dans db.json : ${JSON.stringify(oldLeak)}`);
+    const base0 = diskState(H0, ids, O);
+    const base = { ...base0, titles: { ...base0.titles, B: false, Y: false } };
+    ok(!base.common.has(ids.B) && !base.common.has(ids.Y) && H0.fmt(ids.B) === 'sealed' && H0.fmt(ids.Y) === 'sealed', '5. version publiée : B et Y chiffrés (référence)');
+    const pRanged = (H) => H.st(({ P, Y }) => window.__store.getState().wsItems.some((i) => i.workspaceId === P && i.refId === Y), { P, Y: ids.Y });
+    const inDisk = (H) => H.db().wsItems.some((i) => i.workspaceId === P && i.refId === ids.Y);
+    for (const order of [['P', 'Q'], ['Q', 'P']]) {
+      const tag = `5. ${order.join(' puis ')}`;
+      const H = profile('u3' + order.join(''), H0);
+      await H.launch();
+      const [first, second] = order.map((n) => (n === 'P' ? P : Q));
+      ok(await H.unlock(first), `${tag} : ${order[0]} déverrouillé`);
+      if (first === P) {
+        ok(inDisk(H) && !(await pRanged(H)), `${tag} : Q verrouillé : le rangement de Y est gardé en attente (dans db.json, pas montré)`, { disk: inDisk(H) });
+        const msg = H.said.find((m) => /en attente/.test(m));
+        ok(!!msg && !TAMPER.test(msg), `${tag} : le message dit qu’il est gardé en attente, sans accuser`, msg);
+      }
+      noLeak(H, `${tag} : ${order[0]} seul`, SEC);
+      ok(await H.unlock(second), `${tag} : ${order[1]} déverrouillé aussi`);
+      ok(await pRanged(H), `${tag} : les deux ouverts : Y rangé dans P (repris)`);
+      const late = H.said.find((m) => /pendant qu’il était verrouillé/.test(m) && m.includes(T('Y')));
+      ok(!!late && /reste chiffré/.test(late) && !/reste commun|rien n’est chiffré/.test(late) && !TAMPER.test(late), `${tag} : le message dit qu’il est repris et reste chiffré (contenu par Q)`, late);
+      noLeak(H, `${tag} : les deux ouverts`, SEC);
+      invariants(H, `${tag} : les deux ouverts`, ids, O, base);
+      await H.lock(P);
+      await H.lock(Q);
+      noLeak(H, `${tag} : tout verrouillé`, SEC);
+      await H.quit();
+      // Relance : P seul, puis Q seul, puis les deux : le rangement est toujours là.
+      await H.launch();
+      ok(await H.unlock(P), `${tag} : relance, P seul`);
+      ok((await pRanged(H)) || inDisk(H), `${tag} : relance, P seul : le rangement de Y est toujours là`);
+      await H.lock(P);
+      ok(await H.unlock(Q), `${tag} : relance, Q seul`);
+      ok(await H.unlock(P), `${tag} : relance, Q puis P`);
+      ok(await pRanged(H), `${tag} : relance, Q puis P : Y rangé dans P`);
+      invariants(H, `${tag} : relance`, ids, O, base);
+      noLeak(H, `${tag} : relance`, SEC);
+      await H.quit();
+    }
+  }
+
+  // ══ 6. Trois espaces chiffrés ; partage déplacé, mis à la corbeille, restauré ══
+  if (want(6)) {
+    const H = profile('three');
+    await H.launch();
+    const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+    const Q = await H.st(() => window.__store.getState().createWorkspace('Autre').id);
+    const R = await H.st(() => window.__store.getState().createWorkspace('Troisième').id);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    await H.st(() => window.__store.getState().createWorkspace('Ordinaire2'));
+    const ids = { ...(await importDrafts(H, P, ['S', 'B'])) };
+    Object.assign(ids, await importDrafts(H, Q, ['F']));
+    Object.assign(ids, await importDrafts(H, R, ['G']));
+    ids.K = await importBook(H, R);
+    await H.st((K) => window.__store.getState().addHighlight({ bookId: K, text: 'HON~extrait~K6', note: 'HON~note~K6', color: 'yellow', cfi: '', chapterHref: '' }), ids.K);
+    await H.flush();
+    await H.encrypt(P, true);
+    await H.encrypt(Q, false);
+    await H.encrypt(R, false);
+    const SEC = [T('B'), T('F'), T('G'), T('K'), 'HON~extrait~K6', 'HON~note~K6'];
+    noLeak(H, '6. trois espaces chiffrés', SEC);
+    for (const w of [P, Q, R]) await H.lock(w);
+    for (const w of [P, Q, R]) ok(await H.unlock(w), `6. ${w === P ? 'P' : w === Q ? 'Q' : 'R'} déverrouillé`);
+    // S (de P) partagé dans O, puis son rangement déplacé vers O2, puis S mis à la corbeille et restauré.
+    await addTo(H, O, 'draft', ids.S);
+    await H.flush();
+    await H.idle();
+    noLeak(H, '6. S partagé dans O', SEC);
+    await moveUi(H, O, await itemOf(H, O, ids.S), 'Ordinaire2');
+    noLeak(H, '6. rangement de S déplacé vers O2', SEC);
+    const entry = await H.st((id) => window.__store.getState().trashDelete('draft', id)?.id ?? null, ids.S);
+    await H.flush();
+    await H.idle();
+    noLeak(H, '6. S à la corbeille', SEC);
+    if (entry) await H.st((e) => window.__store.getState().restoreFromTrash(e), entry);
+    await H.flush();
+    await H.idle();
+    const sNow = await H.st((id) => window.__store.getState().drafts.some((d) => d.id === id), ids.S);
+    ok(!!entry && sNow, '6. S mis à la corbeille puis restauré', { entry, sNow });
+    noLeak(H, '6. S restauré', SEC);
+    await H.collect();
+    noTamper(H, '6. session');
+    for (const w of [P, Q, R]) await H.lock(w);
+    const base = diskState(H, ids, O);
+    ok(base.common.has(ids.S) && base.titles.S && H.fmt(ids.S) === 'plain' && ['B', 'F', 'G', 'K'].every((n) => !base.common.has(ids[n]) && !base.titles[n]), '6. tout verrouillé : S commun (partagé, restauré) ; B, F, G, K chiffrés', { common: Object.keys(ids).filter((n) => base.common.has(ids[n])), titles: base.titles });
+    await H.quit();
+    for (const order of [[P, Q, R], [R, Q, P], [Q], [R], [P]]) {
+      const tag = `6. relance, ${order.map((w) => (w === P ? 'P' : w === Q ? 'Q' : 'R')).join(', ')}`;
+      await H.launch();
+      for (const w of order) ok(await H.unlock(w), `${tag} : déverrouillé`);
+      invariants(H, tag, ids, O, base);
+      noLeak(H, tag, SEC);
+      await H.quit();
+    }
   }
 } catch (e) {
   ok(false, 'exception', String((e && e.stack) || e).slice(0, 1500));

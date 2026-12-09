@@ -155,6 +155,12 @@ export interface SpaceSticky {
   left?: Set<string>;
   /** Partages gardés authentifiés (cette capsule et les autres) : rangement ordinaire → « nature:id » (voir Capsule.shareItems). */
   shareItems?: Map<string, string>;
+  /**
+   * Éléments reçus d'un autre espace chiffré ouvert pendant la session (déplacement d'un espace chiffré à
+   * un autre : retiré de celui qui le tenait, rangé dans celui-ci) : tenus ici tant que l'espace les range
+   * (voir `inbound` dans spaceScope). Notés à l'enregistrement.
+   */
+  adopted?: Set<string>;
 }
 const HELD_KINDS = [
   ['books', 'book'],
@@ -282,8 +288,14 @@ export function bookShortName(b: { title: string; author: string } | undefined):
   const t = b.title.replace(/\s+/g, ' ').trim();
   return t.length > 22 ? `${t.slice(0, 20).trim()}…` : t;
 }
-/** Ce qui appartient en propre à l'espace `wsId` (voir l'en-tête). `memory` : voir SpaceMemory. */
-export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Capsule {
+/**
+ * Ce qui appartient en propre à l'espace `wsId` (voir l'en-tête). `memory` : voir SpaceMemory.
+ * `inbound` : éléments (« nature:id ») qu'un AUTRE espace chiffré ouvert tient et ne range plus (voir
+ * splitDb) : rangés ici, ils y restent chiffrés, quelles que soient les relations de la base commune
+ * (déplacement d'un espace chiffré à un autre : jamais commun entre les deux). `transferred` : rempli des
+ * éléments ainsi reçus (à noter dans SpaceSticky.adopted).
+ */
+export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory, inbound?: Set<string>, transferred?: Set<string>): Capsule {
   const wsItems = db.wsItems.filter((i) => i.workspaceId === wsId);
   const groups = db.groups.filter((g) => g.workspaceId === wsId);
   // « Ailleurs » = dans un espace NON chiffré. Les rangements d'un autre espace chiffré ne comptent pas :
@@ -371,6 +383,28 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
       exits.delete(kindKey('book', id));
     }
     stick(plans, 'plan', inList(db.plans));
+    // Reçu d'un autre espace chiffré ouvert (il le tenait et ne le range plus), ou reçu plus tôt dans la
+    // session : rangé ici, il est tenu ici, comme s'il y avait été à l'ouverture — un rangement ordinaire
+    // (même forgé) ou une fiche commune ne le fait pas passer par la base commune. Seul un partage
+    // authentifié (geste ou capsule) le laisse sortir.
+    const into: Record<string, [Set<string>, (id: string) => boolean]> = {
+      draft: [drafts, inList(db.drafts)],
+      book: [books, inList(db.books)],
+      plan: [plans, inList(db.plans)],
+      study: [studies, inList(db.studies)],
+      argument: [args, inList(db.arguments)],
+      map: [maps, (id) => !!db.maps[id]],
+    };
+    for (const i of wsItems) {
+      const key = kindKey(i.kind, i.refId);
+      const to = into[i.kind];
+      if (!to || !(inbound?.has(key) || g.adopted?.has(key)) || shares.has(key) || exits.has(key) || !to[1](i.refId)) continue;
+      if (!to[0].has(i.refId)) {
+        to[0].add(i.refId);
+        stuck.add(i.refId);
+      }
+      transferred?.add(key);
+    }
   }
   // L'écrit d'un plan de l'espace le suit, s'il n'est rangé nulle part ailleurs.
   for (const p of db.plans) if (plans.has(p.id) && p.draftId && !elsewhere.has(`draft:${p.draftId}`) && !db.plans.some((q) => q.id !== p.id && !plans.has(q.id) && q.draftId === p.draftId)) drafts.add(p.draftId);
@@ -448,7 +482,12 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
   }
   const owned = new Set<string>([...plans, ...drafts, ...args, ...studies, ...maps, ...books, ...highlights, ...concepts, ...cards, ...wsItems.map((i) => i.id), ...groups.map((g) => g.id)]);
   // Pour les traces seulement : ce qui a été dans l'espace compte encore, même supprimé depuis.
-  const was = memory ? new Set<string>([...owned, ...memory.ids]) : owned;
+  const wasOwned = memory ? new Set<string>([...owned, ...memory.ids]) : owned;
+  // Rangements, dans n'importe quel espace, d'un élément de l'espace : un geste sur l'un d'eux (déplacé,
+  // mis dans un groupe, retiré) écrit une entrée de journal au titre de l'élément, dont les changements ne
+  // portent que l'identifiant du rangement. L'entrée suit l'élément dans la capsule.
+  const was = new Set<string>(wasOwned);
+  for (const i of db.wsItems) if (wasOwned.has(i.refId)) was.add(i.id);
   const about = (e: { id: string; refId?: string | null; refIds?: string[]; bookId?: string | null; changes?: unknown }) =>
     (!!memory && memory.entries.has(e.id)) ||
     (!!e.refId && was.has(e.refId)) ||
@@ -526,15 +565,28 @@ export function withoutCapsule(db: Database, c: Capsule): Database {
  * Base à écrire : `main` (sans le contenu des espaces chiffrés déverrouillés) et une capsule par espace.
  * Les espaces sont traités dans l'ordre : un élément n'entre que dans une capsule.
  */
-export function splitDb(db: Database, wsIds: string[], memory?: Map<string, SpaceMemory>): { main: Database; capsules: Record<string, Capsule> } {
+export function splitDb(db: Database, wsIds: string[], memory?: Map<string, SpaceMemory>): { main: Database; capsules: Record<string, Capsule>; transfers: Record<string, Set<string>> } {
   let main = db;
   const capsules: Record<string, Capsule> = {};
+  const transfers: Record<string, Set<string>> = {};
+  // Ce que chaque espace ouvert tient (à l'ouverture ou reçu depuis) et ne range plus : en partance vers
+  // un autre espace chiffré ouvert qui le range (voir spaceScope, `inbound`).
+  const leaving = new Map<string, Set<string>>();
   for (const id of wsIds) {
-    const c = spaceScope(main, id, memory?.get(id));
+    const g = memory?.get(id)?.sticky;
+    if (!g) continue;
+    const here = new Set(db.wsItems.filter((i) => i.workspaceId === id).map((i) => kindKey(i.kind, i.refId)));
+    leaving.set(id, new Set([...g.held, ...(g.adopted ?? [])].filter((k) => !here.has(k))));
+  }
+  for (const id of wsIds) {
+    const inbound = new Set<string>();
+    for (const [w, keys] of leaving) if (w !== id) for (const k of keys) inbound.add(k);
+    transfers[id] = new Set();
+    const c = spaceScope(main, id, memory?.get(id), inbound, transfers[id]);
     capsules[id] = c;
     main = withoutCapsule(main, c);
   }
-  return { main, capsules };
+  return { main, capsules, transfers };
 }
 
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
@@ -576,8 +628,9 @@ export function mergeCapsule(db: Database, c: Capsule): Database {
   const out = { ...db } as Database;
   const rec = out as unknown as Record<string, unknown>;
   // Rangements et groupes de l'espace : ceux de la capsule seulement. Ceux que la base commune (en clair)
-  // attribue à l'espace sans que la capsule les authentifie ne sont pas repris (voir foreignEntries), sauf
-  // ceux d'un élément commun (voir lateEntries). Les rangements des espaces ORDINAIRES sont tous gardés,
+  // attribue à l'espace sans que la capsule les authentifie ne sont pas repris maintenant (voir
+  // foreignEntries : ceux d'un élément illisible maintenant restent en attente), sauf ceux d'un
+  // élément commun (voir lateEntries). Les rangements des espaces ORDINAIRES sont tous gardés,
   // authentifiés ou non : un rangement ordinaire non authentifié d'un élément que la capsule tient n'est
   // pas un partage (l'élément reste chiffré, voir SpaceSticky), mais il n'est jamais retiré ni caché.
   const mineOnly = <T extends { id: string; workspaceId: string }>(list: T[], keep: { id: string }[]) => {
@@ -651,10 +704,37 @@ export function lateEntries(db: Database, c: Capsule): WorkspaceItem[] {
     return true;
   });
 }
-/** Rangements de l'espace absents de sa capsule, écartés (voir lateEntries pour ceux qui sont repris). */
+/**
+ * Rangements de l'espace absents de sa capsule et pas repris maintenant (voir lateEntries pour ceux qui le
+ * sont), jamais montrés. Ceux qui nomment un élément illisible maintenant (contenu par un espace chiffré
+ * verrouillé) ne sont pas retirés : le store les met de côté, en attente (ni dans la capsule, ni un
+ * geste) ; ils restent dans la base commune et sont repris quand l'élément est ouvert (voir
+ * resolvablePending). Les autres (élément lisible que la capsule ne range pas ainsi) sont dits et la base
+ * est réécrite sans eux.
+ */
 export const foreignEntries = (db: Database, c: Capsule): WorkspaceItem[] => {
   const late = new Set(lateEntries(db, c).map((i) => i.id));
   return allForeign(db, c).filter((i) => !late.has(i.id));
 };
+/**
+ * Rangements en attente de l'espace (voir foreignEntries) que la base permet maintenant de reprendre,
+ * selon la règle de lateEntries : l'élément nommé est là (son espace chiffré vient d'être ouvert), l'espace
+ * ne le garde pas et ne le range pas déjà. `c` : capsule actuelle de l'espace.
+ */
+export function resolvablePending(db: Database, c: Capsule, pending: WorkspaceItem[]): WorkspaceItem[] {
+  const keeps = capsuleKeepsKeys(c);
+  const seen = new Set(c.wsItems.map((i) => kindKey(i.kind, i.refId)));
+  return pending.filter((i) => {
+    const key = kindKey(i.kind, i.refId);
+    if (keeps.has(key) || seen.has(key) || !inCommon(db, c, i)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+/** L'identifiant désigne un enregistrement présent dans la base (de quelque nature qu'il soit). */
+export function knownId(db: Database, id: string): boolean {
+  for (const k of ['books', 'drafts', 'plans', 'studies', 'arguments', 'highlights', 'concepts', 'cards'] as const) if ((db[k] as { id: string }[]).some((x) => x.id === id)) return true;
+  return !!db.maps[id];
+}
 /** Nombre d'éléments visibles d'une capsule (résumé dans l'interface). */
 export const capsuleCount = (c: Capsule): number => c.books.length + c.drafts.length + c.plans.length + c.arguments.length + c.studies.length + Object.keys(c.maps).length;

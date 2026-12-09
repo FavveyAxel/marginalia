@@ -381,6 +381,48 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
     const m5b = mergeCapsule(withoutCapsule(db5b, capP), capP);
     const d5 = spaceScope(m5b, P, mem());
     ok(m5b.wsItems.some((i) => i.id === 'late') && m5b.wsItems.some((i) => i.id === 'oc') && !inCap(d5, 'dC') && d5.shared.includes('dC'), 'revue 9 (D) : rangement tardif d’un écrit commun aussi dans O : les deux rangements gardés, il reste commun');
+    // Revue 10 (déplacement d'un espace chiffré à un autre, P et Q ouverts) : livre bB (fiche commune sur lui
+    // rangée dans O) ; écrit dA avec un rangement ordinaire forgé. Retirés de P (geste), rangés dans Q.
+    const Q = 'wsQ';
+    const dbT = structuredClone(clean);
+    dbT.studies.push({ id: 'sC', bookId: 'bB', title: 'Fiche commune' });
+    w('osc', 'study', 'sC')(dbT);
+    w('evilA', 'draft', 'dA')(dbT);
+    dbT.wsItems = dbT.wsItems.filter((i) => i.id !== 'pi1' && i.id !== 'pi2');
+    dbT.wsItems.push({ id: 'pi1', workspaceId: Q, kind: 'draft', refId: 'dA', groupId: null, order: 0 }, { id: 'pi2', workspaceId: Q, kind: 'book', refId: 'bB', groupId: null, order: 1 });
+    const gone = ex([], [['pi1', 'draft:dA'], ['pi2', 'book:bB']]);
+    const qMem = (extra = {}) => ({ ids: new Set(), entries: new Set(), sticky: { held: new Set(), shared: new Set(), exits: ex([], [], ['pi1', 'pi2']), ranged: new Set(), alsoIn: {}, open: new Set([P, Q]), ...extra } });
+    for (const order of [[P, Q], [Q, P]]) {
+      const memories = new Map([[P, mem(gone, { open: new Set([P, Q]) })], [Q, qMem()]]);
+      const sp = splitDb(dbT, order, memories);
+      const mainTxt = JSON.stringify(sp.main);
+      ok(!/Livre secret|note secrète|Journal secret/.test(mainTxt) && inCap(sp.capsules[Q], 'bB') && inCap(sp.capsules[Q], 'hB') && inCap(sp.capsules[Q], 'dA'), `revue 10 : déplacé de P vers Q (ordre ${order.join(',')}) : chiffré dans Q, jamais commun (fiche commune, rangement forgé)`, { q: [...capsuleHeld(sp.capsules[Q])] });
+      ok(sp.transfers[Q].has('book:bB') && sp.transfers[Q].has('draft:dA') && sp.capsules[Q].stuck.includes('bB') && sp.capsules[Q].stuck.includes('dA'), `revue 10 : (ordre ${order.join(',')}) reçu noté (tenu pour la session, et pas signalé à l’ouverture suivante)`, sp.capsules[Q].stuck);
+    }
+    // P verrouillé ensuite : Q le tient encore (reçu noté), tant qu'il le range.
+    const qAlone = qMem({ adopted: new Set(['book:bB', 'draft:dA']) });
+    const dbQ = withoutCapsule(dbT, splitDb(dbT, [P, Q], new Map([[P, mem(gone, { open: new Set([P, Q]) })], [Q, qAlone]])).capsules[P]);
+    const spQ = splitDb(dbQ, [Q], new Map([[Q, qAlone]]));
+    ok(inCap(spQ.capsules[Q], 'bB') && inCap(spQ.capsules[Q], 'dA') && !/Livre secret|Journal secret/.test(JSON.stringify(spQ.main)), 'revue 10 : P verrouillé ensuite : Q garde ce qu’il a reçu');
+    // Témoin : partagé par la personne (geste sur le rangement ordinaire) : il sort, même rangé dans Q.
+    const shareMem = new Map([[P, mem(ex([['evilA', 'draft:dA']], [['pi1', 'draft:dA']]), { open: new Set([P, Q]) })], [Q, qMem({ exits: ex([['evilA', 'draft:dA']], [], ['pi1']) })]]);
+    ok(!inCap(splitDb(dbT, [P, Q], shareMem).capsules[Q], 'dA'), 'revue 10 : témoin : rangé par la personne dans O (partage) : dA sort, Q ne le retient pas');
+    // Revue 10 (F2) : entrée de journal d'un geste sur le rangement ordinaire (forgé) d'un élément tenu, au
+    // titre de l'élément, dont les changements ne portent que l'identifiant du rangement : suit P.
+    const dbJ = structuredClone(clean);
+    w('evilJ', 'draft', 'dA')(dbJ);
+    dbJ.activity.push({ id: 'act1', at: 1, action: 'update', kind: 'wsItem', refId: 'evilJ', bookId: null, title: 'Journal secret', summary: 'Déplacé dans « G »', changes: [{ col: 'wsItems', id: 'evilJ', before: { id: 'evilJ', groupId: null }, after: { id: 'evilJ', groupId: 'g1' } }] });
+    dbJ.activity.push({ id: 'act2', at: 2, action: 'update', kind: 'wsItem', refId: 'oi1', bookId: null, title: 'Partagé', summary: 'Déplacé', changes: [] });
+    const spJ = splitDb(dbJ, [P], new Map([[P, mem()]]));
+    ok(spJ.capsules[P].activity.some((e) => e.id === 'act1') && !JSON.stringify(spJ.main).includes('Journal secret') && spJ.main.activity.some((e) => e.id === 'act2'), 'revue 10 (F2) : journal d’un geste sur un rangement ordinaire d’un élément tenu : dans la capsule ; celui d’un élément commun reste commun');
+    // Revue 10 (U3) : rangement en attente repris quand l'élément nommé est là (son espace ouvert).
+    const { resolvablePending, knownId } = await import(path.join(ROOT, 'src/lib/spaces.ts'));
+    const yItem = { id: 'yP', workspaceId: P, kind: 'draft', refId: 'dY', groupId: null, order: 9 };
+    ok(resolvablePending(clean, capP, [yItem]).length === 0 && !knownId(clean, 'dY'), 'revue 10 (U3) : élément nommé absent (espace qui le contient verrouillé) : en attente');
+    const dbY = structuredClone(clean);
+    dbY.drafts.push({ id: 'dY', title: 'Y de Q' });
+    ok(resolvablePending(dbY, capP, [yItem]).map((i) => i.id).join() === 'yP', 'revue 10 (U3) : l’élément nommé est là : repris');
+    ok(resolvablePending(dbY, capP, [{ ...yItem, id: 'dupA', refId: 'dA' }, { ...yItem, id: 'stA', kind: 'study', refId: 'dA' }]).length === 0, 'revue 10 : élément que P garde, ou autre nature : jamais repris');
     // C1 : nom de concept avec espace insécable et double espace ; carte-concept faite comme conceptNode.
     const db6 = structuredClone(clean);
     db6.concepts[0] = { ...db6.concepts[0], name: 'Kant : la  Morale' };

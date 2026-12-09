@@ -3,7 +3,7 @@
 // Pour sélectionner un tableau / objet dérivé : useStore(useShallow(sel)).
 // ─────────────────────────────────────────────────────────────
 import { create, type StateCreator } from 'zustand';
-import { MAX_SPACE_WORDS, capsuleHeldKeys, foreignEntries, isSpaceWord, lateEntries, mergeCapsule, parseCapsule, pinnedOf, rememberCapsule, splitDb, withoutCapsule, type Capsule, type SpaceMemory } from './spaces';
+import { MAX_SPACE_WORDS, capsuleHeldKeys, foreignEntries, isSpaceWord, knownId, lateEntries, mergeCapsule, parseCapsule, pinnedOf, rememberCapsule, resolvablePending, splitDb, withoutCapsule, type Capsule, type SpaceMemory } from './spaces';
 import { exitsFor, exitsOpened, forgetExits, kindKey, noteAbsorbed, noteEntry, noteRemoval, noteShare } from './spaceExits';
 import { diagError } from './diagScrub';
 import type {
@@ -1629,8 +1629,9 @@ async function saveIfChanged(force = false): Promise<boolean> {
     if (json === lastSaved && !force) return true;
     return writeDb(full, json);
   }
-  const { main, capsules } = splitDb(full, ids, spaceMemory);
+  const { main: split, capsules, transfers } = splitDb(full, ids, spaceMemory);
   withSpaceWords(capsules);
+  const main = withPending(split);
   const json = serializeDb(main);
   const spaces: Record<string, string> = {};
   for (const id of ids) {
@@ -1640,6 +1641,8 @@ async function saveIfChanged(force = false): Promise<boolean> {
     if (g) {
       g.absorbed = new Set(capsules[id].absorbed ?? []);
       noteAbsorbed(id, g.absorbed);
+      // Reçu d'un autre espace chiffré (déplacement) : tenu ici pour le reste de la session.
+      for (const k of transfers[id] ?? []) (g.adopted ??= new Set()).add(k);
     }
     const j = JSON.stringify(capsules[id]);
     if (lastCapsules.get(id) !== j) spaces[id] = j;
@@ -1705,6 +1708,48 @@ const lastCapsules = new Map<string, string>();
 /** Ce qui a été dans chaque espace ouvert pendant cette session (voir SpaceMemory). */
 const spaceMemory = new Map<string, SpaceMemory>();
 /**
+ * Rangements de chaque espace ouvert que sa capsule n'authentifie pas et qui ne sont pas repris (voir
+ * foreignEntries) : mis de côté, en attente. Ni montrés ni dans la capsule, ni un geste ; réécrits tels
+ * quels dans la base commune (jamais retirés, quel que soit l'ordre des ouvertures), remis dans le store
+ * au verrouillage, et repris dès que l'élément qu'ils nomment est ouvert (resolvePending).
+ */
+const spacePending = new Map<string, WorkspaceItem[]>();
+/** La base commune à écrire, avec les rangements en attente. */
+function withPending(main: Database): Database {
+  const extra = [...spacePending.values()].flat();
+  if (!extra.length) return main;
+  const have = new Set(main.wsItems.map((i) => i.id));
+  const add = extra.filter((i) => !have.has(i.id));
+  return add.length ? { ...main, wsItems: [...main.wsItems, ...add] } : main;
+}
+/**
+ * Rangements en attente des espaces ouverts que l'état actuel permet de reprendre (l'espace chiffré qui
+ * contient l'élément nommé vient d'être ouvert) : repris, comme un rangement fait par la version
+ * précédente l'espace verrouillé (voir lateEntries), et dit.
+ */
+function resolvePending(): void {
+  if (!spacePending.size) return;
+  const db = pickDb(useStore.getState());
+  const ids = openSpaceIds(db);
+  if (!ids.length) return;
+  const { capsules } = splitDb(db, ids, spaceMemory);
+  const back: WorkspaceItem[] = [];
+  const told: [string, WorkspaceItem[]][] = [];
+  for (const [ws, list] of spacePending) {
+    const c = capsules[ws];
+    if (!c || !list.length) continue;
+    const ok = resolvablePending(db, c, list);
+    if (!ok.length) continue;
+    const taken = new Set(ok.map((i) => i.id));
+    spacePending.set(ws, list.filter((i) => !taken.has(i.id)));
+    back.push(...ok);
+    told.push([ws, ok]);
+  }
+  if (!back.length) return;
+  rawSet({ wsItems: [...useStore.getState().wsItems, ...back] });
+  for (const [ws, ok] of told) sayEntries(db, ws, ok);
+}
+/**
  * Dictionnaire personnel de chaque espace chiffré ouvert (mots ajoutés au correcteur en rédigeant un de
  * ses écrits) : écrit dans sa capsule, jamais dans le dictionnaire commun (localStorage, en clair).
  */
@@ -1748,6 +1793,11 @@ export function sealedDraftSpaces(s: State = useStore.getState()): Map<string, s
 }
 /** Espaces chiffrés ouverts, dans l'ordre où l'enregistrement les traite. */
 const openSpaceIds = (db: Database) => db.workspaces.filter((w) => w.encrypted && openSpaces.has(w.id)).map((w) => w.id).sort();
+/** Dernière capsule de `wsId` écrite (ouvert), relue ; null s'il n'y en a pas. */
+export function writtenCapsule(wsId: string): Capsule | null {
+  const j = lastCapsules.get(wsId);
+  return j ? parseCapsule(j, wsId) : null;
+}
 /** Ce que l'enregistrement met dans la capsule de `wsId` (un élément rangé dans deux espaces chiffrés n'est que dans une). */
 export function capsuleOf(s: State, wsId: string): Capsule | null {
   const db = pickDb(s);
@@ -1864,6 +1914,7 @@ export function spaceOpened(wsId: string, capsule: Capsule | null, alsoIn?: Reco
       open: openSpaces,
       left: new Set(capsule.left ?? []),
       shareItems,
+      adopted: new Set(),
     };
     absorbedKnown.set(wsId, new Set(capsule.absorbed ?? []));
     spaceMemory.set(wsId, memory);
@@ -1871,17 +1922,37 @@ export function spaceOpened(wsId: string, capsule: Capsule | null, alsoIn?: Reco
   }
   if (capsule?.dictionary?.length) spaceWords.set(wsId, [...capsule.dictionary]);
   const s = useStore.getState();
-  // Rangements de la base commune attribués à l'espace sans que la capsule les authentifie : ni
-  // montrés ni gardés (la base est réécrite sans eux), dits une fois ; sauf ceux d'un élément commun
-  // (version précédente : rangé l'espace verrouillé), repris et dits. Les rangements des espaces
-  // ordinaires sont tous gardés (voir mergeCapsule). Capsule d'avant la liste des partages : ceux d'alors
-  // (calculés ci-dessus) comptent comme authentifiés.
+  // Rangements de la base commune attribués à l'espace sans que la capsule les authentifie : jamais
+  // montrés. Ceux d'un élément commun (version précédente : rangé l'espace verrouillé) sont repris et
+  // dits ; ceux d'un élément illisible maintenant (contenu par un espace chiffré verrouillé) sont mis en
+  // attente (voir spacePending) ; les autres (élément lisible que la capsule ne range pas ainsi : rien
+  // d'honnête ne les écrit) ne sont pas repris, la base est réécrite sans eux, et c'est dit. Les
+  // rangements des espaces ordinaires sont tous gardés (voir mergeCapsule). Capsule d'avant la liste des
+  // partages : ceux d'alors (calculés ci-dessus) comptent comme authentifiés.
   const forMerge = capsule && !capsule.shared ? { ...capsule, shared } : capsule;
   const db0 = pickDb(s);
   const entries = forMerge ? { foreign: foreignEntries(db0, forMerge), late: lateEntries(db0, forMerge) } : null;
-  rawSet({ ...(forMerge ? dbPatch(mergeCapsule(db0, forMerge)) : {}), unlockedSpaces: [...openSpaces] });
-  if (capsule) sayOpened(wsId, capsule, shared, unsure ?? {}, entries?.foreign.length ?? 0);
+  const merged = forMerge ? mergeCapsule(db0, forMerge) : null;
+  const split = entries && merged ? splitForeign(merged, entries.foreign, entries.late) : null;
+  if (split) spacePending.set(wsId, split.pending);
+  rawSet({ ...(merged ? dbPatch(merged) : {}), unlockedSpaces: [...openSpaces] });
+  if (capsule) sayOpened(wsId, capsule, shared, unsure ?? {}, split ? { unknown: split.pending.length, unconfirmed: split.unconfirmed } : { unknown: 0, unconfirmed: 0 });
   if (entries) sayEntries(db0, wsId, entries.late);
+  // L'élément qu'un rangement en attente d'un AUTRE espace ouvert nomme est peut-être celui qui vient d'être ouvert.
+  resolvePending();
+}
+/**
+ * Rangements non repris, d'après la base fusionnée (capsule de l'espace comprise) : `pending`, ceux qui
+ * nomment un élément absent (contenu par un espace chiffré verrouillé — ce que faisait la version
+ * précédente quand on rangeait l'espace verrouillé — ou inexistant), gardés en attente ; `unconfirmed`,
+ * le nombre des autres (élément lisible : que l'espace garde déjà, autre nature ; rien d'honnête ne les
+ * écrit). Un doublon d'un rangement repris n'est ni gardé ni compté.
+ */
+function splitForeign(db: Database, foreign: WorkspaceItem[], late: WorkspaceItem[]): { pending: WorkspaceItem[]; unconfirmed: number } {
+  const lateKeys = new Set(late.map((i) => kindKey(i.kind, i.refId)));
+  const rest = foreign.filter((i) => !lateKeys.has(kindKey(i.kind, i.refId)));
+  const pending = rest.filter((i) => !knownId(db, i.refId));
+  return { pending, unconfirmed: rest.length - pending.length };
 }
 /** Capsules des autres espaces ouverts, telles que l'enregistrement les écrirait maintenant. */
 function otherOpenCapsules(wsId: string): Record<string, Capsule> {
@@ -1904,9 +1975,24 @@ function sayEntries(db: Database, wsId: string, late: WorkspaceItem[]): void {
   const plain = new Set(db.workspaces.filter((w) => !w.encrypted).map((w) => w.id));
   const wsName = (w: string) => db.workspaces.find((x) => x.id === w)?.name ?? 'un espace ordinaire';
   const placesOf = (i: WorkspaceItem) => [...new Set(db.wsItems.filter((x) => plain.has(x.workspaceId) && x.kind === i.kind && x.refId === i.refId).map((x) => wsName(x.workspaceId)))];
-  const stays = late.filter((i) => placesOf(i).length);
-  const sealed = late.filter((i) => !placesOf(i).length);
+  // Élément qu'un autre espace chiffré ouvert contient : il reste chiffré (dans l'un ou l'autre espace).
+  const keptBy = new Map<string, string>();
+  for (const [w, c] of Object.entries(otherOpenCapsules(wsId))) for (const k of capsuleHeldKeys(c)) if (!keptBy.has(k)) keptBy.set(k, w);
+  const holder = (i: WorkspaceItem) => keptBy.get(kindKey(i.kind, i.refId));
+  const kept = late.filter((i) => holder(i));
+  const stays = late.filter((i) => !holder(i) && placesOf(i).length);
+  const sealed = late.filter((i) => !holder(i) && !placesOf(i).length);
   const why = `pendant qu’il était verrouillé (version précédente de Marginalia, ou base modifiée hors de Marginalia)`;
+  if (kept.length) {
+    const many = kept.length > 1;
+    const where = [...new Set(kept.map((i) => wsName(holder(i)!)))].map((x) => `« ${x} »`).join(', ');
+    s.toast(
+      `${cap(labels(db, kept.map((i) => i.refId)) || 'un élément')} ${many ? 'avaient été rangés' : 'avait été rangé'} dans « ${name} » ${why} : ${many ? 'ils y sont repris, et restent chiffrés' : 'il y est repris, et reste chiffré'} ` +
+        `(contenu${many ? 's' : ''} par l’espace chiffré ${where} ; rien n’est retiré). Si ce n’est pas vous, retirez-${many ? 'les' : 'le'} de « ${name} ».`,
+      'info',
+      { label: 'OK', run: () => {} },
+    );
+  }
   if (stays.length) {
     const many = stays.length > 1;
     const where = [...new Set(stays.flatMap(placesOf))].map((x) => `« ${x} »`).join(', ');
@@ -1970,7 +2056,7 @@ const rangeable = (db: Database, id: string) => db.drafts.some((x) => x.id === i
  * redite) ; une capsule voisine illisible ou invérifiable ; et, pour une capsule d'avant la liste des
  * partages, ce qui est déjà commun.
  */
-function sayOpened(wsId: string, capsule: Capsule, shared: string[], unsure: Record<string, string>, foreign = 0): void {
+function sayOpened(wsId: string, capsule: Capsule, shared: string[], unsure: Record<string, string>, foreign: { unknown: number; unconfirmed: number } = { unknown: 0, unconfirmed: 0 }): void {
   const db = pickDb(useStore.getState());
   const ids = openSpaceIds(db);
   if (!ids.includes(wsId)) return;
@@ -1992,11 +2078,22 @@ function sayOpened(wsId: string, capsule: Capsule, shared: string[], unsure: Rec
       { label: 'OK', run: () => {} },
     );
   }
-  if (foreign) {
-    const many = foreign > 1;
+  if (foreign.unknown) {
+    // Ce que faisait la version précédente (rangé dans l'espace verrouillé un élément d'un autre espace
+    // chiffré, verrouillé à l'ouverture) : rien n'est retiré, rien n'est repris tant que l'élément n'est pas là.
+    const many = foreign.unknown > 1;
     s.toast(
-      `La base commune (en clair sur le disque) ajoutait ${many ? `${foreign} rangements` : 'un rangement'} à « ${name} » que le contenu chiffré de l’espace ne confirme pas : ${many ? 'ils ne sont pas repris' : 'il n’est pas repris'} (rien n’est montré ni retiré pour autant ; ${many ? 'les éléments restent' : 'l’élément reste'} là où ${many ? 'ils sont' : 'il est'}). ` +
-        'Une version précédente de Marginalia faisait de tels rangements quand on rangeait dans l’espace pendant qu’il était verrouillé un élément d’un autre espace chiffré ; sinon, la base a été modifiée hors de Marginalia. Pour ranger un élément ici, faites-le « ' + name + ' » ouvert.',
+      `${many ? `${foreign.unknown} rangements` : 'Un rangement'} dans « ${name} » ${many ? 'nomment des éléments qui ne sont' : 'nomme un élément qui n’est'} pas lisible${many ? 's' : ''} maintenant ` +
+        `(contenu${many ? 's' : ''} par un autre espace chiffré, verrouillé) : ${many ? 'ils sont gardés' : 'il est gardé'} en attente, sans rien montrer ni retirer, et ${many ? 'seront repris' : 'sera repris'} dans « ${name} » quand l’espace chiffré qui ${many ? 'les contient' : 'le contient'} sera ouvert en même temps que « ${name} ».`,
+      'info',
+      { label: 'OK', run: () => {} },
+    );
+  }
+  if (foreign.unconfirmed) {
+    const many = foreign.unconfirmed > 1;
+    s.toast(
+      `La base commune (en clair sur le disque) ajoutait ${many ? `${foreign.unconfirmed} rangements` : 'un rangement'} à « ${name} » que le contenu chiffré de l’espace ne confirme pas : ${many ? 'ils ne sont pas repris' : 'il n’est pas repris'} ` +
+        `(rien n’est montré ; ${many ? 'les éléments restent' : 'l’élément reste'} là où ${many ? 'ils sont' : 'il est'}). Pour ranger un élément ici, faites-le « ${name} » ouvert.`,
       'error',
       { label: 'OK', run: () => {} },
     );
@@ -2046,7 +2143,8 @@ function sayPinned(db: Database, wsId: string, c: Capsule): void {
     const o = other ? name(other) : '?';
     // Partage gardé (Capsule.shareItems) : honoré par l'autre espace à son ouverture ; l'élément devient
     // commun quand les deux espaces sont ouverts ensemble (chacun le garde tant que l'autre est verrouillé).
-    const tail = shared ? ` Il n’apparaît dans l’espace ordinaire que lorsque « ${name(wsId)} » est ouvert, ou « ${o} ».` : '';
+    // L'autre espace seul ne le montre pas forcément : il peut seulement le ranger, le contenu restant ici.
+    const tail = shared ? ` Tant qu’il n’est pas commun, il n’apparaît dans l’espace ordinaire que lorsque « ${name(wsId)} » est ouvert.` : '';
     useStore
       .getState()
       .toast(
@@ -2104,8 +2202,14 @@ export async function spaceClosing(wsId: string): Promise<void> {
     spaceMemory.delete(wsId);
     spaceUnsure.delete(wsId);
     spaceWords.delete(wsId);
+    // Rangements en attente : de nouveau dans le store, comme dans la base commune (écrits avec elle).
+    const pending = spacePending.get(wsId) ?? [];
+    spacePending.delete(wsId);
+    const rest = withoutCapsule(db, capsule);
+    const have = new Set(rest.wsItems.map((i) => i.id));
+    const back = pending.filter((i) => !have.has(i.id));
     // Les notifications encore affichées peuvent citer ce contenu, ou proposer de l'ouvrir : retirées.
-    rawSet({ ...dbPatch(withoutCapsule(db, capsule)), unlockedSpaces: [...openSpaces], toasts: [] });
+    rawSet({ ...dbPatch(back.length ? { ...rest, wsItems: [...rest.wsItems, ...back] } : rest), unlockedSpaces: [...openSpaces], toasts: [] });
     lastSaved = '';
     return;
   }
@@ -2120,6 +2224,14 @@ export async function spaceUnsealed(wsId: string): Promise<boolean | 'refused'> 
     forgetExits(wsId, openSpaces.size > 0);
     spaceMemory.delete(wsId);
     spaceUnsure.delete(wsId);
+    // Rangements en attente : de nouveau dans le store (ils sont restés dans la base commune).
+    const pending = spacePending.get(wsId) ?? [];
+    spacePending.delete(wsId);
+    if (pending.length) {
+      const have = new Set(useStore.getState().wsItems.map((i) => i.id));
+      const back = pending.filter((i) => !have.has(i.id));
+      if (back.length) rawSet({ wsItems: [...useStore.getState().wsItems, ...back] });
+    }
     // Plus chiffré : ses mots rejoignent le dictionnaire commun (comme son contenu, la base commune).
     const words = spaceWords.get(wsId);
     spaceWords.delete(wsId);

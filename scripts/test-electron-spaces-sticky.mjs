@@ -37,6 +37,11 @@
 //   26. carte faite par « Comparer deux livres » avec un livre de P : le nom de son auteur reste chiffré.
 //   27. ranger dans un espace chiffré verrouillé : refusé (dit), grisé dans les sélecteurs ; un rangement
 //      écrit par une version précédente pendant que l'espace était verrouillé est repris (dit).
+//   28. rangement ordinaire forgé (disque) de ce que P contient, mis dans un groupe ou déplacé seul vers un
+//      autre espace ordinaire : le journal de ce geste (au titre de l'élément) suit P ; rien dans db.json
+//      ni db.json.bak.
+//   29. même rangement forgé ; la personne déplace l'écrit de P vers Q, chiffré aussi (« Déplacer vers… ») :
+//      il passe de P à Q sans jamais être commun.
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-sticky.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -890,9 +895,15 @@ try {
     await H.capture();
     ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
     await H.idle();
-    // (Livre : déjà signalé, et noté dans la capsule, à cause de la fiche commune faite plus haut ; rien de
-    // nouveau à dire. Écrit : signalé à cette ouverture.)
-    const told = mode === 'draft' ? await H.said(/ne confirme pas/) : 'livre déjà signalé';
+    // (Livre : déjà noté dans la capsule — « stuck » — à cause de la fiche commune faite plus haut par la
+    // personne : rien de nouveau à dire, mais il faut qu'il le soit, et que P le contienne toujours. Écrit :
+    // signalé à cette ouverture.)
+    const told =
+      mode === 'draft'
+        ? await H.said(/ne confirme pas/)
+        : ((await capsuleOf(H, P)).c.stuck ?? []).includes(X) && (await holds(H, P, X)) && (await H.st((X) => window.__store.getState().books.some((b) => b.id === X), X))
+          ? 'livre déjà noté dans la capsule, toujours dans P'
+          : null;
     ok(!!told && (mode !== 'draft' || (/a pu être modifiée/.test(told) && /CONFIDENTIEL/.test(told))), `${tag} : rangement ordinaire forgé : pas un partage, l’élément reste chiffré${mode === 'draft' ? ', et c’est dit (l’élément nommé, P ouvert)' : ''}`, told);
     // Revue 9 : un rangement ordinaire n'est jamais retiré ni caché parce qu'il n'est pas authentifié.
     ok(await H.st(() => window.__store.getState().wsItems.some((i) => i.id === 'wsEvilO')), `${tag} : le rangement forgé reste (montré, P ouvert), sans être un partage`);
@@ -1185,6 +1196,101 @@ try {
     await H.quit();
     ok(!!late && /Ancien/.test(late) && !accused, `${tag} : rangement d’une version précédente : repris, et c’est dit (sans accuser personne)`, late);
     ok(kept && (await holds(H, P, D)) && !H.db().drafts.some((d) => d.id === D), `${tag} : l’écrit est maintenant dans P (capsule)`);
+  }
+
+  // ── 28. Rangement ordinaire forgé (disque) de ce que P contient : mis dans un groupe, ou déplacé seul vers O2 ──
+  // Le journal du geste porte le titre de l'élément (changements : identifiant du rangement seulement).
+  const inDbOrBak = (H, x) => inDb(H, x) || (fs.existsSync(H.DB + '.bak') && fs.readFileSync(H.DB + '.bak', 'utf8').includes(x));
+  for (const mode of ['group', 'move']) {
+    if (!want(28)) break;
+    const tag = `28. ${mode === 'group' ? 'groupe' : 'déplacé seul'}`;
+    const H = profile('evil' + mode);
+    await H.launch();
+    const { P, X, SEC } = await setupP(H, 'draft');
+    await H.encrypt(P);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    await H.st(() => window.__store.getState().createWorkspace('Ordinaire2').id);
+    await commonDoc(H, O);
+    await H.quit();
+    forgeItem(H, O, 'draft', X, 'wsEvilO');
+    await H.launch();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    await H.st((O) => window.__store.getState().navigate({ name: 'workspace', workspaceId: O, groupId: null }), O);
+    await H.page.waitForSelector('[data-sel-id="wsEvilO"]', { timeout: 15000 });
+    if (mode === 'group')
+      await H.st((O) => {
+        const s = window.__store.getState();
+        const g = s.createGroup(O, null, 'Mon groupe');
+        window.__store.getState().moveWsItem('wsEvilO', g.id);
+      }, O);
+    else {
+      await H.page.click('[data-sel-id="wsEvilO"]', { button: 'right' });
+      await H.page.getByRole('menuitem', { name: 'Déplacer vers…' }).click();
+      await H.page.waitForSelector('.ws-move-list');
+      await H.page.locator('.ws-move-row.ws-move-space', { hasText: 'Ordinaire2' }).click();
+    }
+    await settle(H);
+    const gestured = await H.st(() => window.__store.getState().wsItems.find((i) => i.id === 'wsEvilO'));
+    ok(!!gestured && (mode === 'group' ? !!gestured.groupId : gestured.workspaceId !== O), `${tag} : le geste est fait`, gestured);
+    ok(!SEC.some((x) => inDbOrBak(H, x)), `${tag} : P ouvert : ni titre dans db.json (journal compris) ni dans db.json.bak`, SEC.filter((x) => inDbOrBak(H, x)));
+    await H.quit();
+    ok(!SEC.some((x) => inDbOrBak(H, x)) && sealedX(H, 'draft', X), `${tag} : app fermée : rien en clair, fichier scellé`);
+    await H.launch();
+    ok(await H.unlockUi(P), `${tag} : relance, P déverrouillé`);
+    await H.idle();
+    const hist = await H.st(() => window.__store.getState().activity.some((e) => e.refId === 'wsEvilO'));
+    ok(hist, `${tag} : l’entrée du journal est gardée avec P (visible P ouvert)`);
+    await H.quit();
+  }
+
+  // ── 29. Rangement ordinaire forgé d'un écrit que P contient ; la personne le déplace de P vers Q (chiffré) ──
+  if (want(29)) {
+    const tag = '29. P vers Q';
+    const H = profile('evilmv');
+    await H.launch();
+    const { P, X, SEC } = await setupP(H, 'draft');
+    const Q = await H.st(async () => {
+      const st = () => window.__store.getState();
+      const q = st().createWorkspace('Autre').id;
+      st().navigate({ name: 'workspace', workspaceId: q, groupId: null });
+      await new Promise((r) => setTimeout(r, 300));
+      await st().importFiles([{ name: 'Remplissage.md', data: new TextEncoder().encode('# Remplissage\n\nTexte.\n').buffer }]);
+      const d = st().drafts.find((x) => x.title.startsWith('Remplissage'));
+      if (!st().wsItems.some((i) => i.workspaceId === q && i.refId === d.id)) st().addToWorkspace(q, null, 'draft', d.id);
+      return q;
+    });
+    await settle(H);
+    await H.encrypt(P);
+    await H.encrypt(Q, false);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    await settle(H);
+    await H.quit();
+    forgeItem(H, O, 'draft', X, 'wsEvilO');
+    await H.launch();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    ok(await H.unlockUi(Q), `${tag} : Q déverrouillé`);
+    await H.idle();
+    const pItem = await H.st(({ P, X }) => window.__store.getState().wsItems.find((i) => i.workspaceId === P && i.refId === X).id, { P, X });
+    await H.st((P) => window.__store.getState().navigate({ name: 'workspace', workspaceId: P, groupId: null }), P);
+    await H.page.waitForSelector(`[data-sel-id="${pItem}"]`, { timeout: 15000 });
+    await H.page.click(`[data-sel-id="${pItem}"]`, { button: 'right' });
+    await H.page.getByRole('menuitem', { name: 'Déplacer vers…' }).click();
+    await H.page.waitForSelector('.ws-move-list');
+    await H.page.locator('.ws-move-row.ws-move-space', { hasText: 'Autre' }).click();
+    await settle(H);
+    const where = await H.st((X) => window.__store.getState().wsItems.filter((i) => i.refId === X).map((i) => i.workspaceId), X);
+    ok(where.includes(Q) && !where.includes(P), `${tag} : rangé dans Q, plus dans P`, where);
+    ok(!SEC.some((x) => inDbOrBak(H, x)) && sealedX(H, 'draft', X), `${tag} : déplacé : ni titre dans db.json ni db.json.bak, fichier scellé`, SEC.filter((x) => inDbOrBak(H, x)));
+    await H.quit();
+    ok(!SEC.some((x) => inDbOrBak(H, x)) && sealedX(H, 'draft', X), `${tag} : app fermée : rien en clair`);
+    await H.launch();
+    ok(await H.unlockUi(Q), `${tag} : relance, Q seul`);
+    await H.idle();
+    ok(await H.st((X) => window.__store.getState().drafts.some((d) => d.id === X), X), `${tag} : relance, Q seul : l’écrit est dans Q`);
+    await H.quit();
+    ok(!SEC.some((x) => inDbOrBak(H, x)) && (await holds(H, Q, X)), `${tag} : la capsule de Q le contient ; rien en clair`);
   }
 } catch (e) {
   console.log('ÉCHEC exception — ' + (e && e.stack ? e.stack : e));

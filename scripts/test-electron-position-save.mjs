@@ -258,6 +258,19 @@ try {
     await sleep(300);
   }
 
+  // ── 6d. Fin de session Windows (arrêt, redémarrage, déconnexion) juste après une position ──
+  // Ni « close » ni before-quit n'arrivent alors (doc d'Electron) : seuls les événements de fin de session
+  // de la fenêtre. Simulés ici (émis sur la fenêtre, comme le ferait Electron sous Windows).
+  for (const ev of ['query-session-end', 'session-end']) {
+    await sleep(2500);
+    const p = await setPos();
+    await sleep(300);
+    ok(!sameJson(diskBook().position, p), `${ev} : position pas encore écrite`);
+    await app.evaluate(({ BrowserWindow }, e) => BrowserWindow.getAllWindows()[0].emit(e, { preventDefault() {}, reasons: ['shutdown'] }), ev);
+    const t = await diskPosWithin(p, 2500);
+    ok(t !== null, `fin de session Windows (${ev}) : position écrite tout de suite`, { ms: t });
+  }
+
   // ── 7. Export d'une sauvegarde complète juste après une position ──
   {
     await sleep(2500);

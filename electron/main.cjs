@@ -6052,6 +6052,18 @@ function createWindow() {
         if (!win.isDestroyed()) win.close();
       });
   });
+  // Windows : arrêt, redémarrage ou fermeture de session. Ni « close » ni before-quit n'arrivent alors
+  // (le système termine le processus) : le rendu écrit tout de suite ce qui attend, position de lecture
+  // comprise (sinon espacée de 20 s), dès que le système annonce la fin de session.
+  let sessionEnding = null;
+  const onSessionEnd = () => {
+    sessionEnding ||= flushRenderer(win)
+      .then(() => waitSaves())
+      .catch((e) => diag('base', 'fin de session', e && e.message))
+      .finally(() => (sessionEnding = null));
+  };
+  win.on('query-session-end', onSessionEnd);
+  win.on('session-end', onSessionEnd);
 
   // Plantage du rendu : la base est sur le disque ; on propose de recharger la fenêtre.
   win.webContents.on('render-process-gone', async (_e, details) => {

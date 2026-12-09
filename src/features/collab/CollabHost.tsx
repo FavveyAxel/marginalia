@@ -1,5 +1,5 @@
 // Fenêtres de « Travailler à plusieurs », montées une fois pour toute l'application :
-//  - « Travailler à plusieurs » (hôte) : prénom et couleur, puis le code « 735-700 », les présents,
+//  - « Travailler à plusieurs » (hôte) : prénom et couleur, puis le code « ABCD-EFGH-JKMN », les présents,
 //    les demandes à accepter, « Arrêter le partage » ;
 //  - « Rejoindre un espace partagé » (invité) : prénom et couleur, code, attente de l'accord, arrivée ;
 //  - les demandes reçues quand la fenêtre de l'hôte est fermée (en bas à droite).
@@ -10,9 +10,10 @@ import type { WorkspaceItemKind } from '../../lib/types';
 import { host, type CollabMember, type CollabRequest } from '../../lib/platform';
 import { useStore } from '../../lib/store';
 import { errorMessage } from '../share/shareUi';
-import { BigCode, Bridge, Steps, Trouble } from '../share/shareVisuals';
+import { BigCode, Bridge, CodeField, Steps, Trouble } from '../share/shareVisuals';
+import { groupCode, OLD_CODE_MESSAGE, OLD_PEER_HOST_MESSAGE, oldFormat, readCodeInput, type CodeInput } from '../../lib/shareCode';
 import type { Choice } from './docxMerge';
-import { COLLAB_COLORS, dashed, isLiveIn, ALL_PERMS, PERM_ITEMS, permText, readProfile, stopCollab, useCollab, writeProfile, type CollabPerm, type CollabProfile } from './collabState';
+import { COLLAB_COLORS, isLiveIn, ALL_PERMS, PERM_ITEMS, permText, readProfile, stopCollab, useCollab, writeProfile, type CollabPerm, type CollabProfile } from './collabState';
 import '../inbox/inbox.css';
 import '../share/share.css';
 import './collab.css';
@@ -476,7 +477,7 @@ function CollabPanel({ workspaceId, onClose }: { workspaceId: string; onClose: (
                 items={[
                   { icon: <Upload size={18} />, label: 'Importer' },
                   { icon: <Users size={18} />, label: 'Rejoindre un espace partagé' },
-                  { icon: <span className="br-step-code">{c.code.slice(0, 3)}</span>, label: <>Saisir <strong>{c.code.slice(0, 3)}-{c.code.slice(3)}</strong></> },
+                  { icon: <span className="br-step-code">{c.code.slice(0, 4)}</span>, label: <>Saisir <strong>{groupCode(c.code)}</strong></> },
                 ]}
               />
             )}
@@ -551,7 +552,8 @@ type JoinStep = { s: 'form' } | { s: 'finding' } | { s: 'asking'; title: string;
 function JoinDialog({ onClose }: { onClose: () => void }) {
   const c = useCollab();
   const [profile, setProfile] = useState<CollabProfile>(() => readProfile() ?? { name: '', color: COLLAB_COLORS[1] });
-  const [code, setCode] = useState('');
+  const [input, setInput] = useState<CodeInput>(() => readCodeInput(''));
+  const code = input.chars;
   const [manual, setManual] = useState(false);
   const [address, setAddress] = useState('');
   const [step, setStep] = useState<JoinStep>({ s: 'form' });
@@ -581,7 +583,8 @@ function JoinDialog({ onClose }: { onClose: () => void }) {
   const go = async (digits = code) => {
     const p = { name: profile.name.trim(), color: profile.color };
     if (!p.name) return setError('Indiquez votre prénom : il s’affiche à côté de votre curseur.');
-    if (digits.length !== 6 || waitUntil > Date.now()) return;
+    if (oldFormat(digits)) return setError(OLD_CODE_MESSAGE); // ancien code : jamais envoyé
+    if (!readCodeInput(digits).ok || waitUntil > Date.now()) return; // jamais un autre code que celui saisi
     writeProfile(p);
     setError(null);
     setStep({ s: 'finding' });
@@ -605,10 +608,9 @@ function JoinDialog({ onClose }: { onClose: () => void }) {
       }
     }
   };
-  const onCode = (raw: string) => {
-    const only = raw.replace(/\D/g, '').slice(0, 6);
-    setCode(only);
-    setError(null);
+  const onCode = (v: CodeInput) => {
+    setInput(v);
+    setError(v.problem);
   };
 
   let content: JSX.Element;
@@ -621,23 +623,10 @@ function JoinDialog({ onClose }: { onClose: () => void }) {
           items={[
             { icon: <MoreHorizontal size={18} />, label: 'Menu de l’espace' },
             { icon: <Users size={18} />, label: 'Travailler à plusieurs' },
-            { icon: <span className="br-step-code">123</span>, label: 'Le code s’affiche' },
+            { icon: <span className="br-step-code">ABCD</span>, label: 'Le code s’affiche' },
           ]}
         />
-        <input
-          className="sh-code-input"
-          inputMode="numeric"
-          autoComplete="one-time-code"
-          placeholder="000-000"
-          maxLength={9}
-          value={dashed(code)}
-          aria-label="Code à 6 chiffres"
-          disabled={finding}
-          onChange={(e) => onCode(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && code.length === 6 && !waitLeft && void go()}
-          spellCheck={false}
-          data-testid="join-code"
-        />
+        <CodeField value={input.shown} disabled={finding} onChange={onCode} onEnter={() => (input.ok || oldFormat(code)) && !waitLeft && void go()} testid="join-code" />
         {manual && (
           <label className="sh-addr">
             <span>Adresse affichée par l’hôte</span>
@@ -652,7 +641,7 @@ function JoinDialog({ onClose }: { onClose: () => void }) {
               <button className="sh-link" onClick={() => setManual((m) => !m)}>{manual ? 'Chercher sur le réseau' : 'Saisir une adresse'}</button>
             </Trouble>
             <span className="spacer" />
-            <button className="btn btn-primary" disabled={code.length !== 6 || waitLeft > 0} onClick={() => void go()} data-testid="join-go">
+            <button className="btn btn-primary" disabled={(!input.ok && !oldFormat(code)) || waitLeft > 0} onClick={() => void go()} data-testid="join-go">
               {waitLeft > 0 ? `Rejoindre (${waitLeft} s)` : 'Rejoindre'}
             </button>
           </div>

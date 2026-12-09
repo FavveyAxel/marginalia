@@ -57,10 +57,10 @@ const rawHold = (port, text, ms) =>
   });
 
 const ev = [];
-const host = C.createCollabHost({ emit: (e) => ev.push(e), port: 5760, udpPort: 5761, scrypt: COST, waitMs: 0, headersTimeoutMs: 1000, requestTimeoutMs: 1500, httpCheckMs: 200, awayMs: 60000 });
+const host = C.createCollabHost({ emit: (e) => ev.push(e), port: 6126, udpPort: 6127, scrypt: COST, waitMs: 0, headersTimeoutMs: 1000, requestTimeoutMs: 1500, httpCheckMs: 200, awayMs: 60000 });
 const st = await host.start({ meta: { title: 'Essai' }, profile: { name: 'Hôte' } });
 const P = st.port;
-const HELLO = '/mg-collab/v1/hello';
+const HELLO = '/mg-collab/v2/hello';
 
 // ── 1. En-tête Host ──
 ok((await get(P, HELLO)) === 200, 'Host « 127.0.0.1:port » (invité par adresse) → 200');
@@ -70,15 +70,20 @@ ok((await get(P, HELLO, { host: '[fe80::1]:47804' })) === 200, 'Host « [IPv6]:p
 ok((await get(P, HELLO, { host: 'evil.example' })) === 403, 'Host « evil.example » (DNS rebinding) → 403');
 ok((await get(P, HELLO, { host: 'evil.example:47804' })) === 403, 'Host « evil.example:port » → 403');
 ok((await get(P, HELLO, { host: 'pc-de-lea.local:47804' })) === 403, 'Host nom mDNS → 403 (aucun invité ne s’en sert)');
-const up = await rawHold(P, 'GET /mg-collab/v1/link?hs=x HTTP/1.1\r\nHost: evil.example\r\nConnection: Upgrade\r\nUpgrade: mg-collab\r\n\r\n', 3000);
+// Ancien protocole (v1, code à 6 chiffres) : plus servi, réponse « mettez à jour » (426), y compris en « Upgrade ».
+ok((await get(P, '/mg-collab/v1/hello')) === 426, 'ancien chemin /mg-collab/v1/hello → 426 (ancienne version)');
+ok((await get(P, '/mg-collab/v1/open')) === 426, 'ancien chemin /mg-collab/v1/open → 426');
+const upOld = await rawHold(P, 'GET /mg-collab/v1/link?hs=x HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: mg-collab\r\n\r\n', 3000);
+ok(/^HTTP\/1\.1 426/.test(upOld.reply), '« Upgrade » sur l’ancien chemin /mg-collab/v1/link → 426', upOld.reply);
+const up = await rawHold(P, 'GET /mg-collab/v2/link?hs=x HTTP/1.1\r\nHost: evil.example\r\nConnection: Upgrade\r\nUpgrade: mg-collab\r\n\r\n', 3000);
 ok(/^HTTP\/1\.1 403/.test(up.reply), '« Upgrade » avec Host « evil.example » → 403', up.reply);
 
 // ── 2. Délais avant le canal ──
-const slow = await rawHold(P, 'POST /mg-collab/v1/open HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{', 6000);
+const slow = await rawHold(P, 'POST /mg-collab/v2/open HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{', 6000);
 ok(slow.closedAfter !== null && slow.closedAfter < 4000, 'corps goutte à goutte sur /open : connexion coupée', slow);
 const mute = await rawHold(P, '', 6000);
 ok(mute.closedAfter !== null && mute.closedAfter < 4000, 'connexion muette : coupée', mute);
-const halfHead = await rawHold(P, 'GET /mg-collab/v1/hello HTTP/1.1\r\nHost: 127.0.0.1\r\n', 6000);
+const halfHead = await rawHold(P, 'GET /mg-collab/v2/hello HTTP/1.1\r\nHost: 127.0.0.1\r\n', 6000);
 ok(halfHead.closedAfter !== null && halfHead.closedAfter < 4000, 'en-têtes jamais terminés : coupée', halfHead);
 
 // ── 3. Un vrai invité : accord tardif (plus long que les délais), puis canal qui dure ──

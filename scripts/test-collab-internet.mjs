@@ -2,10 +2,12 @@
 // (electron/collab-iroh.cjs), en Node pur, sans réseau local commun : la découverte locale ne trouve
 // rien, l'invité retrouve l'hôte par le seul code (annuaire en mémoire à la place de celui de n0, iroh
 // en 127.0.0.1 sans relais : le conteneur de test n'a pas accès à Internet).
-// Vérifie : rejoindre avec le code à 6 chiffres ; accord de l'hôte ; messages dans les deux sens ;
+// Vérifie : rejoindre avec le code de 12 caractères ; accord de l'hôte ; messages dans les deux sens ;
 // 5 Mo d'un coup ; coupure puis reconnexion (nouveau flux iroh) ; nouveau code (l'ancien point d'accès
 // sert encore aux reconnexions) ; code faux → introuvable puis 10 s d'attente ; rien de lisible dans
-// ce qui part sur les flux iroh (ni code, ni prénoms, ni titre, ni contenu) ; réglage coupé → local seul.
+// ce qui part sur les flux iroh (ni code, ni prénoms, ni titre, ni contenu) ; réglage coupé → local seul ;
+// pairs non authentifiés : délais du premier flux et de la preuve, places bornées (arrivées simultanées
+// comprises), éviction du plus ancien inactif ; un membre prouvé n'est jamais coupé.
 // Lancer : node scripts/test-collab-internet.mjs
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -47,7 +49,7 @@ const hostNet = mkNet();
 ok(hostNet.supported(), 'module iroh chargé', hostNet.loadError && hostNet.loadError.message);
 
 const hostEv = [];
-const host = collab.createCollabHost({ emit: (e) => hostEv.push(e), port: 0, udpPort: 47900 + Math.floor(Math.random() * 50), awayMs: 8000, waitMs: 0, scrypt: COST, internet: hostNet });
+const host = collab.createCollabHost({ emit: (e) => hostEv.push(e), port: 0, udpPort: 6128 + Math.floor(Math.random() * 4), awayMs: 8000, waitMs: 0, scrypt: COST, internet: hostNet });
 const mkGuest = (name, extra = {}) => {
   const ev = [];
   const net = mkNet();
@@ -56,7 +58,7 @@ const mkGuest = (name, extra = {}) => {
 };
 
 const st = await host.start({ meta: { title: 'Parjure', shareId: 'ws-abc' }, profile: { name: 'Léa', color: '#c2410c' } });
-ok(st.open && /^\d{6}$/.test(st.code) && st.internet === true, 'session ouverte avec un code à 6 chiffres, joignable par Internet', { code: st.code, internet: st.internet });
+ok(st.open && /^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{12}$/.test(st.code) && st.internet === true, 'session ouverte avec un code de 12 caractères, joignable par Internet', { code: st.code, internet: st.internet });
 
 // ── 1. Rejoindre par Internet avec le code ──
 const marc = mkGuest('Marc');
@@ -96,7 +98,7 @@ ok(Buffer.from(hostEv.filter((e) => e.type === 'message')[1].bytes).toString() =
 
 // ── 4. Code faux : introuvable, puis 10 s d'attente ──
 const intrus = mkGuest('Intrus');
-const wrong = String((Number(st.code) + 1) % 1e6).padStart(6, '0');
+const wrong = st.code.slice(0, 11) + (st.code[11] === 'Z' ? 'Y' : 'Z'); // un seul caractère de différence
 const tw = Date.now();
 const e1 = await errOf(intrus.g.find(wrong, { profile: { name: 'Intrus' } }));
 ok(e1 && e1.code === 'not-found' && /ni sur ce réseau ni par Internet/.test(e1.message), 'code faux : « Aucune session trouvée… ni par Internet »', [e1 && e1.message, Date.now() - tw]);
@@ -144,5 +146,87 @@ ok(await until(() => registry.size === 0, 4000), 'hôte arrêté : plus aucun po
 await wait(300);
 for (const x of [marc, ines, intrus, late]) await x.net.shutdown();
 await hostNet.shutdown();
+// ── 8. Pairs iroh non authentifiés : délais, éviction, places ; un membre authentifié n'est jamais coupé ──
+{
+  const reg2 = new Map();
+  const nets = [];
+  const mk2 = (extra = {}) => {
+    const n = iroh.createInternet({ local: true, registry: reg2, scrypt: COST, dialMs: 3000, ...extra });
+    nets.push(n);
+    return n;
+  };
+  const hello = async (c) => {
+    try {
+      const s = await c.stream();
+      s.write('GET /mg-collab/v2/hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+      return await new Promise((r) => {
+        let d = '';
+        s.on('data', (b) => (d += b));
+        s.on('end', () => r(/ 200 /.test(d)));
+        s.on('error', () => r(false));
+        setTimeout(() => r(false), 3000);
+      });
+    } catch {
+      return false;
+    }
+  };
+  const mkHost = async (net) => {
+    const ev = [];
+    const h = collab.createCollabHost({ emit: (e) => ev.push(e), port: 0, udpPort: 6128 + Math.floor(Math.random() * 4), waitMs: 0, scrypt: COST, internet: net });
+    const s = await h.start({ meta: { title: 'T8' }, profile: { name: 'H8' } });
+    await until(() => h.info().internet, 10000);
+    return { h, ev, code: s.code };
+  };
+  // a. Délais : premier flux (peerStreamMs), preuve (peerAuthMs) ; un membre prouvé reste.
+  const A = await mkHost(mk2({ peerStreamMs: 800, peerAuthMs: 2500 }));
+  const c1 = await mk2().dial(A.code, 'collab');
+  const quick = await mk2().dial(A.code, 'collab');
+  await wait(300);
+  ok(await hello(quick), 'pair iroh : premier flux à 300 ms (sous le délai) → servi');
+  await wait(1200);
+  ok(!(await hello(c1)), 'pair iroh sans flux au-delà du délai du premier flux : coupé');
+  const c2 = await mk2().dial(A.code, 'collab');
+  ok(await hello(c2), 'pair iroh avec un flux mais sans preuve : servi d’abord');
+  await wait(2800);
+  ok(!(await hello(c2)), 'pair iroh sans preuve au-delà du délai d’authentification : coupé');
+  // Membre par Internet (preuve vérifiée → grant → mgGrant) : encore là bien après le délai d'authentification.
+  const gev = [];
+  const gm = collab.createCollabGuest({ emit: (e) => gev.push(e), targets: () => [], discoverMs: 300, waitMs: 0, scrypt: COST, internet: mk2() });
+  const found = await gm.find(A.code, { profile: { name: 'Membre' } });
+  await until(() => A.ev.some((e) => e.type === 'request'));
+  const rq = A.ev.find((e) => e.type === 'request');
+  const joining = gm.join(found.ticket);
+  A.h.accept(rq.reqId);
+  await joining;
+  await wait(4000);
+  const before = gev.filter((e) => e.type === 'message').length;
+  A.h.send('all', Buffer.from('apres-le-delai'));
+  const got = await until(() => gev.filter((e) => e.type === 'message').length > before, 3000);
+  const resumed = gev.filter((e) => e.type === 'hello' && e.resumed).length;
+  const links = gev.filter((e) => e.type === 'link' && e.state !== 'connected').length;
+  ok(got && resumed === 0 && links === 0, 'membre par Internet : jamais coupé par le délai d’authentification (preuve → grant)', { got, resumed, links });
+  gm.leave();
+  A.h.stop('closed');
+  // b. Places (maxPeers 3) : arrivées simultanées bornées ; pendant la grâce, refus clair ; ensuite, le plus
+  //    ancien pair non authentifié cède sa place à un vrai invité.
+  const B = await mkHost(mk2({ maxPeers: 3, peerGraceMs: 400, peerStreamMs: 20000, peerAuthMs: 30000 }));
+  const burst = await Promise.all(Array.from({ length: 6 }, () => mk2().dial(B.code, 'collab').then((c) => ({ c }), (e) => ({ e }))));
+  const admitted = burst.filter((x) => x.c);
+  const full = burst.filter((x) => x.e && x.e.code === 'MG_FULL');
+  ok(admitted.length === 3 && full.length === 3, '6 arrivées simultanées pour 3 places : 3 admises, 3 refusées « plein » (poignées de main comptées)', { admitted: admitted.length, full: full.length, other: burst.filter((x) => x.e && x.e.code !== 'MG_FULL').map((x) => x.e.code) });
+  const early = await errOf(mk2().dial(B.code, 'collab'));
+  ok(early && early.code === 'MG_FULL', 'places pleines de pairs récents (moins que la grâce) : refus « plein », pas « introuvable »', early && early.code);
+  await wait(600);
+  const g2 = collab.createCollabGuest({ emit: () => {}, targets: () => [], discoverMs: 300, waitMs: 0, scrypt: COST, internet: mk2() });
+  const e2 = await errOf(g2.find(B.code, { profile: { name: 'Invité' } }));
+  ok(e2 === null, 'places pleines de pairs inactifs (plus que la grâce) : un vrai invité trouve la session (le plus ancien cède)', e2 && e2.message);
+  let alive = 0;
+  for (const x of admitted) if (await hello(x.c)) alive++;
+  ok(alive === 2, 'un seul pair inactif a cédé sa place', alive);
+  g2.leave();
+  B.h.stop('closed');
+  await wait(300);
+  for (const n of nets) await n.shutdown();
+}
 console.log(process.exitCode ? '\nDes vérifications ont échoué.' : '\nToutes les vérifications sont passées.');
 process.exit(process.exitCode || 0);

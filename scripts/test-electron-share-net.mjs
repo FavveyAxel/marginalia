@@ -1,4 +1,4 @@
-// Partage entre deux Marginalia par code à 6 chiffres, de bout en bout : deux processus Electron (deux
+// Partage entre deux Marginalia par code de 12 caractères, de bout en bout : deux processus Electron (deux
 // dossiers de données distincts, donc deux verrous d'instance unique), réseau local simulé par
 // MARGINALIA_E2E_LAN=127.0.0.1. L'un appelle window.marginalia.shareNet.sendStart, l'autre find (par
 // diffusion UDP) puis receive ; l'émetteur accepte la demande ; empreintes SHA-256 identiques. Puis :
@@ -60,7 +60,7 @@ try {
     const info = await window.marginalia.shareNet.sendStart(b, { title: 'Carnet de lecture', counts: { notes: 12, passages: 34 }, size });
     return { info, hash };
   }, SIZE);
-  ok(/^\d{6}$/.test(sent.info.code) && sent.info.port > 0 && sent.info.discovery, 'émetteur : code et port', { code: sent.info.code, port: sent.info.port, addresses: sent.info.addresses });
+  ok(/^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{12}$/.test(sent.info.code) && sent.info.port > 0 && sent.info.discovery, 'émetteur : code et port', { code: sent.info.code, port: sent.info.port, addresses: sent.info.addresses });
   // scrypt dans le processus principal d'Electron (BoringSSL) : temps consigné dans le journal local.
   await A.page.waitForTimeout(300);
   const log = fs.readFileSync(path.join(A.home, 'donnees/diagnostic.log'), 'utf8');
@@ -104,7 +104,7 @@ try {
   ok(/L’envoi a été refusé\./.test(r2), 'destinataire : « L’envoi a été refusé. »', r2);
 
   // ── 3. Code faux, puis arrêt de l'envoi ──
-  const wrong = String((Number(s2.code) + 1) % 1000000).padStart(6, '0');
+  const wrong = s2.code.slice(0, 11) + (s2.code[11] === 'Z' ? 'Y' : 'Z');
   const r3 = await B.page.evaluate(([code, addr]) => window.marginalia.shareNet.find(code, addr).then(() => 'trouvé', (e) => String(e && e.message)), [wrong, `127.0.0.1:${s2.port}`]);
   ok(/Code incorrect/.test(r3), 'code faux : « Code incorrect »', r3);
   await A.page.evaluate(() => window.marginalia.shareNet.sendStop());

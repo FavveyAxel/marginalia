@@ -351,7 +351,7 @@ api.sendToPhone = {
     return () => ipcRenderer.removeListener('marginalia:send', handler);
   },
 };
-// Partage entre deux Marginalia par code à 6 chiffres (réseau local) : octets opaques, chiffrés.
+// Partage entre deux Marginalia par code de 12 caractères (réseau local ou Internet) : octets opaques, chiffrés.
 api.shareNet = {
   sendStart: (bytes, meta) => ipcRenderer.invoke('marginalia:shareSendStart', bytes, meta),
   sendStop: () => ipcRenderer.invoke('marginalia:shareSendStop'),

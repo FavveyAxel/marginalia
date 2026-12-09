@@ -81,6 +81,8 @@ export interface SpellTimings {
 /** Délai avant d'arrêter le worker une fois le dernier éditeur fermé. */
 const WORKER_IDLE_MS = 30_000;
 const WORKER_BUSY_RETRY_MS = 5_000;
+/** Report maximal de l'arrêt (démarrage ou requête sans réponse) avant arrêt forcé. */
+const WORKER_BUSY_CAP_MS = 60_000;
 
 type Pending = { resolve: (v: SpellResponse) => void; reject: (e: Error) => void };
 
@@ -135,7 +137,11 @@ class SpellClient {
           else p.resolve(m);
         }
       };
-      w.onerror = (e) => reject(new Error(e.message || 'Correcteur indisponible'));
+      w.onerror = (e) => {
+        const err = new Error(e.message || 'Correcteur indisponible');
+        reject(err); // sans effet si le worker était déjà prêt
+        if (this.worker === w && this.workerReady) this.stopWorker(err.message); // plantage après démarrage
+      };
       const abs = (u: string) => new URL(u, document.baseURI).href;
       const personal = [...new Set([...personalWords(), ...openSpaceWords()])];
       this.sent = new Set(personal);
@@ -148,6 +154,8 @@ class SpellClient {
       this.workerReady = false;
       this.readyP = null;
     });
+    // Appel tardif sans éditeur ouvert : le worker doit quand même finir par s'arrêter.
+    if (this.users === 0) this.armIdleStop(this.idleMs);
     return this.readyP;
   }
 
@@ -168,25 +176,42 @@ class SpellClient {
   release(): void {
     this.users = Math.max(0, this.users - 1);
     if (this.users > 0 || !this.worker) return;
-    this.armIdleStop(WORKER_IDLE_MS);
+    this.armIdleStop(this.idleMs);
   }
 
-  private armIdleStop(ms: number): void {
+  /** Délais (modifiables par les tests). */
+  idleMs = WORKER_IDLE_MS;
+  busyRetryMs = WORKER_BUSY_RETRY_MS;
+  busyCapMs = WORKER_BUSY_CAP_MS;
+
+  /** Arrête le worker ; les requêtes encore en attente sont rejetées (jamais laissées pendantes). */
+  private stopWorker(reason: string): void {
+    this.worker?.terminate();
+    this.worker = null;
+    this.workerReady = false;
+    this.readyP = null;
+    // le worker suivant repart de zéro (noms propres appris, mots ajoutés) : le cache n'est plus fiable
+    this.epoch = 0;
+    this.cache.clear();
+    for (const p of this.pending.values()) p.reject(new Error(reason));
+    this.pending.clear();
+  }
+
+  private armIdleStop(ms: number, waited = 0): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       if (this.users > 0 || !this.worker) return;
       if (!this.workerReady || this.pending.size > 0) {
-        this.armIdleStop(WORKER_BUSY_RETRY_MS);
+        // report borné : un démarrage ou une requête qui ne répond jamais n'immobilise pas le worker
+        if (waited < this.busyCapMs) {
+          this.armIdleStop(this.busyRetryMs, waited + ms);
+          return;
+        }
+        this.stopWorker('Correcteur arrêté');
         return;
       }
-      this.worker.terminate();
-      this.worker = null;
-      this.workerReady = false;
-      this.readyP = null;
-      // le worker suivant repart de zéro (noms propres appris, mots ajoutés) : le cache n'est plus fiable
-      this.epoch = 0;
-      this.cache.clear();
+      this.stopWorker('Correcteur arrêté');
     }, ms);
   }
 

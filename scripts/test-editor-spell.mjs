@@ -291,6 +291,41 @@ try {
   console.log('  retour dans l’éditeur :', JSON.stringify(back));
   check('Worker : redémarre au retour et vérifie correctement', back.worker && back.ready && back.words.includes('consience') && back.words.includes('philosofie'), JSON.stringify(back));
 
+  // ── 6c. Arrêt borné, plantage du worker, appel tardif (délais raccourcis par le test) ──
+  const hung = await page.evaluate(async () => {
+    const c = window.__spell.client;
+    c.idleMs = 1000; c.busyRetryMs = 500; c.busyCapMs = 3000;
+    let rejected = null;
+    c.pending.set(-2, { resolve() {}, reject(e) { rejected = e.message; } }); // requête qui ne répondra jamais
+    c.release();
+    await new Promise((r) => setTimeout(r, 7000));
+    return { worker: !!c.worker, pending: c.pending.size, rejected };
+  });
+  check('Requête sans réponse : worker arrêté après le plafond, promesse rejetée, pending vidé', !hung.worker && hung.pending === 0 && !!hung.rejected, JSON.stringify(hung));
+  const crashed = await page.evaluate(async () => {
+    const c = window.__spell.client;
+    c.retain();
+    await c.check([{ id: 'a', text: 'consience' }]); // redémarre le worker
+    let rejected = null;
+    c.pending.set(-3, { resolve() {}, reject(e) { rejected = e.message; } });
+    c.worker.dispatchEvent(new ErrorEvent('error', { message: 'boum' })); // plantage simulé après démarrage
+    return { worker: !!c.worker, pending: c.pending.size, rejected };
+  });
+  check('Plantage du worker : pending rejeté et vidé, worker retiré', !crashed.worker && crashed.pending === 0 && crashed.rejected === 'boum', JSON.stringify(crashed));
+  const late = await page.evaluate(async () => {
+    const c = window.__spell.client;
+    c.busyCapMs = 30000; // plus long que le démarrage du dictionnaire (~5 s)
+    c.release(); // plus d'éditeur (aucun worker)
+    const r = await c.check([{ id: 'a', text: 'consience' }]); // appel tardif : relance un worker
+    const started = !!c.worker;
+    await new Promise((r2) => setTimeout(r2, 3000));
+    const out = { answered: r.length === 1 && r[0].misses.length === 1, started, worker: !!c.worker };
+    c.idleMs = 30000; c.busyRetryMs = 5000; c.busyCapMs = 60000;
+    c.retain(); // remet l'éditeur
+    return out;
+  });
+  check('Appel tardif sans éditeur : répondu, puis worker arrêté après le délai', late.answered && late.started && !late.worker, JSON.stringify(late));
+
   // ── 7. Frappe non bloquée pendant le chargement ? (thread principal libre) ──
   check('Aucune requête réseau externe', external.length === 0, external.slice(0, 3).join(' '));
   await shot(page, 'shots/editor-spell/3-final.png');

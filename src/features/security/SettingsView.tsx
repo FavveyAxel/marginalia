@@ -46,6 +46,7 @@ import { checkForUpdate, newsAvailable, restartToUpdate, showNews, useUpdates } 
 import type { UpdateInfo } from '../../lib/platform';
 import './security.css';
 import { AppStyleSettings } from './AppStyleSettings';
+import { openSpaceDialog, refreshSpaceStatus, useSpaceUi } from '../spaces/spaceActions';
 
 const DELAYS: { v: number; label: string }[] = [
   { v: 5, label: '5 min' },
@@ -108,6 +109,8 @@ export function SettingsView() {
             )}
           </section>
 
+          {desktop && <SpaceQuarantine />}
+
           {host.inbox && <InboxSettings />}
 
           {host.updates && <UpdateSettings />}
@@ -117,6 +120,36 @@ export function SettingsView() {
       </div>
       {dialog && st && <SecurityDialog kind={dialog} st={st} where={where} onClose={() => setDialog(null)} />}
     </>
+  );
+}
+
+/**
+ * Dossiers en quarantaine chiffrée (retrouvés en clair, cités nulle part, scellés par précaution) : visibles
+ * ici même quand plus aucun espace n'est chiffré (le menu d'un espace chiffré n'existe alors plus).
+ */
+function SpaceQuarantine() {
+  const n = useSpaceUi((s) => s.quarantine);
+  useEffect(() => {
+    void refreshSpaceStatus();
+  }, []);
+  if (!host.spaces?.recover || n <= 0) return null;
+  return (
+    <section className="set-section" aria-labelledby="set-quarantine" data-testid="settings-quarantine">
+      <h2 className="set-section-title" id="set-quarantine">
+        <ShieldCheck size={18} strokeWidth={1.8} /> Quarantaine chiffrée
+      </h2>
+      <ul className="set-list">
+        <Row
+          icon={<LockKeyhole size={17} />}
+          title={n > 1 ? `${n} dossiers en quarantaine chiffrée` : 'Un dossier en quarantaine chiffrée'}
+          desc="Retrouvés en clair dans la bibliothèque sans être cités nulle part, ils ont été scellés par précaution avec la clé des espaces chiffrés, jamais supprimés. Ceux qu’une sauvegarde ou la corbeille restaurée cite peuvent être rendus lisibles avec le mot de passe des espaces chiffrés."
+        >
+          <button className="btn btn-sm" onClick={() => openSpaceDialog({ t: 'password' })} data-testid="settings-quarantine-open">
+            Rendre lisibles…
+          </button>
+        </Row>
+      </ul>
+    </section>
   );
 }
 

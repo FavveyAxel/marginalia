@@ -7,6 +7,13 @@
 //   4. le contenu de B scellé pour un autre espace, avec l'emplacement de A ;
 //   5. une ancienne version du fichier de A lui-même, MGLSPC1 ;
 // chaque fois : lecture refusée, et rien n'est réécrit par-dessus. L'original remis : il se lit.
+// Puis, fichier MGLSPC1 dans un espace converti (version précédente utilisée entre-temps, ou fichier
+// substitué : impossible de trancher) :
+//   6. sans accord (réponse « Refuser ») : refusé, le message dit comment y revenir ; rien n'est écrit ;
+//   7. avec accord (« Convertir et ouvrir ») : le fichier, dans le dossier d'un élément de l'espace, est
+//      converti (lié à sa place) et s'ouvre, contenu identique ;
+//   8. même avec accord : un fichier de l'espace dans le dossier d'un élément COMMUN reste refusé, sans
+//      question, et n'est pas réécrit.
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-binding.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -28,11 +35,11 @@ const UD = path.join(home, 'donnees');
 const DB = path.join(UD, 'db.json');
 const PW = 'mot de passe des espaces 8823';
 let app, page;
-async function launch() {
+async function launch(extraEnv = {}) {
   app = await electron.launch({
     executablePath: path.join(ROOT, 'node_modules/electron/dist/electron'),
     args: ['--no-sandbox', ROOT],
-    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home, MARGINALIA_E2E: '1', MARGINALIA_E2E_USER_DATA: UD, VITE_DEV_SERVER_URL: '' },
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home, MARGINALIA_E2E: '1', MARGINALIA_E2E_USER_DATA: UD, VITE_DEV_SERVER_URL: '', ...extraEnv },
     timeout: 120000,
   });
   page = await app.firstWindow();
@@ -61,10 +68,12 @@ try {
     const prive = s().createWorkspace('Privé').id;
     s().navigate({ name: 'workspace', workspaceId: prive, groupId: null });
     await new Promise((r) => setTimeout(r, 300));
-    await s().importFiles(['A', 'B'].map((t) => ({ name: `${t}.md`, data: new TextEncoder().encode(`# ${t}\n\nTexte ${t}.\n`).buffer })));
-    const [a, b] = s().drafts.map((d) => d.id);
+    await s().importFiles(['A', 'B', 'C'].map((t) => ({ name: `${t}.md`, data: new TextEncoder().encode(`# ${t}\n\nTexte ${t}.\n`).buffer })));
+    const byTitle = (t) => s().drafts.find((d) => d.title === t || d.title.startsWith(t)).id;
+    const [a, b, c] = ['A', 'B', 'C'].map(byTitle);
     for (const id of [a, b]) if (!s().wsItems.some((i) => i.workspaceId === prive && i.refId === id)) s().addToWorkspace(prive, null, 'draft', id);
-    return { prive, a, b };
+    for (const it of s().wsItems.filter((i) => i.workspaceId === prive && i.refId === c)) s().removeFromWorkspace(it.id); // C : commun
+    return { prive, a, b, c };
   });
   await flush();
   await page.click(`[data-ws-id="${seed.prive}"]`, { button: 'right' });
@@ -118,6 +127,33 @@ try {
   ok(after.ok && after.pk && after.n === before.n, 'original remis : A se lit de nouveau', after);
   const b = await read(seed.b);
   ok(b.ok && b.pk, 'B n’a jamais été touché : lisible', b);
+
+  // ── 6. Fichier MGLSPC1 de A (son propre contenu) dans l'espace converti, sans accord ──
+  const legacyA = K.seal(sk, seed.prive, plainA);
+  fs.writeFileSync(fileA, legacyA);
+  const r6 = await read(seed.a);
+  ok(!r6.ok && /rouvrez l’espace/.test(r6.error), 'refusé sans accord, et le message dit comment y revenir', r6.ok ? r6 : r6.error.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+  ok(fs.readFileSync(fileA).equals(legacyA), '… rien n’a été réécrit');
+  await quit();
+
+  // ── 7. Avec accord : converti sur place, ouvert ──
+  await launch({ MARGINALIA_E2E_LEGACY_CONSENT: 'accept' });
+  ok((await st(({ ws, pw }) => window.marginalia.spaces.unlock(ws, pw), { ws: seed.prive, pw: PW })).ok === true, 'espace rouvert');
+  const r7 = await read(seed.a);
+  ok(r7.ok && r7.pk && r7.n === before.n, 'avec accord : le fichier s’ouvre', r7);
+  const nowA = fs.readFileSync(fileA);
+  ok(K.isSealed(nowA) && !K.isLegacyFile(nowA) && K.open(sk, seed.prive, nowA, `${seed.a}/document.docx`).equals(plainA), '… converti au format lié à sa place, contenu identique');
+
+  // ── 8. Même avec accord : fichier de l'espace dans le dossier d'un élément commun → refusé ──
+  const fileC = path.join(UD, 'library', seed.c, 'document.docx');
+  const origC = fs.readFileSync(fileC);
+  ok(!K.isSealed(origC), 'préparation : C est commun (fichier non scellé par l’espace)');
+  const foreign = K.seal(sk, seed.prive, plainB);
+  fs.writeFileSync(fileC, foreign);
+  const r8 = await read(seed.c);
+  ok(!r8.ok, 'fichier MGLSPC1 de l’espace dans un élément commun : refusé même avec accord', r8.ok ? r8 : r8.error.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+  ok(fs.readFileSync(fileC).equals(foreign), '… et pas réécrit');
+  fs.writeFileSync(fileC, origC);
   await quit();
   capInfo.bytes.fill(0);
   sk.fill(0);

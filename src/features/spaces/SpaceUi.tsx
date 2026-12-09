@@ -293,6 +293,8 @@ function DecryptDialog({ wsId, onClose }: { wsId: string; onClose: () => void })
 /** Mot de passe des espaces chiffrés, nouvelle clé de secours, Touch ID. */
 function PasswordDialog({ onClose }: { onClose: () => void }) {
   const touch = useSpaceUi((s) => s.touchId);
+  const quarantine = useSpaceUi((s) => s.quarantine);
+  const anyOpen = useStore((s) => s.unlockedSpaces.length > 0);
   const [cur, setCur] = useState('');
   const [pw, setPw] = useState('');
   const [pw2, setPw2] = useState('');
@@ -308,7 +310,7 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
       if (!r.ok) setError(r.error ?? 'Refusé.');
       else {
         if (r.recoveryKey) setRecovery(r.recoveryKey);
-        else toast(done, 'success');
+        else if (done) toast(done, 'success');
         await refreshSpaceStatus();
       }
     } catch (e) {
@@ -323,6 +325,28 @@ function PasswordDialog({ onClose }: { onClose: () => void }) {
           <KeyRound size={20} /> Mot de passe des espaces chiffrés
         </h3>
         <SecretInput className="input" autoComplete="off" placeholder="Mot de passe actuel" value={cur} onValueChange={setCur} autoFocus data-testid="space-current" />
+        {quarantine > 0 && host.spaces?.recover && (
+          <div className="sp-hint" data-testid="space-quarantine">
+            <p>
+              <strong>{quarantine > 1 ? `${quarantine} dossiers en quarantaine chiffrée.` : 'Un dossier en quarantaine chiffrée.'}</strong> Retrouvés en clair dans la bibliothèque sans être cités nulle part (reste d’un arrêt brutal pendant l’ajout à un espace chiffré), ils ont été scellés par
+              précaution, jamais supprimés. Ils redeviennent lisibles dès qu’une sauvegarde ou la corbeille qui les cite est restaurée et que la clé est là.
+            </p>
+            <button
+              className="btn btn-sm"
+              disabled={busy || (!anyOpen && !cur)}
+              data-testid="space-quarantine-go"
+              onClick={() =>
+                void run(async () => {
+                  const r = await host.spaces!.recover!(anyOpen ? undefined : cur);
+                  if (r.ok) toast(r.recovered ? `${r.recovered} fichier(s) rendu(s) lisible(s) ; ${r.left} dossier(s) restent en quarantaine.` : `Aucun dossier cité : ${r.left} dossier(s) restent en quarantaine.`, r.recovered ? 'success' : 'info');
+                  return r.ok ? { ok: true } : r;
+                }, '')
+              }
+            >
+              Rendre lisibles ceux qui sont cités
+            </button>
+          </div>
+        )}
         {recovery ? (
           <>
             <p>

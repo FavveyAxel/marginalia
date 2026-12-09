@@ -16,16 +16,17 @@ export type SpaceDialog =
   | { t: 'password' }
   | null;
 /** Fenêtre ouverte (une à la fois) ; `configured` / `touchId` : état lu au processus principal. */
-export const useSpaceUi = create<{ dialog: SpaceDialog; configured: boolean | null; keysLost: boolean; touchId: { available: boolean; enabled: boolean } }>(() => ({
+export const useSpaceUi = create<{ dialog: SpaceDialog; configured: boolean | null; keysLost: boolean; touchId: { available: boolean; enabled: boolean }; quarantine: number }>(() => ({
   dialog: null,
   configured: null,
   keysLost: false,
   touchId: { available: false, enabled: false },
+  quarantine: 0,
 }));
 export async function refreshSpaceStatus() {
   if (!host.spaces) return;
   const st = await host.spaces.status();
-  useSpaceUi.setState({ configured: st.configured, keysLost: !!st.keysLost, touchId: st.touchId });
+  useSpaceUi.setState({ configured: st.configured, keysLost: !!st.keysLost, touchId: st.touchId, quarantine: st.quarantine ?? 0 });
   // Un espace qui a un contenu scellé EST chiffré, quoi qu'en dise la base (marque retirée à la main) :
   // sinon il s'afficherait comme un espace ordinaire et vide.
   const sealed = new Set(st.encrypted);

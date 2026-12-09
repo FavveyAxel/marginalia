@@ -134,7 +134,12 @@ const api = {
 
   /** Avis du processus principal (restauration automatique, sauvegarde exportée…) : affichés en toast. */
   onNotice: (cb) => {
-    const handler = (_event, n) => cb({ message: String((n && n.message) || ''), tone: n && n.tone === 'error' ? 'error' : n && n.tone === 'success' ? 'success' : 'info' });
+    const handler = (_event, n) =>
+      cb({
+        message: String((n && n.message) || ''),
+        tone: n && n.tone === 'error' ? 'error' : n && n.tone === 'success' ? 'success' : 'info',
+        items: n && Array.isArray(n.items) ? n.items.filter((x) => typeof x === 'string').slice(0, 20) : undefined,
+      });
     ipcRenderer.on('marginalia:notice', handler);
     ipcRenderer.send('marginalia:notices-ready');
     return () => ipcRenderer.removeListener('marginalia:notice', handler);
@@ -234,6 +239,8 @@ api.spaces = {
   changePassword: async (current, password) => spaceOp('changePassword', { current: await deposit(String(current)), password: await deposit(String(password)) }),
   newRecoveryKey: async (secret) => withRecovery(await spaceOp('newRecoveryKey', { secret: await deposit(String(secret)) })),
   setTouchId: async (on, secret) => spaceOp('setTouchId', { on, secret: await depositText(secret) }),
+  /** Dossiers en quarantaine cités : rendus lisibles (mot de passe si la clé n'est pas en mémoire). */
+  recover: async (secret) => spaceOp('recover', { secret: await depositText(secret) }),
   /** Verrouillage automatique demandé (veille, écran verrouillé, inactivité). */
   onAutoLock: (cb) => {
     const handler = (_e, why) => cb(String(why || ''));

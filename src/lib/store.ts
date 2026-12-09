@@ -701,7 +701,14 @@ export const useStore = create<State>()(tracked((set, get) => ({
       }
       // Lecture impossible (≠ premier lancement) : on n'écrit rien, sinon une base vide remplacerait la vraie.
       if (loadError) persistBlocked = true;
-      host.onNotice?.((n) => get().toast(n.message, n.tone, n.tone === 'success' ? undefined : { label: 'OK', run: () => {} }));
+      host.onNotice?.((n) => {
+        // Éléments cités par l'avis : leurs titres (que le processus principal ne voit pas toujours).
+        const s = get();
+        const titles = (n.items ?? []).map((id) => s.drafts.find((d) => d.id === id)?.title ?? s.books.find((b) => b.id === id)?.title).filter((t): t is string => !!t);
+        const list = titles.length ? ` : ${titles.map((t) => `« ${t} »`).join(', ')}` : '';
+        const message = n.message.includes('{éléments}') ? n.message.replace('{éléments}', list) : n.message + list;
+        get().toast(message, n.tone, n.tone === 'success' ? undefined : { label: 'OK', run: () => {} });
+      });
       host.onFlushRequest?.(flushPendingSave);
       set({ ...migrate(db), ready: true });
       // Rendu neuf après le verrouillage d'un espace : les autres espaces restés ouverts sont repris, puis

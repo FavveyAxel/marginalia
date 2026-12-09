@@ -7,7 +7,13 @@
 //   après chaque arrêt : AUCUN fichier illisible, chacun rend exactement son contenu d'origine ;
 //   4. déverrouillage normal : tout est converti, la capsule note la conversion (FILES_V2), les écrits
 //      s'ouvrent dans l'app, aucun reste de fichier temporaire ;
-//   5. déverrouillage suivant : rien n'est réécrit (conversion faite une seule fois).
+//   5. déverrouillage suivant : rien n'est réécrit (conversion faite une seule fois) ;
+//   6. pannes d'entrée-sortie qui ne sont pas des arrêts (MARGINALIA_E2E_FAULT) : lecture d'un fichier
+//      refusée (EBUSY), dossier illisible, copie convertie abîmée sur le disque avant sa relecture. Aucune
+//      n'est prise pour « déjà converti » : la conversion n'est PAS notée dans la capsule, les fichiers
+//      restent lisibles et identiques, et tout est converti au déverrouillage suivant. (Ce test échoue si
+//      l'on retire la vérification de la relecture, ou la prise en compte des erreurs de lecture.)
+// La conversion se fait en arrière-plan après le déverrouillage (spaces.status().busy).
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-migrate.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -58,6 +64,14 @@ function walk(dir, base = dir) {
   }
   return out;
 }
+/** Entretien d'après déverrouillage (en arrière-plan) terminé. */
+async function idle() {
+  for (let i = 0; i < 300; i++) {
+    if (!(await st(async () => (await window.marginalia.spaces.status()).busy))) return true;
+    await wait(100);
+  }
+  return false;
+}
 async function launchToCrash(point, action) {
   await launch({ MARGINALIA_E2E_CRASH_AT: point });
   const proc = app.process();
@@ -103,21 +117,23 @@ try {
   const sk = await K.unlock(db().spaceKeys, PW);
   const owned = Object.entries(db().spaceOwners).filter(([, ws]) => ws === seed.prive).map(([id]) => id);
   const plain = new Map(); // chemin → empreinte du contenu en clair
-  for (const id of owned) {
-    for (const f of walk(path.join(LIB, id))) {
-      const buf = fs.readFileSync(f.full);
-      const p = K.open(sk, seed.prive, buf, `${id}/${f.rel}`);
-      plain.set(f.full, { id, rel: f.rel, h: sha(p) });
-      fs.writeFileSync(f.full, K.seal(sk, seed.prive, p)); // MGLSPC1 : sans emplacement
+  const toLegacy = () => {
+    for (const id of owned) {
+      for (const f of walk(path.join(LIB, id))) {
+        const buf = fs.readFileSync(f.full);
+        const legacy = K.isLegacyFile(buf);
+        const p = K.open(sk, seed.prive, buf, legacy ? undefined : `${id}/${f.rel}`);
+        plain.set(f.full, { id, rel: f.rel, h: sha(p) });
+        fs.writeFileSync(f.full, K.seal(sk, seed.prive, p)); // MGLSPC1 : sans emplacement
+      }
     }
-  }
-  {
     const d = db();
     const info = K.openCapsuleInfo(sk, seed.prive, d.sealedSpaces[seed.prive]);
     d.sealedSpaces[seed.prive] = K.seal(sk, seed.prive, zlib.deflateRawSync(info.bytes)).toString('base64');
     fs.writeFileSync(DB, JSON.stringify(d));
-  }
-  fs.rmSync(path.join(UD, 'spaces-anchor.json'), { force: true });
+    fs.rmSync(path.join(UD, 'spaces-anchor.json'), { force: true });
+  };
+  toLegacy();
   ok(plain.size >= 3 && [...plain.keys()].every((f) => K.isLegacyFile(fs.readFileSync(f))), 'préparation : fichiers de l’espace au format MGLSPC1', plain.size);
 
   /** État des fichiers : chacun lisible (v1 ou v2 avec son emplacement) et identique à l'origine ? */
@@ -170,7 +186,7 @@ try {
   await page.fill('[data-testid="space-password"]', PW);
   await page.click('[data-testid="space-unlock"]');
   await page.waitForSelector('[data-testid="space-bar"]', { timeout: 30000 });
-  await wait(800);
+  ok(await idle(), 'entretien d’après déverrouillage terminé (en arrière-plan)');
   c = check();
   ok(c.bad.length === 0 && c.v2 === plain.size, 'conversion terminée : tous les fichiers au format MGLSPC2, identiques', c);
   ok(capV2(), 'capsule : conversion des fichiers notée (FILES_V2)');
@@ -191,9 +207,43 @@ try {
   await launch();
   const r = await unlockApi(seed.prive);
   ok(r.ok === true && !r.warning, 'déverrouillage suivant : sans avertissement');
-  await wait(500);
+  await idle();
   ok([...snap].every(([f, h]) => sha(fs.readFileSync(f)) === h), 'déverrouillage suivant : aucun fichier réécrit');
   ok(db().sealedSpaces[seed.prive] === capBefore, 'déverrouillage suivant : capsule inchangée');
+  await quit();
+
+  // ── 6. Pannes d'entrée-sortie (pas des arrêts) pendant la conversion, une à la fois ──
+  toLegacy();
+  const [i0, i1, i2] = owned;
+  const f0 = path.join(LIB, i0, 'document.docx');
+  const sep = path.sep;
+  const v1of = (id) => [...plain].filter(([, x]) => x.id === id).every(([full]) => K.isLegacyFile(fs.readFileSync(full)));
+  const faults = [
+    [`read:${i0}${sep}document.docx`, i0, 'fichier qu’on n’a pas pu lire (EBUSY)'],
+    [`list:${sep}${i1}`, i1, 'dossier qu’on n’a pas pu lister'],
+    [`tmpflip:${i2}${sep}`, i2, 'copie convertie abîmée sur le disque avant sa relecture'],
+  ];
+  for (const [fault, id, what] of faults) {
+    await launch({ MARGINALIA_E2E_FAULT: fault });
+    const u6 = await unlockApi(seed.prive);
+    ok(u6.ok === true && (await idle()), `${what} : déverrouillage, entretien terminé`, u6.ok ? '' : u6);
+    c = check();
+    ok(c.bad.length === 0, `${what} : tous les fichiers lisibles, chacun identique à l’origine`, c);
+    ok(v1of(id), `${what} : ce fichier est resté à l’ancien format, intact`);
+    ok(!capV2(), `${what} : conversion PAS notée dans la capsule (sinon ce fichier serait refusé pour de bon)`);
+    ok(tmps().length === 0, `${what} : aucune copie laissée`, tmps());
+    const r6 = await st(async (id) => { try { const b = new Uint8Array(await window.marginalia.readFile(id, 'document.docx')); return b[0] === 0x50 && b[1] === 0x4b; } catch (e) { return String(e.message); } }, id);
+    ok(r6 === true, `${what} : l’écrit s’ouvre dans l’app pendant la même session`, r6);
+    await quit();
+    toLegacy(); // les autres fichiers ont été convertis : tout remis à l'ancien format pour la panne suivante
+  }
+  await launch();
+  ok((await unlockApi(seed.prive)).ok === true, 'déverrouillage suivant, sans panne');
+  ok(await idle(), 'entretien terminé');
+  c = check();
+  ok(c.bad.length === 0 && c.v2 === plain.size, 'reprise : tous les fichiers convertis, identiques', c);
+  ok(capV2(), 'reprise : conversion notée dans la capsule');
+  ok(K.isSealed(fs.readFileSync(f0)) && !K.isLegacyFile(fs.readFileSync(f0)), 'le fichier d’abord illisible est converti');
   await quit();
   sk.fill(0);
 } catch (e) {

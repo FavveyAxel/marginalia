@@ -11,6 +11,17 @@
 //   2. une base qui cite orph1 (sauvegarde restaurée à la main) : au déverrouillage, orph1 redevient commun,
 //      lisible, identique à l'origine ;
 //   3. une capsule qui cite orph4 : au déverrouillage, orph4 passe à l'espace (scellé avec sa clé), lisible.
+// Et aussi :
+//   • restes en clair d'écritures interrompues (« nom.<pid>.<hex>.tmp », plus d'une heure) : plus rien en
+//     clair au lancement, dans un dossier orphelin comme dans le dossier d'un écrit de l'espace ;
+//   • la quarantaine se voit (spaces.status().quarantine, avis à l'écran) ; lire un fichier en quarantaine
+//     sans la clé le dit (pas « espace verrouillé ») ;
+//   • sortie de quarantaine : copie abîmée sur le disque avant sa relecture → refusée, rien de perdu,
+//     reprise ensuite ; un dossier cité par la corbeille de la base commune est rendu ; « Rendre
+//     lisibles » (Réglages › Quarantaine chiffrée, mot de passe) sans déverrouiller d'espace ;
+//   • profil sans clés des espaces mais avec une quarantaine : « clés introuvables », nouveau mot de
+//     passe refusé.
+// L'entretien d'après déverrouillage se fait en arrière-plan (spaces.status().busy).
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-orphans.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -65,6 +76,15 @@ async function launchToCrash(point, action) {
   app = null;
   return killed;
 }
+/** Entretien d'après déverrouillage (en arrière-plan) terminé. */
+async function idle() {
+  for (let i = 0; i < 300; i++) {
+    if (!(await st(async () => (await window.marginalia.spaces.status()).busy))) return true;
+    await wait(100);
+  }
+  return false;
+}
+const status = () => st(() => window.marginalia.spaces.status());
 const unlockApi = (ws) => st(({ ws, pw }) => window.marginalia.spaces.unlock(ws, pw), { ws, pw: PW });
 const readApi = (id, f = 'document.docx') => st(async ({ id, f }) => {
   try { return { ok: true, b: Array.from(new Uint8Array(await window.marginalia.readFile(id, f))) }; } catch (e) { return { ok: false, error: String(e && e.message) }; }
@@ -143,11 +163,15 @@ try {
   ok(JSON.parse(fs.readFileSync(QFILE, 'utf8')).ids.includes(q1[0].id), 'la quarantaine note le dossier avant d’y sceller quoi que ce soit');
   ok(untouched(), 'dossiers récents, cités par une sauvegarde, réservés, écrit commun : intacts');
 
+  // Restes en clair d'écritures interrompues : dans orph1, et dans le dossier de l'écrit de l'espace.
+  const t1 = plant('orph1', 'document.docx.4242.0a1b2c3d.tmp', MARK + ' reste-orphelin');
+  const t2 = plant(seed.draft, 'document.docx.4242.0d1e2f3a.tmp', MARK + ' reste-espace');
+
   // ── Reprise : balayage complet ──
   await launch();
   const r1 = await unlockApi(seed.prive);
   ok(r1.ok === true, 'déverrouillage');
-  await wait(800);
+  ok(await idle(), 'entretien d’après déverrouillage terminé');
   ok([o1a, o1b, o4].every((o) => headIs(o.f, qmark) && !plainHas(o.f)), 'orph1 et orph4 : tous leurs fichiers scellés, plus rien en clair');
   ok([o1a, o1b, o4].every(recovers), 'contenu d’origine récupérable, octet pour octet');
   ok(fs.existsSync(path.join(LIB, 'orph1')) && fs.existsSync(path.join(LIB, 'orph4')), 'aucun dossier supprimé');
@@ -159,6 +183,11 @@ try {
   ok(spaceRead.ok && commonRead.ok, 'l’écrit de l’espace et l’écrit commun se lisent');
   const tmpLeft = fs.readdirSync(path.join(LIB, 'orph1'), { recursive: true }).filter((n) => String(n).endsWith('.tmp'));
   ok(tmpLeft.length === 0, 'aucun fichier temporaire laissé', tmpLeft);
+  const leftPlain = [t1, t2].filter((t) => fs.existsSync(t.f) && plainHas(t.f));
+  ok(leftPlain.length === 0, 'restes d’écriture en clair (dossier orphelin, dossier d’un écrit de l’espace) : plus rien en clair', leftPlain.map((t) => t.rel));
+  const st1 = await status();
+  ok(st1.quarantine === 2 && !st1.keysLost, 'la quarantaine se voit : spaces.status().quarantine', st1);
+  ok(await page.waitForFunction(() => document.body.innerText.includes('quarantaine chiffrée'), null, { timeout: 10000 }).then(() => true, () => false), 'avis à l’écran : dossiers mis en quarantaine');
   await quit();
 
   // ── 2. Une base qui cite orph1 : rendu commun ──
@@ -169,9 +198,19 @@ try {
   }
   await launch();
   const before = await readApi('orph1');
-  ok(!before.ok, 'cité par la base, espace verrouillé : pas encore lisible (scellé en quarantaine)', before.error || '');
+  ok(!before.ok && /quarantaine chiffrée/.test(before.error || '') && !/verrouillé :/.test(before.error || ''), 'cité par la base, clé absente : pas encore lisible, et le message dit pourquoi', (before.error || '').replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+  await quit();
+  // Copie rendue abîmée sur le disque avant sa relecture : sortie refusée, rien de perdu.
+  await launch({ MARGINALIA_E2E_FAULT: `tmpflip:${path.sep}orph1${path.sep}` });
+  ok((await unlockApi(seed.prive)).ok, 'déverrouillage (copie abîmée simulée)');
+  ok(await idle(), 'entretien terminé');
+  ok([o1a, o1b].every((o) => headIs(o.f, qmark) && recovers(o)), 'relecture fausse : les fichiers restent en quarantaine, intacts');
+  ok(JSON.parse(fs.readFileSync(QFILE, 'utf8')).ids.includes('orph1'), 'orph1 toujours noté en quarantaine');
+  ok(fs.readdirSync(path.join(LIB, 'orph1'), { recursive: true }).every((n) => !String(n).endsWith('.mglr.tmp')), 'aucune copie abîmée laissée');
+  await quit();
+  await launch();
   ok((await unlockApi(seed.prive)).ok, 'déverrouillage');
-  await wait(800);
+  ok(await idle(), 'entretien terminé');
   const back = await readApi('orph1');
   ok(back.ok && sha(Buffer.from(back.b)) === o1a.h, 'orph1 rendu commun : lisible, identique à l’origine');
   ok(sha(fs.readFileSync(o1a.f)) === o1a.h && sha(fs.readFileSync(o1b.f)) === o1b.h, 'sur le disque : ses deux fichiers d’origine, en clair (comme tout écrit commun)');
@@ -190,11 +229,79 @@ try {
   await launch();
   const u3 = await unlockApi(seed.prive);
   ok(u3.ok && !u3.warning && u3.capsule.includes('Orphelin de l’espace'), 'capsule qui cite orph4 : ouverte');
-  await wait(800);
+  ok(await idle(), 'entretien terminé');
   const r4 = await readApi('orph4');
   ok(r4.ok && sha(Buffer.from(r4.b)) === o4.h, 'orph4 passé à l’espace : lisible, identique à l’origine');
   ok(headIs(o4.f, K.markOf(sk, seed.prive)) && !plainHas(o4.f), 'sur le disque : scellé avec la clé de l’espace, jamais en clair');
   ok(!fs.existsSync(QFILE), 'quarantaine vide : fichier retiré');
+  await quit();
+
+  // ── 4. Cité par la corbeille de la base commune : rendu ──
+  const o5 = plant('orph5', 'document.docx', MARK + ' cinq');
+  const o6 = plant('orph6', 'document.docx', MARK + ' six');
+  await launch();
+  ok((await unlockApi(seed.prive)).ok, 'déverrouillage (orph5, orph6 mis en quarantaine)');
+  ok(await idle(), 'entretien terminé');
+  ok(headIs(o5.f, qmark) && headIs(o6.f, qmark), 'orph5 et orph6 en quarantaine');
+  await quit();
+  {
+    const d = db();
+    d.trash = [...(d.trash || []), { id: 't-orph5', kind: 'draft', refId: 'orph5', title: 'Orphelin dans la corbeille', detail: '', bookId: null, deletedAt: Date.now(), changes: [], files: [{ ownerId: 'orph5', fileName: 'document.docx' }] }];
+    d.drafts.push({ ...d.drafts.find((x) => x.id === seed.common), id: 'orph6', title: 'Orphelin six' });
+    fs.writeFileSync(DB, JSON.stringify(d));
+  }
+  await launch();
+  ok((await unlockApi(seed.prive)).ok, 'déverrouillage');
+  ok(await idle(), 'entretien terminé');
+  ok(sha(fs.readFileSync(o5.f)) === o5.h, 'cité par la corbeille commune : rendu commun, identique à l’origine');
+  await quit();
+
+  // ── 5. « Rendre lisibles » sans déverrouiller d'espace ──
+  // (orph6, cité par la base, a été rendu au déverrouillage ci-dessus ; on en remet un en quarantaine.)
+  const o7 = plant('orph7', 'document.docx', MARK + ' sept');
+  await launch();
+  ok((await unlockApi(seed.prive)).ok, 'déverrouillage (orph7 mis en quarantaine)');
+  ok(await idle(), 'entretien terminé');
+  await quit();
+  ok(headIs(o7.f, qmark), 'orph7 en quarantaine');
+  {
+    const d = db();
+    d.drafts.push({ ...d.drafts.find((x) => x.id === seed.common), id: 'orph7', title: 'Orphelin sept' });
+    fs.writeFileSync(DB, JSON.stringify(d));
+  }
+  await launch();
+  const bad = await st(() => window.marginalia.spaces.recover('pas le bon mot de passe'));
+  ok(bad.ok === false, 'mauvais mot de passe : refusé');
+  // Par l'écran Réglages (seul chemin quand plus aucun espace chiffré n'a de menu).
+  await st(() => window.__store.getState().navigate({ name: 'settings' }));
+  await page.waitForSelector('[data-testid="settings-quarantine"]', { timeout: 15000 });
+  ok(/Un dossier en quarantaine/.test(await page.textContent('[data-testid="settings-quarantine"]')), 'Réglages : la quarantaine se voit');
+  await page.click('[data-testid="settings-quarantine-open"]');
+  await page.waitForSelector('[data-testid="space-quarantine"]', { timeout: 15000 });
+  await page.fill('[data-testid="space-current"]', PW);
+  await page.click('[data-testid="space-quarantine-go"]');
+  const recToast = await page
+    .waitForFunction(() => document.body.innerText.match(/\d+ fichier\(s\) rendu\(s\) lisible\(s\)[^\n]*/), null, { timeout: 15000 })
+    .then((h) => h.jsonValue())
+    .catch(() => null);
+  ok(!!recToast, '« Rendre lisibles » depuis les Réglages, avec le mot de passe : fichiers rendus', recToast && recToast[0]);
+  ok((await status()).quarantine === 0, 'quarantaine vide ensuite');
+  const r7 = await readApi('orph7');
+  ok(r7.ok && sha(Buffer.from(r7.b)) === o7.h, 'orph7 lisible, identique à l’origine, sans avoir ouvert d’espace');
+  const st5 = await status();
+  ok(st5.unlocked.length === 0, 'aucun espace ouvert pour autant', st5.unlocked);
+  await quit();
+
+  // ── 6. Profil sans clés des espaces, avec une quarantaine : nouveau mot de passe refusé ──
+  const UD2 = path.join(home, 'donnees2');
+  fs.mkdirSync(path.join(UD2, 'library', 'orph9'), { recursive: true });
+  fs.writeFileSync(path.join(UD2, 'library', 'orph9', 'document.docx'), Buffer.from('MGLSPC2\0' + 'x'.repeat(80)));
+  fs.writeFileSync(path.join(UD2, 'quarantaine.json'), JSON.stringify({ v: 1, ids: ['orph9'] }));
+  await launch({ MARGINALIA_E2E_USER_DATA: UD2 });
+  const st6 = await status();
+  ok(st6.keysLost === true && st6.quarantine === 1, 'quarantaine sans clés : présentée comme des clés introuvables', st6);
+  const setup = await st(() => window.marginalia.spaces.setup('un tout nouveau mot de passe 77'));
+  ok(setup.ok === false && /introuvables/.test(setup.error || ''), 'choisir un nouveau mot de passe : refusé (la quarantaine deviendrait illisible)', setup);
   await quit();
   sk.fill(0);
 } catch (e) {

@@ -266,6 +266,66 @@ try {
   console.log(`  500 paragraphes (${perf.words} mots) : ${perf.worker} ms dans le worker, ${perf.wall} ms aller-retour`);
   check('Vérification d’un long document < 2 s', perf.wall < 2000, `${perf.wall} ms`);
 
+  // ── 6b. Arrêt du worker 30 s après la sortie de l'éditeur, redémarrage au retour ──
+  const alive = () => page.evaluate(() => { const c = window.__spell.client; return { worker: !!c.worker, ready: c.workerReady, pending: c.pending.size }; });
+  await page.evaluate(() => {
+    const c = window.__spell.client;
+    c.pending.set(-1, { resolve() {}, reject() {} }); // requête « en cours » simulée
+    c.release(); // le seul éditeur est « fermé » : le minuteur de 30 s démarre
+  });
+  await page.waitForTimeout(20000);
+  const s20 = await alive();
+  await page.waitForTimeout(16000);
+  const s36 = await alive();
+  check('Worker : vivant à +20 s, et pas arrêté à +36 s tant qu’une requête est en cours', s20.worker && s36.worker && s36.ready, JSON.stringify({ s20, s36 }));
+  await page.evaluate(() => window.__spell.client.pending.delete(-1));
+  await page.waitForTimeout(7000);
+  const sStop = await alive();
+  check('Worker : arrêté (≈ 30 s) une fois les requêtes terminées', !sStop.worker && !sStop.ready, JSON.stringify(sStop));
+  const back = await page.evaluate(async () => {
+    const c = window.__spell.client;
+    c.retain(); // retour dans l'éditeur
+    const r = await c.check([{ id: 'a', text: 'Le mot consience est fautif, et aussi la philosofie.' }]);
+    return { worker: !!c.worker, ready: c.workerReady, words: r.flatMap((x) => x.misses.map((m) => m.word)) };
+  });
+  console.log('  retour dans l’éditeur :', JSON.stringify(back));
+  check('Worker : redémarre au retour et vérifie correctement', back.worker && back.ready && back.words.includes('consience') && back.words.includes('philosofie'), JSON.stringify(back));
+
+  // ── 6c. Arrêt borné, plantage du worker, appel tardif (délais raccourcis par le test) ──
+  const hung = await page.evaluate(async () => {
+    const c = window.__spell.client;
+    c.idleMs = 1000; c.busyRetryMs = 500; c.busyCapMs = 3000;
+    let rejected = null;
+    c.pending.set(-2, { resolve() {}, reject(e) { rejected = e.message; } }); // requête qui ne répondra jamais
+    c.release();
+    await new Promise((r) => setTimeout(r, 7000));
+    return { worker: !!c.worker, pending: c.pending.size, rejected };
+  });
+  check('Requête sans réponse : worker arrêté après le plafond, promesse rejetée, pending vidé', !hung.worker && hung.pending === 0 && !!hung.rejected, JSON.stringify(hung));
+  const crashed = await page.evaluate(async () => {
+    const c = window.__spell.client;
+    c.retain();
+    await c.check([{ id: 'a', text: 'consience' }]); // redémarre le worker
+    let rejected = null;
+    c.pending.set(-3, { resolve() {}, reject(e) { rejected = e.message; } });
+    c.worker.dispatchEvent(new ErrorEvent('error', { message: 'boum' })); // plantage simulé après démarrage
+    return { worker: !!c.worker, pending: c.pending.size, rejected };
+  });
+  check('Plantage du worker : pending rejeté et vidé, worker retiré', !crashed.worker && crashed.pending === 0 && crashed.rejected === 'boum', JSON.stringify(crashed));
+  const late = await page.evaluate(async () => {
+    const c = window.__spell.client;
+    c.busyCapMs = 30000; // plus long que le démarrage du dictionnaire (~5 s)
+    c.release(); // plus d'éditeur (aucun worker)
+    const r = await c.check([{ id: 'a', text: 'consience' }]); // appel tardif : relance un worker
+    const started = !!c.worker;
+    await new Promise((r2) => setTimeout(r2, 3000));
+    const out = { answered: r.length === 1 && r[0].misses.length === 1, started, worker: !!c.worker };
+    c.idleMs = 30000; c.busyRetryMs = 5000; c.busyCapMs = 60000;
+    c.retain(); // remet l'éditeur
+    return out;
+  });
+  check('Appel tardif sans éditeur : répondu, puis worker arrêté après le délai', late.answered && late.started && !late.worker, JSON.stringify(late));
+
   // ── 7. Frappe non bloquée pendant le chargement ? (thread principal libre) ──
   check('Aucune requête réseau externe', external.length === 0, external.slice(0, 3).join(' '));
   await shot(page, 'shots/editor-spell/3-final.png');

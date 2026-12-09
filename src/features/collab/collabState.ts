@@ -142,5 +142,5 @@ export async function stopCollab() {
   const m = await import('./session');
   await m.stopSession();
 }
-/** Code « 735-700 ». */
-export const dashed = (code: string) => (code.length > 3 ? `${code.slice(0, 3)}-${code.slice(3)}` : code);
+/** Code « ABCD-EFGH-JKMN ». */
+export { groupCode as dashed } from '../../lib/shareCode';

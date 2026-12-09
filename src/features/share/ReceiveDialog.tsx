@@ -1,4 +1,4 @@
-// Fenêtre « Recevoir » : le code à 6 chiffres donné par l'autre personne (ou un fichier « .marginalia »
+// Fenêtre « Recevoir » : le code de 12 caractères donné par l'autre personne (ou un fichier « .marginalia »
 // déjà en main), un aperçu de ce qui arrive, puis l'import, qui AJOUTE sans rien écraser. Les messages
 // d'erreur sont ceux du partage (ShareError, shareNet), montrés tels quels.
 import { useEffect, useRef, useState } from 'react';
@@ -9,7 +9,8 @@ import { useStore } from '../../lib/store';
 import { alreadyReceived, findLocalBook, readSharePackage } from './sharePackage';
 import { importSharePackage, type ShareImportResult } from './shareMerge';
 import { applyP2p, errorMessage, fmtSize, useP2pOk, type ReceiveSource, type WireMeta } from './shareUi';
-import { Bridge, ContentChips, FileArt, Steps, Trouble } from './shareVisuals';
+import { Bridge, CodeField, ContentChips, FileArt, Steps, Trouble } from './shareVisuals';
+import { OLD_CODE_MESSAGE, oldFormat, readCodeInput, type CodeInput } from '../../lib/shareCode';
 import '../inbox/inbox.css';
 import './share.css';
 
@@ -67,7 +68,8 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
   const net = host.shareNet;
   const p2p = useP2pOk();
   const [step, setStep] = useState<Step>(source.file ? { s: 'finding' } : { s: 'code' });
-  const [digits, setDigits] = useState<string[]>(['', '', '', '', '', '']);
+  const [input, setInput] = useState<CodeInput>(() => readCodeInput(''));
+  const code = input.chars;
   const [manual, setManual] = useState(false);
   const [address, setAddress] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -75,7 +77,6 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
   const alive = useRef(true);
   const cells = useRef<(HTMLInputElement | null)[]>([]);
   const closeBtn = useRef<HTMLButtonElement>(null);
-  const code = digits.join('');
 
   useEffect(() => {
     alive.current = true;
@@ -125,7 +126,10 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
   }, [net]);
 
   async function search(c = code) {
-    if (!net || c.length !== 6) return;
+    if (!net) return;
+    // Six chiffres : un ancien code, jamais envoyé ; on dit pourquoi.
+    if (oldFormat(c)) return setError(OLD_CODE_MESSAGE);
+    if (!readCodeInput(c).ok) return; // jamais un autre code que celui saisi
     setError(null);
     setStep({ s: 'finding' });
     try {
@@ -162,14 +166,12 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
     }
   }
 
-  /** Saisie d'un seul tenant : « 735-700 », « 735 700 » ou « 735700 » ; le tiret se place tout seul. */
-  const setCode = (raw: string) => {
-    const only = raw.replace(/\D/g, '').slice(0, 6);
-    setDigits(['', '', '', '', '', ''].map((_, k) => only[k] ?? ''));
-    setError(null);
-    if (only.length === 6 && !manual) void search(only);
+  /** Saisie d'un seul tenant : « ABCD-EFGH-JKMN », « abcd efgh jkmn » ou « ABCDEFGHJKMN » ; les tirets se placent tout seuls. */
+  const setCode = (v: CodeInput) => {
+    setInput(v);
+    setError(v.problem);
+    if (v.ok && !manual) void search(v.chars);
   };
-  const shown = code.length > 3 ? `${code.slice(0, 3)}-${code.slice(3)}` : code;
 
   const fromFace = (name?: string) => (name ? { letter: name.charAt(0).toUpperCase(), color: 'var(--primary)' } : null);
   let content: JSX.Element;
@@ -185,20 +187,13 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
             { icon: <Hash size={18} />, label: 'Le code s’affiche' },
           ]}
         />
-        <input
-          ref={(el) => (cells.current[0] = el)}
-          className="sh-code-input"
-          inputMode="numeric"
-          autoComplete="one-time-code"
-          placeholder="000-000"
-          maxLength={9}
-          value={shown}
-          aria-label="Code à 6 chiffres"
+        <CodeField
+          inputRef={(el) => (cells.current[0] = el)}
+          value={input.shown}
           disabled={finding}
-          onChange={(e) => setCode(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && code.length === 6 && void search()}
-          spellCheck={false}
-          data-testid="receive-code-input"
+          onChange={setCode}
+          onEnter={() => (input.ok || oldFormat(code)) && void search()}
+          testid="receive-code-input"
         />
         {manual && (
           <label className="sh-addr">
@@ -216,7 +211,7 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
               </button>
             </Trouble>
             <span className="spacer" />
-            <button className="btn btn-primary" disabled={code.length !== 6} onClick={() => void search()} data-testid="receive-search">
+            <button className="btn btn-primary" disabled={!input.ok && !oldFormat(code)} onClick={() => void search()} data-testid="receive-search">
               Chercher
             </button>
           </div>

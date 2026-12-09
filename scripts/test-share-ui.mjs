@@ -70,8 +70,8 @@ async function shotBoth(p, sel, name) {
   await theme(p, 'light');
 }
 const typeCode = async (p, code) => {
-  // Saisie comme on la lit à l'écran : « 735-700 ».
-  await p.locator('[data-testid="receive-code-input"]').fill(`${code.slice(0, 3)}-${code.slice(3)}`);
+  // Saisie comme on la dicte : minuscules, « abcd efgh-jkmn » (le champ remet majuscules et tirets).
+  await p.locator('[data-testid="receive-code-input"]').fill(`${code.slice(0, 4)} ${code.slice(4, 8)}-${code.slice(8)}`.toLowerCase());
 };
 const openReceive = async (p) => {
   await p.evaluate(() => window.__store.getState().navigate({ name: 'import' }));
@@ -129,7 +129,7 @@ try {
   await A.page.click('[data-testid="share-wifi"]');
   await A.page.waitForSelector('[data-testid="share-code"]');
   const code1 = await A.page.getAttribute('[data-testid="share-code"]', 'data-code');
-  ok(/^\d{6}$/.test(code1), 'Envoyer par le Wi-Fi : grand code à 6 chiffres', code1);
+  ok(/^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{12}$/.test(code1) && (await A.page.textContent('[data-testid="share-code"]')).replace(/\s+/g, '') === `${code1.slice(0, 4)}-${code1.slice(4, 8)}-${code1.slice(8)}`, 'Envoyer par le Wi-Fi : grand code de 12 caractères, en trois groupes', code1);
   ok(/Valable encore (\d+ min )?\d+ s/.test(await A.page.textContent('.sh-left')), 'durée restante affichée');
   ok(/En attente…/.test(await A.page.textContent('[data-testid="share-status"]')), '« En attente… »');
   ok(/Pas de Wi-Fi commun \?/.test(await A.page.textContent('.br-trouble')), 'indication « Pas de Wi-Fi commun ? »');
@@ -139,7 +139,14 @@ try {
   await openReceive(B.page);
   await shotBoth(B.page, '[data-testid="receive-dialog"]', '05-recevoir-code');
   ok(/Pas de Wi-Fi commun \?/.test(await B.page.textContent('.br-trouble')), 'Recevoir : indication « Pas de Wi-Fi commun ? »');
+  // Ancien code à 6 chiffres collé tel qu'il s'affichait : message clair, rien n'est cherché.
+  await B.page.locator('[data-testid="receive-code-input"]').fill('735-700');
+  const eOld = await B.page.waitForSelector('[data-testid="receive-error"]', { timeout: 5000 }).then((x) => x.textContent(), () => '');
+  ok(/ancienne version de Marginalia/.test(eOld) && /Mettez à jour Marginalia des deux côtés/.test(eOld) && !(await B.page.$('[data-testid="receive-preview"]')), 'code à 6 chiffres saisi : « … ancienne version … Mettez à jour Marginalia des deux côtés »', eOld);
+  await shotBoth(B.page, '[data-testid="receive-dialog"]', '05b-ancien-code');
+  await B.page.locator('[data-testid="receive-code-input"]').fill('');
   await typeCode(B.page, code1);
+  ok((await B.page.inputValue('[data-testid="receive-code-input"]')) === `${code1.slice(0, 4)}-${code1.slice(4, 8)}-${code1.slice(8)}`, 'saisie en minuscules avec espace : le champ montre « ABCD-EFGH-JKMN »');
   await B.page.waitForSelector('[data-testid="receive-preview"]', { timeout: 30000 });
   const prev = await B.page.textContent('[data-testid="receive-preview"]');
   ok(/Philosophie/.test(prev) && /1 écrit/.test(prev) && /1 carte/.test(prev) && /2 extraits/.test(prev) && /sans fichier/.test(prev), 'B : aperçu (titre, écrits, cartes, extraits, livre sans fichier)', prev.replace(/\s+/g, ' ').slice(0, 220));
@@ -184,7 +191,7 @@ try {
   await A.page.waitForSelector('[data-testid="share-code"]');
   const code2 = await A.page.getAttribute('[data-testid="share-code"]', 'data-code');
   await openReceive(B.page);
-  const wrong = String((Number(code2) + 1) % 1000000).padStart(6, '0');
+  const wrong = code2.slice(0, 11) + (code2[11] === 'Z' ? 'Y' : 'Z'); // un seul caractère de différence
   const countB = () => B.page.evaluate(() => { const s = window.__store.getState(); return { w: s.workspaces.length, b: s.books.length, d: s.drafts.length, h: s.highlights.length }; });
   const beforeWrong = await countB();
   // Par diffusion : un mauvais code ne trouve aucun envoi. L'indice de découverte ne fait que 4 bits :
@@ -221,7 +228,9 @@ try {
   await B.page.waitForSelector('[data-testid="receive-error"]', { timeout: 30000 });
   ok(/L’envoi a été refusé\./.test(await B.page.textContent('[data-testid="receive-error"]')), 'refus : B lit « L’envoi a été refusé. »');
   ok((await B.page.evaluate(() => window.__store.getState().workspaces.length)) === 1, 'refus : rien n’a été ajouté chez B');
-  ok(/Demande refusée/.test(await A.page.textContent('.sh-wifi')) && !(await A.page.isVisible('[data-testid="share-request"]')), 'A : demande refusée, le code reste affiché');
+  // La note de A arrive après le refus (événement asynchrone) : on l'attend au lieu de la lire tout de suite.
+  const noted = await A.page.waitForFunction(() => /Demande refusée/.test(document.querySelector('.sh-wifi')?.textContent || ''), null, { timeout: 10000 }).then(() => true, () => false);
+  ok(noted && !(await A.page.isVisible('[data-testid="share-request"]')), 'A : demande refusée, le code reste affiché');
   await closeDialog(B.page);
   await closeDialog(A.page);
 

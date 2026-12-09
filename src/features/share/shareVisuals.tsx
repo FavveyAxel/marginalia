@@ -7,6 +7,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { BookOpen, Check, ChevronRight, Copy, FilePen, GraduationCap, Highlighter, Laptop, Lightbulb, ListTree, Network, ScrollText, Sigma } from 'lucide-react';
 import { host } from '../../lib/platform';
 import { hotspotHint } from './shareUi';
+import { CODE_PLACEHOLDER, groupCode, readCodeInput, spokenCode, type CodeInput } from '../../lib/shareCode';
 
 export type BridgeState = 'wait' | 'ask' | 'flow' | 'done' | 'idle';
 
@@ -95,7 +96,8 @@ export function Steps({ items }: { items: { icon: ReactNode; label: ReactNode }[
 
 /** Le code en grand, d'un seul tenant (« 735-700 »). */
 export function BigCode({ code, testid, copy = false }: { code: string; testid: string; copy?: boolean }) {
-  const d = code.replace(/\D/g, '');
+  const c = readCodeInput(code).chars;
+  const groups = groupCode(c).split('-');
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -103,17 +105,24 @@ export function BigCode({ code, testid, copy = false }: { code: string; testid: 
     return () => clearTimeout(t);
   }, [copied]);
   const big = (
-    <div className="sh-code" data-testid={testid} data-code={d} aria-label={`Code ${d.split('').join(' ')}`}>
-      {d.slice(0, 3)}
-      <span className="sh-dash" aria-hidden="true">-</span>
-      {d.slice(3)}
+    <div className="sh-code" data-testid={testid} data-code={c} aria-label={`Code ${spokenCode(c)}`}>
+      {groups.map((g, i) => (
+        <span key={i}>
+          {i > 0 && (
+            <span className="sh-dash" aria-hidden="true">
+              -
+            </span>
+          )}
+          {g}
+        </span>
+      ))}
     </div>
   );
   if (!copy) return big;
-  // Copier le code pour l'envoyer par message (à distance, par Internet) : « 975-222 », collé tel quel côté invité.
+  // Copier le code pour l'envoyer par message (à distance, par Internet) : « ABCD-EFGH-JKMN », collé tel quel de l'autre côté.
   const doCopy = () =>
     void navigator.clipboard
-      ?.writeText(`${d.slice(0, 3)}-${d.slice(3)}`)
+      ?.writeText(groupCode(c))
       .then(() => setCopied(true))
       .catch(() => undefined);
   return (
@@ -123,6 +132,46 @@ export function BigCode({ code, testid, copy = false }: { code: string; testid: 
         {copied ? <Check size={14} /> : <Copy size={14} />} {copied ? 'Copié' : 'Copier le code'}
       </button>
     </div>
+  );
+}
+
+/**
+ * Champ du code de 12 caractères : majuscules et tirets placés tout seuls, collage avec ou sans tirets,
+ * sans tenir compte de la casse. `value` : les signes retenus (sans tiret).
+ */
+export function CodeField({
+  value,
+  onChange,
+  onEnter,
+  disabled,
+  testid,
+  inputRef,
+}: {
+  value: string;
+  onChange: (v: CodeInput) => void;
+  onEnter?: () => void;
+  disabled?: boolean;
+  testid: string;
+  inputRef?: (el: HTMLInputElement | null) => void;
+}) {
+  return (
+    <input
+      ref={inputRef}
+      className="sh-code-input"
+      inputMode="text"
+      autoComplete="one-time-code"
+      autoCapitalize="characters"
+      autoCorrect="off"
+      placeholder={CODE_PLACEHOLDER}
+      maxLength={64}
+      value={value}
+      aria-label="Code de 12 caractères"
+      disabled={disabled}
+      onChange={(e) => onChange(readCodeInput(e.target.value))}
+      onKeyDown={(e) => e.key === 'Enter' && onEnter?.()}
+      spellCheck={false}
+      data-testid={testid}
+    />
   );
 }
 

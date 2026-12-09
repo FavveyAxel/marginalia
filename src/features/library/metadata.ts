@@ -97,6 +97,21 @@ async function toJpegDataUrl(source: CanvasImageSource, w: number, h: number): P
 async function coverFromBytes(bytes: Uint8Array, mime: string): Promise<string | null> {
   try {
     const blob = new Blob([bytes as BlobPart], { type: mime });
+    // createImageBitmap (comme pour les photos) ne laisse pas l'image décodée
+    // en taille réelle dans le cache de Chromium (~5 Mo par couverture avec <img>).
+    // Le SVG n'est pas pris en charge par createImageBitmap : repli sur <img>.
+    if (mime !== 'image/svg+xml') {
+      try {
+        const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+        try {
+          return await toJpegDataUrl(bmp, bmp.width, bmp.height);
+        } finally {
+          bmp.close();
+        }
+      } catch {
+        /* format non décodable par createImageBitmap : repli ci-dessous */
+      }
+    }
     const url = URL.createObjectURL(blob);
     try {
       const img = await loadImage(url);
@@ -211,7 +226,10 @@ async function loadPdfjs() {
 async function pdfMeta(f: PickedFile): Promise<Partial<BookMetadata>> {
   const pdfjs = await loadPdfjs();
   // pdf.js peut transférer (détacher) le tampon : on lui donne une copie.
-  const task = pdfjs.getDocument({ data: new Uint8Array(f.data.slice(0)) });
+  const task = pdfjs.getDocument({
+    data: new Uint8Array(f.data.slice(0)),
+    isEvalSupported: false,
+  });
   const pdf = await task.promise;
   try {
     let title = '';

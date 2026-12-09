@@ -70,8 +70,8 @@ const receiver = wifi.createReceiver({ dir: () => wifiDir, taken: () => false, i
 const wf = await receiver.start();
 const wfPort = wf.port ?? Number(new URL(wf.urls[0].url).port);
 const targets = [
-  { name: 'partage', port: sh.port, prefix: '/mg-share/v1/', alive: () => req(sh.port, { path: '/mg-share/v1/hello' }) },
-  { name: 'collaboration', port: co.port, prefix: '/mg-collab/v1/', alive: () => req(co.port, { path: '/mg-collab/v1/hello' }) },
+  { name: 'partage', port: sh.port, prefix: '/mg-share/v2/', alive: () => req(sh.port, { path: '/mg-share/v2/hello' }) },
+  { name: 'collaboration', port: co.port, prefix: '/mg-collab/v2/', alive: () => req(co.port, { path: '/mg-collab/v2/hello' }) },
   { name: 'téléphone', port: wfPort, prefix: '/r/', alive: () => req(wfPort, { path: '/' }) },
 ];
 for (const t of targets) ok((await t.alive()).status > 0, `${t.name} : serveur ouvert (port ${t.port})`);

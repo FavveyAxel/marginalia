@@ -202,9 +202,9 @@ export interface SendToPhoneApi {
 /** Session d'envoi par code (partage entre deux Marginalia sur le même réseau local). */
 export interface ShareSendInfo {
   open: true;
-  /** Code à 6 chiffres à dicter au destinataire. */
+  /** Code de 12 caractères (forme canonique, sans tiret) à donner au destinataire ; affiché « ABCD-EFGH-JKMN ». */
   code: string;
-  /** Fin de validité du code (ms depuis 1970) : 10 minutes après l'ouverture. */
+  /** Fin de validité du code (ms depuis 1970) : 2 minutes après l'ouverture. */
   expiresAt: number;
   port: number;
   /** Découverte UDP active (sinon, seule la saisie d'adresse fonctionne). */
@@ -228,14 +228,16 @@ export type ShareNetEvent =
   | { side: 'send'; type: 'request-closed'; reason: 'no-answer'; at: number }
   /** Le code a expiré pendant une demande : la demande va au bout, personne d'autre ne peut venir. */
   | { side: 'send'; type: 'code-expired'; at: number }
-  | { side: 'send'; type: 'attempt'; ok: false; remaining: number; at: number }
+  | { side: 'send'; type: 'attempt'; ok: false; tries: number; at: number }
   | { side: 'send'; type: 'progress'; done: number; total: number }
   | { side: 'send'; type: 'done'; size: number; device: string; at: number }
   | { side: 'send'; type: 'stopped'; reason: 'closed' | 'locked' | 'quit' | 'expired' | 'tries' | 'sent' }
+  /** Un ancien Marginalia (code à 6 chiffres) a cherché sur le réseau : il ne peut pas se connecter. */
+  | { side: 'send'; type: 'old-peer'; address: string; at: number }
   | { side: 'receive'; type: 'progress'; done: number; total: number }
   | { side: 'receive'; type: 'done'; size: number };
 
-/** Partage direct entre deux ordinateurs (réseau local, code à 6 chiffres) ; app de bureau uniquement. */
+/** Partage direct entre deux ordinateurs (réseau local ou Internet, code de 12 caractères) ; app de bureau uniquement. */
 export interface ShareNetApi {
   /** Ouvre l'envoi (remplace le précédent) : `meta` (titre, compteurs, taille) est chiffré avant d'être montré. */
   sendStart(bytes: ArrayBuffer | Uint8Array, meta: Record<string, unknown>): Promise<ShareSendInfo>;
@@ -293,12 +295,14 @@ export interface CollabHostInfo {
 export type CollabEvent =
   | ({ side: 'host'; type: 'request'; at: number } & CollabRequest)
   | { side: 'host'; type: 'request-closed'; reqId: string; reason: string }
-  | { side: 'host'; type: 'attempt'; ok: false; remaining: number }
+  | { side: 'host'; type: 'attempt'; ok: false; tries: number }
   | { side: 'host'; type: 'code-closed'; reason: 'tries' }
   | { side: 'host'; type: 'code'; reason: 'manual' | 'expired' | 'removed'; code: string | null; codeState: 'open' | 'tries'; internet: boolean; codeExpiresAt: number | null }
   | { side: 'host' | 'guest'; type: 'members'; members: CollabMember[]; max?: number; perm?: { notes: boolean; drafts: boolean; maps: boolean; organize: boolean } }
   | { side: 'host' | 'guest'; type: 'message'; from: string; bytes: Uint8Array }
   | { side: 'host'; type: 'stopped'; reason: string }
+  /** Un ancien Marginalia (code à 6 chiffres) a cherché sur le réseau : il ne peut pas se connecter. */
+  | { side: 'host'; type: 'old-peer'; address: string; at: number }
   | { side: 'guest'; type: 'hello'; you: string; resumed: boolean; meta: Record<string, unknown>; members: CollabMember[]; max?: number; perm?: { notes: boolean; drafts: boolean; maps: boolean; organize: boolean } }
   | { side: 'guest'; type: 'link'; state: 'connected' | 'reconnecting' | 'closed'; reason?: string };
 export interface CollabFound {
@@ -581,7 +585,7 @@ export interface HostApi {
   /** Vidéos : titre, miniature et sous-titres (app de bureau ; absent : saisie à la main). */
   video?: VideoApi;
   sendToPhone?: SendToPhoneApi;
-  /** Partage direct avec une autre Marginalia du réseau local (code à 6 chiffres). */
+  /** Partage direct avec une autre Marginalia du réseau local (code de 12 caractères, aussi par Internet). */
   shareNet?: ShareNetApi;
   /** Travailler à plusieurs : session en direct sur le réseau local (app de bureau). */
   collabNet?: CollabNetApi;

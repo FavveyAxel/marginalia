@@ -74,7 +74,7 @@ try {
   await A.page.click('[data-testid="collab-open"]');
   await A.page.waitForSelector('[data-testid="collab-code"]', { timeout: 30000 });
   const code = await A.page.getAttribute('[data-testid="collab-code"]', 'data-code');
-  ok(/^\d{6}$/.test(code), 'Léa : code à 6 chiffres', code);
+  ok(/^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{12}$/.test(code), 'Léa : code de 12 caractères', code);
   const anywhere = await A.page.waitForSelector('[data-testid="collab-internet"]', { timeout: 10000 }).then(() => A.page.textContent('[data-testid="collab-internet"]'), () => '');
   ok(/le code suffit/.test(anywhere), 'Léa : « Même sans être sur le même Wi-Fi : le code suffit »', anywhere);
   const foot = await A.page.textContent('[data-testid="collab-dialog"] .wr-foot');
@@ -86,7 +86,7 @@ try {
   await B.page.click('[data-testid="import-collab-open"]');
   await B.page.waitForSelector('[data-testid="join-form"]');
   await B.page.fill('[data-testid="collab-name"]', 'Marc');
-  const wrong = String((Number(code) + 1) % 1e6).padStart(6, '0');
+  const wrong = code.slice(0, 11) + (code[11] === 'Z' ? 'Y' : 'Z');
   await B.page.fill('[data-testid="join-code"]', wrong);
   await B.page.click('[data-testid="join-go"]');
   const searching = await B.page.waitForSelector('text=Recherche sur le réseau et par Internet…', { timeout: 5000 }).then(() => true, () => false);
@@ -140,7 +140,7 @@ try {
   await A.page.click('[data-testid="share-code-copy"]');
   await A.page.waitForTimeout(300);
   const clip = await A.app.evaluate(({ clipboard }) => clipboard.readText());
-  ok(clip === `${sc.slice(0, 3)}-${sc.slice(3)}`, '« Copier le code » : le code d’envoi est dans le presse-papiers', clip);
+  ok(clip === `${sc.slice(0, 4)}-${sc.slice(4, 8)}-${sc.slice(8)}`, '« Copier le code » : le code d’envoi est dans le presse-papiers', clip);
   await shotBoth(A.page, '[data-testid="share-dialog"]', '05-envoi-code');
   await B.page.evaluate(() => window.__store.getState().navigate({ name: 'import' }));
   await B.page.click('[data-testid="import-share-open"]');

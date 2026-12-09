@@ -96,6 +96,213 @@ function trackConnections(server, { perAddress = 24, total = 96 } = {}) {
   return sockets;
 }
 
+/**
+ * Comme trackConnections, avec des places équitables, pour les serveurs à code (envoi d'une copie,
+ * travail à plusieurs : share-net.cjs, collab-net.cjs).
+ *  - Connexions « avant l'accès » (bonjour, ouverture, preuve, en-têtes d'une demande de canal) :
+ *    `perAddress` par provenance (adresse IP, ou identifiant iroh) et `preTotal` en tout.
+ *  - Connexions authentifiées (canal de travail à plusieurs, transfert d'une copie, preuve juste :
+ *    l'appelant les déclare par sockets.grant(sock)) : hors de ces bornes, jamais évincées.
+ *  - `total` : plafond de toutes les connexions (descripteurs de fichiers).
+ * Chaque connexion d'avant l'accès attend des en-têtes de requête complets (à l'ouverture, puis après
+ * chaque réponse) : sans eux au bout de `headersMs`, elle est coupée. Un vrai client (une requête par
+ * connexion, agent: false) les écrit en un seul segment dès la connexion : sur le réseau local, ils
+ * arrivent en quelques millisecondes, en moins d'une seconde même après deux retransmissions TCP
+ * (RTO de 200 à 300 ms). Une requête commencée (en-têtes complets) doit finir, corps et réponse compris,
+ * en `bodyMs` (5 s) : un corps annoncé qui n'arrive jamais ne garde pas la place. Hors inondation, ce sont
+ * les seules coupures : un téléphone lent a 2 s pour ses en-têtes et 5 s pour sa requête (quelques
+ * centaines d'octets), une connexion authentifiée (grant) n'est jamais coupée ni évincée.
+ * Quand il faut une place, la victime est choisie dans la provenance du demandeur si elle est pleine,
+ * sinon parmi les provenances qui en tiennent strictement plus que lui, la plus chargée d'abord ; pour un
+ * nouvel appareil (aucune connexion), TOUTE provenance qui en tient une est candidate, la sienne comprise.
+ * Ordre :
+ *  1. la plus ancienne connexion MUETTE (aucun octet depuis l'ouverture ou la dernière réponse) depuis
+ *     plus de `quietMs` ;
+ *  2. la plus ancienne qui a commencé sans finir ses en-têtes depuis plus de `partialMs` (un octet
+ *     n'achète plus la place) ;
+ *  3. la plus ancienne requête en cours depuis plus de `busyMs` (en-têtes complets, corps qui traîne :
+ *     une vraie requête d'avant l'accès finit en quelques millisecondes) ;
+ *  4. la plus ancienne connexion ouverte depuis plus de `keepMs`, quel que soit son état (une connexion
+ *     gardée ouverte qui enchaîne les requêtes sans s'authentifier ne garde pas sa place).
+ * Sous inondation, une connexion honnête d'avant l'accès PEUT donc être évincée si elle dépasse ces
+ * délais (muette ou en-têtes inachevés depuis 250 ms, requête de plus de 500 ms, ouverte depuis plus de
+ * 3 s) et que les provenances plus chargées n'offrent pas de victime d'abord ; le client réessaie.
+ * Délais courts : des attaquants qui se reconnectent dès qu'on les coupe gardent leurs connexions jeunes.
+ * Débit d'ouverture par adresse du réseau local (`connectRate`, CONNECT_RATE) : 16 connexions d'un coup,
+ * puis 2 par seconde. Au-delà, la nouvelle connexion est refusée tout de suite : elle ne prend pas de
+ * place, n'évince personne et ne coûte pas de jeton. Un appareil honnête en ouvre quelques-unes par essai
+ * (bonjour, ouverture, preuve, réessais, données, reprise et canal toutes les 2 s au pire) : il n'atteint
+ * jamais ce débit. Les connexions déjà authentifiées n'y sont pas soumises, ni cet ordinateur lui-même
+ * (127.0.0.1, ::1), ni les flux iroh (identités jetables, bornés par collab-iroh.cjs). Table de 4096
+ * adresses au plus ; une entrée dont le seau est de nouveau plein est retirée en passant.
+ * Sans ce débit, une seule attaque suffisait : 17 adresses × 16 connexions (272 pour 256 places) rouvertes
+ * avant 250 ms (connexions muettes, environ 1 400 par seconde), ou requêtes enchaînées sur des connexions
+ * gardées ouvertes moins de 3 s, gardaient toutes les places jeunes : 0 essai honnête sur 5.
+ * Mesuré aux réglages par défaut avec ce débit (scripts de revue, 5 essais par cas, envoi et travail à
+ * plusieurs) : connexions muettes ou corps jamais envoyé rouverts toutes les 200 ms, 17 × 16 et 24 × 16,
+ * 5 sur 5 ; les trois sortes mêlées, 42 × 16 (100 et 200 ms), 5 sur 5 ; chacune des trois, et les trois
+ * mêlées, à 200 adresses × 16 : 5 sur 5 (souvent en 1 à 5 s : retransmissions TCP, file d'attente du noyau
+ * pleine) ; requêtes enchaînées, 43 × 16 : 5 sur 5. Risque résiduel : chaque adresse garde jusqu'à
+ * 2 × 3 s = 6 connexions qui enchaînent les requêtes sans être évinçables (âge < `keepMs`) ; vers
+ * 48 adresses (≈ 290 connexions jeunes pour 256 places), des essais honnêtes échouent (48 adresses : 4 sur 5
+ * pour l'envoi, 5 sur 5 pour le travail à plusieurs ; 64 adresses : 3 sur 5) ; le client dit alors « trouvé,
+ * mais n'a pas pu répondre, réessayez » (ou, adresse saisie, « ne répond pas »). Connexions muettes ou
+ * corps jamais envoyé : il faudrait environ 512 et 256 adresses (2 par seconde × 250 ou 500 ms), à l'échelle
+ * où le processeur cède de toute façon (vers un millier d'adresses).
+ * Flux iroh (Internet, relais possible, pertes QUIC) : délais `iroh`.
+ * Plusieurs appareils derrière une même adresse (box, NAT) ont `perAddress` places à eux tous.
+ * Renvoie l'ensemble des connexions ouvertes, avec grant(sock) et stats().
+ */
+const GUARD_LAN = { quietMs: 250, partialMs: 250, busyMs: 500, keepMs: 3000, headersMs: 2000, bodyMs: 5000 };
+const GUARD_IROH = { quietMs: 1000, partialMs: 1000, busyMs: 2000, keepMs: 5000, headersMs: 10000, bodyMs: 15000 };
+// Débit d'ouverture par adresse du réseau local : `burst` connexions d'un coup, puis `perSec` par seconde ;
+// `table` adresses suivies au plus.
+const CONNECT_RATE = { burst: 16, perSec: 2, table: 4096 };
+// Cet ordinateur lui-même : hors débit (un programme local a de toute façon accès aux fichiers).
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+function guardConnections(server, { perAddress = 16, preTotal = 256, total = 1024, iroh = {}, connectRate = {}, ...lan } = {}) {
+  const LAN = { ...GUARD_LAN, ...lan };
+  const IROH = { ...GUARD_IROH, ...iroh };
+  const rate = connectRate ? { ...CONNECT_RATE, ...connectRate } : null;
+  // Seaux de jetons par adresse ; ordre de la Map : la moins récemment vue d'abord.
+  const buckets = new Map();
+  let rateRefused = 0;
+  const refill = (b, now) => {
+    b.tokens = Math.min(rate.burst, b.tokens + (Math.max(0, now - b.t) * rate.perSec) / 1000);
+    b.t = now;
+  };
+  /** Nouvelle connexion de l'adresse `a` : dans son débit (un jeton pris), ou refusée (aucun jeton pris). */
+  const admit = (a, now) => {
+    if (!rate || LOOPBACK.has(a)) return true;
+    let b = buckets.get(a);
+    if (b) {
+      buckets.delete(a);
+      refill(b, now);
+    } else b = { tokens: rate.burst, t: now };
+    buckets.set(a, b);
+    // Entrées périmées (seau de nouveau plein : comme une adresse jamais vue) retirées en passant ; table
+    // pleine : la moins récemment vue sort (il faudrait plus de `table` adresses pour en profiter).
+    for (let k = 0; k < 2 && buckets.size > 1; k++) {
+      const [oa, ob] = buckets.entries().next().value;
+      if (oa === a || ob.tokens + ((now - ob.t) * rate.perSec) / 1000 < rate.burst) break;
+      buckets.delete(oa);
+    }
+    if (buckets.size > rate.table) buckets.delete(buckets.keys().next().value);
+    if (b.tokens < 1) return false;
+    b.tokens -= 1;
+    return true;
+  };
+  const sockets = new Set();
+  const info = new Map(); // connexion → { a, at (début de l'état), opened, granted, busy, base, d, timer }
+  const pre = new Map(); // provenance → connexions d'avant l'accès
+  let preCount = 0;
+  const unPre = (sock, i) => {
+    const set = pre.get(i.a);
+    if (set && set.delete(sock)) {
+      preCount--;
+      if (!set.size) pre.delete(i.a);
+    }
+  };
+  const drop = (sock) => {
+    const i = info.get(sock);
+    if (!i) return;
+    clearTimeout(i.timer);
+    info.delete(sock);
+    sockets.delete(sock);
+    if (!i.granted) unPre(sock, i);
+  };
+  const silent = (s, i) => s.bytesRead !== undefined && s.bytesRead === i.base;
+  /** Attente d'en-têtes (ouverture, ou après une réponse) : délai `headersMs`. */
+  const awaitHeaders = (sock, i) => {
+    i.busy = false;
+    i.at = Date.now();
+    i.base = sock.bytesRead;
+    clearTimeout(i.timer);
+    i.timer = setTimeout(() => {
+      if (!i.granted && !i.busy) sock.destroy();
+    }, i.d.headersMs);
+    i.timer.unref?.();
+  };
+  /** Connexion d'avant l'accès de la provenance qui peut céder sa place, ou null. */
+  const victimOf = (a, now) => {
+    let best = null;
+    let tier = 9;
+    for (const s of pre.get(a) || []) {
+      const i = info.get(s);
+      const age = now - i.at;
+      const t = !i.busy && silent(s, i) && age >= i.d.quietMs ? 0 : !i.busy && !silent(s, i) && age >= i.d.partialMs ? 1 : i.busy && age >= i.d.busyMs ? 2 : now - i.opened >= i.d.keepMs ? 3 : 9;
+      if (t < tier || (t === tier && t < 9 && i.at < info.get(best).at)) {
+        best = s;
+        tier = t;
+      }
+    }
+    return tier < 9 ? best : null;
+  };
+  server.on('connection', (sock) => {
+    // Flux iroh (Internet, pair à pair) : compté par pair distant, il n'a pas d'adresse IP.
+    const a = sock.mgInternet ? `iroh:${sock.mgInternet}` : String(sock.remoteAddress || '');
+    const now = Date.now();
+    // Au-delà de son débit, une adresse est refusée tout de suite : ni place prise, ni éviction.
+    if (!sock.mgInternet && !admit(a, now)) {
+      rateRefused++;
+      return void sock.destroy();
+    }
+    const mine = pre.get(a)?.size || 0;
+    let victim = null;
+    if (mine >= perAddress) victim = victimOf(a, now);
+    else if (preCount >= preTotal || sockets.size >= total) {
+      const hogs = [...pre].filter(([, set]) => set.size > mine).sort((p, q) => q[1].size - p[1].size);
+      for (const [h] of hogs) if ((victim = victimOf(h, now))) break;
+    }
+    if ((mine >= perAddress || preCount >= preTotal || sockets.size >= total) && !victim) return void sock.destroy();
+    if (victim) {
+      drop(victim);
+      victim.destroy();
+    }
+    const i = { a, at: now, opened: now, granted: false, busy: false, base: 0, d: sock.mgInternet ? IROH : LAN, timer: null };
+    sockets.add(sock);
+    info.set(sock, i);
+    if (!pre.has(a)) pre.set(a, new Set());
+    pre.get(a).add(sock);
+    preCount++;
+    awaitHeaders(sock, i);
+    sock.on('close', () => drop(sock));
+  });
+  // En-têtes complets : requête en cours (jusqu'à la fin de la réponse) ; demande de canal (upgrade).
+  const started = (sock) => {
+    const i = info.get(sock);
+    if (!i || i.granted) return null;
+    clearTimeout(i.timer);
+    i.busy = true;
+    i.at = Date.now();
+    // Délai de la requête (corps compris, réponse comprise) : une requête d'avant l'accès est minuscule ;
+    // un corps annoncé qui n'arrive jamais ne garde pas la place (readJson n'a pas de délai à lui).
+    i.timer = setTimeout(() => {
+      if (!i.granted && i.busy) sock.destroy();
+    }, i.d.bodyMs);
+    i.timer.unref?.();
+    return i;
+  };
+  server.prependListener('request', (req, res) => {
+    const i = started(req.socket);
+    if (i) res.on('finish', () => info.get(req.socket) === i && !i.granted && awaitHeaders(req.socket, i));
+  });
+  // Demande de canal : seulement si le serveur en traite (collab-net.cjs) ; sinon Node la refuse lui-même.
+  const onUpgrade = (req) => started(req.socket);
+  server.on('newListener', (ev, f) => ev === 'upgrade' && f !== onUpgrade && !server.listeners('upgrade').includes(onUpgrade) && server.prependListener('upgrade', onUpgrade));
+  /** Connexion authentifiée (preuve vérifiée) : elle quitte les places d'avant l'accès. */
+  sockets.grant = (sock) => {
+    const i = info.get(sock);
+    if (!i || i.granted) return;
+    i.granted = true;
+    clearTimeout(i.timer);
+    unPre(sock, i);
+    sock.mgGrant?.(); // flux iroh : le pair est authentifié (collab-iroh.cjs ne le coupe plus)
+  };
+  sockets.stats = () => ({ total: sockets.size, pre: preCount, sources: pre.size, rateRefused, rateTable: buckets.size });
+  return sockets;
+}
+
 // Interfaces virtuelles (machines virtuelles, conteneurs, VPN, AirDrop) : jamais proposées.
 const VIRTUAL_IFACE = /^(vEthernet|VirtualBox|VMware|vmnet|vboxnet|docker|br-|veth|virbr|utun|tun|tap|awdl|llw|bridge|ham|zt|tailscale|wg)/i;
 // Interfaces habituelles du Wi-Fi ou de l'Ethernet : proposées en premier.
@@ -774,4 +981,4 @@ function createSender(o) {
   return { start, stop, info, isOpen: () => !!s };
 }
 
-module.exports = { createReceiver, createSender, isLocalAddress, hostHeaderOk, trackConnections, lanAddresses, cleanName, ACCEPT_EXT };
+module.exports = { createReceiver, createSender, isLocalAddress, hostHeaderOk, trackConnections, guardConnections, GUARD_LAN, GUARD_IROH, CONNECT_RATE, lanAddresses, cleanName, ACCEPT_EXT };

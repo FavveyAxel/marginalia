@@ -7,7 +7,13 @@ export const isDraftFile = (name: string) => DRAFT_EXTENSIONS.includes(extOf(nam
 
 export async function draftOptionsFromFile(name: string, data: ArrayBuffer): Promise<CreateDraftOptions> {
   const base = name.replace(/\.(docx|odt|md|markdown)$/i, '').trim() || 'Sans titre';
-  if (extOf(name) === 'docx') return { title: base, docx: data };
+  if (extOf(name) === 'docx') {
+    // Fichier venu de l'extérieur : parties piégées refusées avant d'entrer dans la bibliothèque (ouvert
+    // ensuite comme un écrit de l'utilisateur, il n'a plus le plafond XML des fichiers reçus).
+    const { checkImportedDocx } = await import('../features/editor/ooxml');
+    await checkImportedDocx(data);
+    return { title: base, docx: data };
+  }
   if (extOf(name) === 'odt') {
     const { odtToHtml } = await import('./odtImport');
     const r = await odtToHtml(data);

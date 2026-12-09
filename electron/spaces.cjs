@@ -115,11 +115,35 @@ const FILES_V2 = 1;
 const MAX_GEN = Number.MAX_SAFE_INTEGER;
 const isGen = (n) => Number.isSafeInteger(n) && n >= 0 && n <= MAX_GEN;
 const META_KEY = Buffer.from('"__mgl":{"g":', 'latin1');
-const META_TAIL = /^"__mgl":\{"g":(\d{1,16}),"f":(\d{1,3})\}\}$/;
+const SHA_HEX = /^[0-9a-f]{64}$/;
+const MAX_RELEASED_FILES = 4096;
+/**
+ * Sorties de l'espace (« r ») : { id d'élément : [[chemin relatif, sha256 du fichier chiffré], …] }. La
+ * personne a sorti l'élément de l'espace ; ces fichiers-là exactement (chiffré identique, octet pour
+ * octet) peuvent être rendus lisibles. Dans la capsule authentifiée, liée à sa génération : rien de ce
+ * qui est en clair sur le disque ne peut en ajouter. Les versions précédentes ignorent ce champ.
+ */
+function cleanReleased(r) {
+  const out = {};
+  let n = 0;
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return out;
+  for (const id of Object.keys(r).sort()) {
+    if (!isSpaceId(id) || !Array.isArray(r[id])) continue;
+    const files = [];
+    for (const e of r[id]) {
+      if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string' || !e[0] || e[0].length > 512 || !SHA_HEX.test(e[1])) continue;
+      if (++n > MAX_RELEASED_FILES) break;
+      files.push([e[0], e[1]]);
+    }
+    if (files.length) out[id] = files;
+  }
+  return out;
+}
 
 /**
  * `json` : texte ou octets UTF-8 de l'interface (un objet JSON). `opts.gen` : génération (entier ≥ 0),
- * `opts.flags` : drapeaux (FILES_V2), ajoutés en fin d'objet avant le scellement.
+ * `opts.flags` : drapeaux (FILES_V2), `opts.released` : sorties de l'espace (voir cleanReleased), ajoutés
+ * en fin d'objet avant le scellement.
  */
 function sealCapsule(sk, wsId, json, opts = {}) {
   const gen = opts.gen === undefined ? 0 : opts.gen;
@@ -133,7 +157,9 @@ function sealCapsule(sk, wsId, json, opts = {}) {
   let start = end - 2;
   while (start > 0 && /\s/.test(String.fromCharCode(bytes[start]))) start--;
   const empty = bytes[start] === 0x7b; // « {} »
-  const meta = Buffer.from(`${empty ? '' : ','}"__mgl":{"g":${gen},"f":${flags}}}`, 'latin1');
+  const rel = cleanReleased(opts.released);
+  const relText = Object.keys(rel).length ? `,"r":${JSON.stringify(rel)}` : '';
+  const meta = Buffer.from(`${empty ? '' : ','}"__mgl":{"g":${gen},"f":${flags}${relText}}}`, 'utf8');
   const full = Buffer.concat([bytes.subarray(0, end - 1), meta]);
   const packed = zlib.deflateRawSync(full, { level: 6 });
   try {
@@ -144,8 +170,9 @@ function sealCapsule(sk, wsId, json, opts = {}) {
   }
 }
 /**
- * Capsule ouverte : { bytes (JSON de l'interface, octets UTF-8 effaçables), gen, flags, legacy }. Sans
- * le champ de version (capsule d'une version précédente) : génération 0, aucun drapeau, legacy = true.
+ * Capsule ouverte : { bytes (JSON de l'interface, octets UTF-8 effaçables), gen, flags, released, legacy }.
+ * Sans le champ de version (capsule d'une version précédente) : génération 0, aucun drapeau, aucune
+ * sortie, legacy = true.
  */
 function openCapsuleInfo(sk, wsId, b64) {
   const buf = Buffer.from(String(b64 || ''), 'base64');
@@ -163,12 +190,22 @@ function openCapsuleInfo(sk, wsId, b64) {
     plain.fill(0);
   }
   const at = full.lastIndexOf(META_KEY);
-  const m = at > 0 ? META_TAIL.exec(full.subarray(at).toString('latin1')) : null;
-  if (!m || !isGen(Number(m[1])) || Number(m[2]) > 255) return { bytes: full, gen: 0, flags: 0, legacy: true };
+  let m = null;
+  if (at > 0) {
+    try {
+      const o = JSON.parse('{' + full.subarray(at).toString('utf8'));
+      const x = o && o.__mgl;
+      const keys = x && typeof x === 'object' ? Object.keys(x) : [];
+      if (x && keys.length <= 3 && keys.every((k) => k === 'g' || k === 'f' || k === 'r') && isGen(x.g) && Number.isInteger(x.f) && x.f >= 0 && x.f <= 255) m = x;
+    } catch {
+      m = null;
+    }
+  }
+  if (!m) return { bytes: full, gen: 0, flags: 0, released: {}, legacy: true };
   const comma = full[at - 1] === 0x2c;
   const bytes = Buffer.concat([full.subarray(0, comma ? at - 1 : at), Buffer.from('}')]);
   full.fill(0);
-  return { bytes, gen: Number(m[1]), flags: Number(m[2]), legacy: false };
+  return { bytes, gen: m.g, flags: m.f, released: cleanReleased(m.r), legacy: false };
 }
 /** Capsule ouverte, en octets UTF-8 (effaçables, contrairement à une chaîne). */
 function openCapsuleBytes(sk, wsId, b64) {
@@ -244,4 +281,4 @@ function capsuleIds(capsule) {
 }
 
 const isLegacyFile = (buf) => hasMagic(buf, MAGIC);
-module.exports = { MAGIC, MAGIC2, FILES_V2, isLegacyFile, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleIds };
+module.exports = { cleanReleased, MAGIC, MAGIC2, FILES_V2, isLegacyFile, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleIds };

@@ -8,8 +8,10 @@
 //      (P toujours verrouillé : la clé maîtresse ouvre les deux) : les deux fichiers se lisent et le
 //      transfert reprend de lui-même (ce test échoue si l'on retire la reprise au déverrouillage) ;
 //   2. sortie vers le commun d'un écrit à deux fichiers, l'un à l'ancien format et illisible pendant
-//      l'enregistrement, puis fermeture : la décision est gardée (ticket authentifié dans la base) et la
-//      sortie se finit au déverrouillage suivant ;
+//      l'enregistrement, puis fermeture : la sortie est notée DANS la capsule de l'espace (fichier et
+//      empreinte du chiffré), pour le fichier lu seulement ; après la relance, le fichier qui n'a pas pu
+//      être noté reste chiffré (lisible avec l'espace, la personne est prévenue), jamais rendu lisible sur
+//      la foi de la base ; l'issue annoncée (remettre dans l'espace, retirer de nouveau) le rend commun ;
 //   3. panne passagère pendant une sortie : la personne est prévenue avec le titre de l'écrit, et
 //      l'enregistrement suivant finit la sortie, sans déverrouillage ni relance (ce test échoue si l'on
 //      retire la reprise à l'enregistrement) ;
@@ -20,9 +22,9 @@
 //   6. restauration d'une sauvegarde pendant que l'entretien lit (lentement) un fichier à déplacer, puis
 //      (6 bis) pendant une conversion dont chaque lecture dure 25 s, plus que ce que la restauration
 //      accorde au rendu et aux enregistrements en attente : le fichier restauré reste celui de la
-//      sauvegarde, la base restaurée n'est pas réécrite. (Retirer l'attente de la chaîne des espaces dans
-//      la restauration ne fait pas échouer ce test : l'étape en cours échoue d'elle-même ensuite, clé des
-//      espaces retirée au rechargement de la page ou fichier introuvable. L'attente reste, par précaution.)
+//      sauvegarde, la base restaurée n'est pas réécrite. (Ici, une lecture lente échoue d'elle-même après
+//      la restauration ; le cas où l'attente de la file des espaces est indispensable, un pas arrêté APRÈS
+//      sa décision et avant d'écrire sa copie, est dans test-electron-spaces-tamper.mjs.)
 // Prérequis : npx vite build ; Xvfb ; zip. Lancer : xvfb-run -a node scripts/test-electron-spaces-moves.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -220,7 +222,9 @@ try {
   await flush();
   ok(where(fA) === 'clair' && where(fV) === 'Q1', '2. sortie : le document est en clair, la version (illisible) encore chiffrée', [where(fA), where(fV)]);
   const d2 = db();
-  ok(!d2.spaceOwners?.[A] && (d2.spacePending || []).includes(A) && !!(d2.spaceRelease || {})[A], '2. la base garde l’écrit noté, avec la décision de sortie (ticket)', { pending: d2.spacePending, release: Object.keys(d2.spaceRelease || {}) });
+  const rel2 = K.openCapsuleInfo(sk, Q, d2.sealedSpaces[Q]).released[A] || [];
+  ok(!d2.spaceOwners?.[A] && (d2.spacePending || []).includes(A) && !('spaceRelease' in d2), '2. la base garde l’écrit noté, sans aucune décision en clair', { pending: d2.spacePending });
+  ok(rel2.length === 0 || !rel2.some(([r]) => r === V), '2. la capsule de Q ne note pas la version (illisible au moment de la sortie)', rel2);
   await quit();
   fs.rmSync(FLAG);
   await launch();
@@ -228,9 +232,28 @@ try {
   ok(!r2.ok && /déverrouillez/.test(r2.error || ''), '2. relance, rien de déverrouillé : la version dit quoi faire', r2.error);
   ok(await unlockUi(Q), '2. déverrouillage de Q');
   ok(await idle(), '2. entretien terminé');
-  ok(where(fV) === 'clair' && intactA(), '2. sortie finie au déverrouillage : la version est en clair, contenu d’origine', where(fV));
+  ok(where(fV) === 'Q1' && intactA(), '2. sortie non notée : la version reste chiffrée, jamais rendue lisible sur la foi de la base', where(fV));
+  const r2b = await read(A, V);
+  ok(r2b.ok && sha(Buffer.from(r2b.b)) === sha(plainV), '2. lisible avec Q ouvert, identique');
+  const said2 = await page.waitForFunction(() => /reste chiffré[^\n]*/.exec(document.body.innerText), null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
+  ok(!!said2 && /remettez-le dans cet espace/.test(await bodyText()), '2. la personne est prévenue, avec l’issue', said2 && said2[0]);
+  const w2 = await store(A, 'texte écrit en clair ?');
+  ok(!w2.ok && /encore chiffré/.test(w2.error || ''), '2. écrire en clair dans cet écrit : refusé tant qu’un fichier reste chiffré', w2.error);
   await flush();
-  ok(!(db().spacePending || []).includes(A) && !(db().spaceRelease || {})[A], '2. plus rien de noté, ticket retiré');
+  ok(!(db().spacePending || []).includes(A), '2. l’écrit n’est plus noté (rien ne l’autorisera plus)');
+  // Issue : remis dans Q, puis retiré de nouveau (sortie notée, tous les fichiers lus cette fois).
+  await addTo(Q, A);
+  await flush();
+  await flush();
+  ok(await idle(), '2. remis dans Q');
+  await leave(Q, A);
+  await flush();
+  await flush();
+  ok(await idle(), '2. retiré de nouveau');
+  ok(where(fA) === 'clair' && where(fV) === 'clair' && intactA(), '2. issue : les deux fichiers en clair, contenu d’origine', [where(fA), where(fV)]);
+  await flush();
+  ok(!(db().spacePending || []).includes(A), '2. plus rien de noté');
+  ok(!(K.openCapsuleInfo(sk, Q, db().sealedSpaces[Q]).released[A]), '2. la note de sortie a quitté la capsule de Q');
   ok((await read(A, V)).ok, '2. lisible depuis l’interface');
   await quit();
 

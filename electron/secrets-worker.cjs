@@ -127,8 +127,6 @@ function openFile(k, wsId, b, ctx) {
   }
   return plain;
 }
-/** Décisions de sortie d'un espace (voir main.cjs, sp.release) : HMAC de la clé maîtresse, par élément. */
-const releaseMac = (k, id) => crypto.createHmac('sha256', k).update('marginalia:release:' + id).digest('hex');
 const listOf = (set) => [...set];
 const ctxOf = (c) => (typeof c === 'string' ? c : undefined);
 
@@ -223,22 +221,25 @@ const ops = {
   },
 
   // ── Capsules ──
-  /** `gen`, `flags`, `legacy` : génération et drapeaux authentifiés de la capsule (voir spaces.cjs). */
+  /**
+   * `gen`, `flags`, `released`, `legacy` : génération, drapeaux et sorties authentifiés de la capsule (voir
+   * spaces.cjs).
+   */
   spOpenCapsule({ wsId, blob }) {
-    const { bytes, gen, flags, legacy } = spacesKit.openCapsuleInfo(needSk(), wsId, blob);
+    const { bytes, gen, flags, released, legacy } = spacesKit.openCapsuleInfo(needSk(), wsId, blob);
     const json = bytes.toString('utf8');
     const parsed = JSON.parse(json); // lève : capsule illisible
     const hash = sha256(bytes);
     bytes.fill(0);
-    return { hash, gen, flags, legacy, ids: listOf(spacesKit.capsuleIds(parsed)), fileIds: listOf(spacesKit.capsuleFileOwners(parsed)), rh: putReveal(json) };
+    return { hash, gen, flags, released, legacy, ids: listOf(spacesKit.capsuleIds(parsed)), fileIds: listOf(spacesKit.capsuleFileOwners(parsed)), rh: putReveal(json) };
   },
-  spSealCapsule({ wsId, h, gen, flags }) {
+  spSealCapsule({ wsId, h, gen, flags, released }) {
     const k = needSk();
     const bytes = takeBytes(h);
     try {
       const capsule = JSON.parse(bytes.toString('utf8'));
       if (!capsule || typeof capsule !== 'object' || Array.isArray(capsule)) throw new Error('Espace invalide');
-      return { hash: sha256(bytes), blob: spacesKit.sealCapsule(k, wsId, bytes, { gen, flags }), ids: listOf(spacesKit.capsuleIds(capsule)), fileIds: listOf(spacesKit.capsuleFileOwners(capsule)) };
+      return { hash: sha256(bytes), blob: spacesKit.sealCapsule(k, wsId, bytes, { gen, flags, released }), ids: listOf(spacesKit.capsuleIds(capsule)), fileIds: listOf(spacesKit.capsuleFileOwners(capsule)) };
     } finally {
       bytes.fill(0);
     }
@@ -248,25 +249,21 @@ const ops = {
    * format converti, conversion des fichiers notée, repère de génération rétabli. La nouvelle capsule
    * est rouverte et comparée à l'ancienne avant d'être rendue : jamais une capsule qui ne s'ouvre pas.
    */
-  spResealCapsule({ wsId, blob, gen, flags }) {
+  spResealCapsule({ wsId, blob, gen, flags, released }) {
     const k = needSk();
     const old = spacesKit.openCapsuleInfo(k, wsId, blob);
     try {
       const hash = sha256(old.bytes);
-      const out = spacesKit.sealCapsule(k, wsId, old.bytes, { gen, flags });
+      const want = spacesKit.cleanReleased(released);
+      const out = spacesKit.sealCapsule(k, wsId, old.bytes, { gen, flags, released: want });
       const back = spacesKit.openCapsuleInfo(k, wsId, out);
-      const same = sha256(back.bytes) === hash && back.gen === gen && back.flags === flags && !back.legacy;
+      const same = sha256(back.bytes) === hash && back.gen === gen && back.flags === flags && !back.legacy && JSON.stringify(back.released) === JSON.stringify(want);
       back.bytes.fill(0);
       if (!same) throw new Error('Capsule rescellée : vérification échouée');
       return { blob: out, hash };
     } finally {
       old.bytes.fill(0);
     }
-  },
-  /** Décisions de sortie d'un espace : [id, …] → HMAC de chacun (null : identifiant refusé). */
-  spReleaseMacs({ ids }) {
-    const k = needSk();
-    return (Array.isArray(ids) ? ids : []).map((id) => (spacesKit.isSpaceId(id) ? releaseMac(k, id) : null));
   },
   /** Repères de génération : [[wsId, gen], …] → HMAC de chacun (voir spacesKit.genMac). */
   spGenMac({ pairs }) {

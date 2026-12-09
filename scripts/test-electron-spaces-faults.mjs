@@ -3,8 +3,11 @@
 //   1. un écrit sort de l'espace alors que son fichier est illisible : l'enregistrement se fait quand même
 //      (le reste est écrit), l'écrit n'a plus de propriétaire mais reste noté « à déplacer » dans la base
 //      (spacePending) et son fichier reste scellé, lisible depuis l'interface ; la personne est prévenue
-//      avec le titre de l'écrit ; panne passagère : l'enregistrement suivant finit le déplacement ;
-//   2. panne qui dure jusqu'à la fermeture : au lancement suivant, le déverrouillage le fait sortir ;
+//      avec le titre de l'écrit ; panne passagère : l'enregistrement suivant finit le déplacement (la
+//      sortie est notée dans la capsule, avec l'empreinte du fichier : la panne frappe la 2e lecture) ;
+//   2. panne qui dure jusqu'à la fermeture (aucune lecture du fichier, donc aucune empreinte à noter) : au
+//      lancement suivant, rien n'autorise de l'écrire en clair : il reste scellé, lisible espace ouvert, la
+//      personne est prévenue avec l'issue (le remettre dans l'espace, puis l'en retirer), qui marche ;
 //   3. retrait du chiffrement avec un fichier illisible : refusé AVANT toute écriture (l'espace reste
 //      chiffré, la base n'a pas changé), la personne sait quel écrit bloque ; sans panne : retiré.
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-faults.mjs
@@ -105,7 +108,8 @@ try {
   ok([seed.a, seed.b, seed.c].every((id) => sealedFor(id, seed.prive)), 'préparation : trois écrits scellés dans l’espace');
 
   // ── 1. Sortie de l'espace, fichier illisible une fois (panne passagère) ──
-  await launch({ MARGINALIA_E2E_FAULT: `read:${seed.a}${path.sep}document.docx#1` });
+  // 1re lecture : l'empreinte notée dans la capsule ; 2e : la sortie elle-même, qui échoue une fois.
+  await launch({ MARGINALIA_E2E_FAULT: `read:${seed.a}${path.sep}document.docx#2` });
   ok((await unlockApi(seed.prive)).ok === true, 'espace ouvert');
   await idle();
   await leave(seed.prive, seed.a);
@@ -138,11 +142,26 @@ try {
   ok(sealedFor(seed.b, seed.prive), 'l’écrit reste scellé dans l’espace');
   await quit();
   await launch();
+  await st(() => { window.__said = []; window.__store.subscribe((s) => { for (const t of s.toasts) if (!window.__said.includes(t.message)) window.__said.push(t.message); }); });
   ok((await unlockApi(seed.prive)).ok === true, 'lancement suivant, sans panne : espace ouvert');
   await idle();
-  ok(!K.isSealed(fs.readFileSync(file(seed.b))) && !db().spaceOwners[seed.b], 'au déverrouillage : l’écrit est sorti de l’espace');
+  await flush();
+  ok(sealedFor(seed.b, seed.prive) && !db().spaceOwners[seed.b], 'au déverrouillage : aucune empreinte notée, l’écrit reste scellé (commun)');
   const r2 = await read(seed.b);
-  ok(r2.ok && r2.pk, 'et il se lit', r2);
+  ok(r2.ok && r2.pk, 'et il se lit, l’espace ouvert', r2);
+  const said2 = await page.waitForFunction(() => (window.__said || []).find((m) => /reste chiffré/.test(m)), null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
+  ok(!!said2 && /Beta modifié/.test(said2) && /remettez-le dans cet espace/.test(said2), 'la personne est prévenue, avec le titre et l’issue', said2);
+  // L'issue : remis dans l'espace, puis retiré de nouveau (fichier lisible cette fois : sortie notée).
+  await st(({ ws, id }) => window.__store.getState().addToWorkspace(ws, null, 'draft', id), { ws: seed.prive, id: seed.b });
+  await flush();
+  await flush();
+  await leave(seed.prive, seed.b);
+  await flush();
+  await flush();
+  await idle();
+  ok(!K.isSealed(fs.readFileSync(file(seed.b))) && !db().spaceOwners[seed.b], 'issue : remis dans l’espace puis retiré, l’écrit est sorti (en clair)');
+  const r2b = await read(seed.b);
+  ok(r2b.ok && r2b.pk, 'et il se lit', r2b);
   await quit();
 
   // ── 3. Retrait du chiffrement avec un fichier illisible ──

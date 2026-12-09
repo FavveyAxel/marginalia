@@ -130,6 +130,8 @@ export function SettingsView() {
  */
 function SpaceQuarantine() {
   const n = useSpaceUi((s) => s.quarantine);
+  // Clés des espaces absentes de la base (pas seulement verrouillées) : seul cas où mettre de côté sert.
+  const noKeys = useSpaceUi((s) => s.configured === false);
   const [aside, setAside] = useState(false);
   const [understood, setUnderstood] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -152,11 +154,11 @@ function SpaceQuarantine() {
             Rendre lisibles…
           </button>
         </Row>
-        {host.spaces?.setAsideQuarantine && (
+        {host.spaces?.setAsideQuarantine && noKeys && (
           <Row
             icon={<Archive size={17} />}
-            title="Mot de passe et clé de secours perdus"
-            desc="Sans l’un ou l’autre, ces dossiers ne pourront plus jamais être relus. Vous pouvez les mettre de côté : ils sont déplacés (pas supprimés) dans un dossier daté des données de Marginalia, et la quarantaine est vidée."
+            title="Clés des espaces chiffrés introuvables"
+            desc="Les clés des espaces chiffrés ne sont plus dans les données de Marginalia : ni mot de passe ni clé de secours ne peuvent relire ces dossiers, seule une sauvegarde qui contient ces clés le pourrait. Vous pouvez les mettre de côté : ceux dont les fichiers portent la marque de la quarantaine et que rien ne cite sont déplacés (pas supprimés) dans un dossier daté des données de Marginalia."
           >
             {!aside ? (
               <button className="btn btn-sm" onClick={() => setAside(true)} data-testid="settings-quarantine-aside">
@@ -165,8 +167,8 @@ function SpaceQuarantine() {
             ) : (
               <div className="sp-hint" data-testid="settings-quarantine-aside-confirm">
                 <label>
-                  <input type="checkbox" checked={understood} onChange={(e) => setUnderstood(e.target.checked)} data-testid="settings-quarantine-aside-understood" /> J’ai perdu le mot de passe des espaces chiffrés et
-                  leur clé de secours ; ces dossiers ne seront plus lisibles par Marginalia.
+                  <input type="checkbox" checked={understood} onChange={(e) => setUnderstood(e.target.checked)} data-testid="settings-quarantine-aside-understood" /> Je n’ai pas de sauvegarde qui contient les clés
+                  des espaces chiffrés ; ces dossiers ne seront plus lisibles par Marginalia.
                 </label>
                 <div className="sp-actions">
                   <button className="btn btn-sm" onClick={() => setAside(false)}>

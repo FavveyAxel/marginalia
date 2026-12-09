@@ -9,8 +9,10 @@
 //      d'une copie) : lu, et converti aussitôt au format lié à sa place, sans question, contenu identique.
 //      Risque résiduel accepté (et vérifié tel quel ici) : un AUTRE texte du même espace, à l'ancien
 //      format, mis à cette place par quelqu'un qui a accès au disque, serait lu et converti de même ;
-//   5. dans le dossier d'un élément COMMUN (pas en cours de déplacement) : refusé, jamais réécrit, jamais
-//      mis en clair (ce serait du contenu de l'espace écrit en clair).
+//   5. dans le dossier d'un élément COMMUN (pas en cours de déplacement ; par exemple après un passage
+//      par une version précédente) : lu seulement l'espace ouvert (c'est du contenu de cet espace), jamais
+//      réécrit, jamais mis en clair, et rien n'est écrit en clair dans ce dossier tant qu'il y est ;
+//      l'espace verrouillé, la lecture dit de le déverrouiller. Issue : remettre l'élément dans l'espace.
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-binding.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -160,12 +162,27 @@ try {
   const foreign = K.seal(sk, seed.prive, plainB);
   fs.writeFileSync(fileC, foreign);
   const r5 = await read(seed.c);
-  ok(!r5.ok, 'fichier MGLSPC1 de l’espace dans un élément commun : refusé', r5.ok ? r5 : r5.error.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+  ok(r5.ok && r5.n === plainB.length, 'fichier MGLSPC1 de l’espace dans un élément commun : lu, l’espace étant ouvert (contenu de l’espace, affiché seulement)', r5);
+  const w5 = await st(async (id) => {
+    try {
+      await window.marginalia.storeFile(id, 'apercu.txt', new TextEncoder().encode('tiré du fichier chiffré').buffer);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: String(e && e.message) };
+    }
+  }, seed.c);
+  ok(!w5.ok && /encore chiffré/.test(w5.error || ''), '… rien n’est écrit en clair dans ce dossier', w5.error);
   await st(() => window.__store.getState().createWorkspace('Un enregistrement de plus'));
   await flush();
   await flush();
   await idle();
   ok(fs.readFileSync(fileC).equals(foreign), '… pas réécrit, pas mis en clair (après un enregistrement et l’entretien)');
+  ok(!fs.existsSync(path.join(UD, 'library', seed.c, 'apercu.txt')), '… aucun fichier en clair ajouté');
+  await quit();
+  await launch();
+  const r5b = await read(seed.c);
+  ok(!r5b.ok && /déverrouillez/.test(r5b.error || ''), 'espace verrouillé : la lecture dit quoi faire (déverrouiller)', r5b.error);
+  ok(fs.readFileSync(fileC).equals(foreign), '… toujours pas réécrit');
   fs.writeFileSync(fileC, origC);
   await quit();
   capInfo.bytes.fill(0);

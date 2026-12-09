@@ -19,8 +19,11 @@
 //   • sortie de quarantaine : copie abîmée sur le disque avant sa relecture → refusée, rien de perdu,
 //     reprise ensuite ; un dossier cité par la corbeille de la base commune est rendu ; « Rendre
 //     lisibles » (Réglages › Quarantaine chiffrée, mot de passe) sans déverrouiller d'espace ;
+//   • fichier modifié entre le premier tri et son verrou (MARGINALIA_E2E_FAULT=touch) : laissé en clair,
+//     intact, le dossier n'est pas noté en quarantaine ; mis en quarantaine au lancement suivant ;
 //   • profil sans clés des espaces mais avec une quarantaine : « clés introuvables », nouveau mot de
-//     passe refusé.
+//     passe refusé ; mot de passe ET clé de secours perdus : « Mettre de côté » (Réglages, case à cocher)
+//     déplace les dossiers, sans rien supprimer, dans un dossier daté nommé à l'écran, et vide la liste.
 // L'entretien d'après déverrouillage se fait en arrière-plan (spaces.status().busy).
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-orphans.mjs
 import { _electron as electron } from 'playwright-core';
@@ -292,6 +295,23 @@ try {
   ok(st5.unlocked.length === 0, 'aucun espace ouvert pour autant', st5.unlocked);
   await quit();
 
+  // ── 5 bis. Fichier modifié entre le premier tri et son verrou : laissé tel quel ──
+  // (Ce test échoue si l'on retire la seconde vérification de l'âge, sous le verrou.)
+  const o8 = plant('orph8', 'document.docx', MARK + ' huit');
+  await launch({ MARGINALIA_E2E_FAULT: `touch:${path.sep}orph8${path.sep}` });
+  ok((await unlockApi(seed.prive)).ok, 'déverrouillage (orph8 modifié pendant le balayage)');
+  ok(await idle(), 'entretien terminé');
+  ok(plainHas(o8.f) && !headIs(o8.f, qmark), 'fichier modifié entre-temps : pas scellé, laissé en clair');
+  ok(!fs.existsSync(QFILE) || !JSON.parse(fs.readFileSync(QFILE, 'utf8')).ids.includes('orph8'), 'le dossier n’est pas noté en quarantaine', fs.existsSync(QFILE) ? fs.readFileSync(QFILE, 'utf8') : '');
+  ok((await status()).quarantine === 0, 'aucune quarantaine annoncée');
+  await quit();
+  fs.utimesSync(o8.f, old, old);
+  await launch();
+  ok((await unlockApi(seed.prive)).ok, 'déverrouillage suivant, sans panne');
+  ok(await idle(), 'entretien terminé');
+  ok(headIs(o8.f, qmark) && recovers(o8), 'orph8 mis en quarantaine, contenu d’origine récupérable');
+  await quit();
+
   // ── 6. Profil sans clés des espaces, avec une quarantaine : nouveau mot de passe refusé ──
   const UD2 = path.join(home, 'donnees2');
   fs.mkdirSync(path.join(UD2, 'library', 'orph9'), { recursive: true });
@@ -302,6 +322,28 @@ try {
   ok(st6.keysLost === true && st6.quarantine === 1, 'quarantaine sans clés : présentée comme des clés introuvables', st6);
   const setup = await st(() => window.marginalia.spaces.setup('un tout nouveau mot de passe 77'));
   ok(setup.ok === false && /introuvables/.test(setup.error || ''), 'choisir un nouveau mot de passe : refusé (la quarantaine deviendrait illisible)', setup);
+  // Mot de passe et clé de secours perdus : sortie délibérée, confirmée, sans suppression.
+  const q9 = fs.readFileSync(path.join(UD2, 'library', 'orph9', 'document.docx'));
+  await st(() => window.__store.getState().navigate({ name: 'settings' }));
+  await page.waitForSelector('[data-testid="settings-quarantine-aside"]', { timeout: 15000 });
+  await page.click('[data-testid="settings-quarantine-aside"]');
+  await page.waitForSelector('[data-testid="settings-quarantine-aside-confirm"]');
+  ok(await page.isDisabled('[data-testid="settings-quarantine-aside-go"]'), 'mettre de côté : impossible sans cocher la case');
+  ok(fs.existsSync(path.join(UD2, 'library', 'orph9')), 'rien ne bouge avant la confirmation');
+  await page.check('[data-testid="settings-quarantine-aside-understood"]');
+  await page.click('[data-testid="settings-quarantine-aside-go"]');
+  const asideToast = await page
+    .waitForFunction(() => document.body.innerText.match(/déplacés dans : [^\n]*/), null, { timeout: 15000 })
+    .then((h) => h.jsonValue())
+    .catch(() => null);
+  ok(!!asideToast, 'la personne voit où les dossiers sont allés', asideToast && asideToast[0]);
+  const asideDirs = fs.readdirSync(UD2).filter((n) => n.startsWith('quarantaine-mise-de-cote-'));
+  ok(asideDirs.length === 1 && !!asideToast && asideToast[0].includes(asideDirs[0]), 'un dossier daté, celui que le message nomme', asideDirs);
+  const moved = asideDirs.length ? path.join(UD2, asideDirs[0], 'orph9', 'document.docx') : '';
+  ok(!!moved && fs.existsSync(moved) && fs.readFileSync(moved).equals(q9), 'le dossier y est, octet pour octet (rien de supprimé)');
+  ok(!fs.existsSync(path.join(UD2, 'library', 'orph9')) && !fs.existsSync(path.join(UD2, 'quarantaine.json')), 'bibliothèque et liste de quarantaine vidées');
+  const st7 = await status();
+  ok(st7.quarantine === 0 && !st7.keysLost, 'plus de quarantaine ni de « clés introuvables »', st7);
   await quit();
   sk.fill(0);
 } catch (e) {

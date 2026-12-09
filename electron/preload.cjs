@@ -241,6 +241,8 @@ api.spaces = {
   setTouchId: async (on, secret) => spaceOp('setTouchId', { on, secret: await depositText(secret) }),
   /** Dossiers en quarantaine cités : rendus lisibles (mot de passe si la clé n'est pas en mémoire). */
   recover: async (secret) => spaceOp('recover', { secret: await depositText(secret) }),
+  /** Mot de passe et clé de secours perdus : dossiers en quarantaine déplacés dans un dossier daté (jamais supprimés). */
+  setAsideQuarantine: () => spaceOp('setAsideQuarantine', { understood: true }),
   /** Verrouillage automatique demandé (veille, écran verrouillé, inactivité). */
   onAutoLock: (cb) => {
     const handler = (_e, why) => cb(String(why || ''));

@@ -30,6 +30,7 @@ import {
   BookPlus,
   MonitorPlay,
   Users,
+  Archive,
 } from 'lucide-react';
 import { host, type SecurityStatus } from '../../lib/platform';
 import { useStore } from '../../lib/store';
@@ -129,6 +130,9 @@ export function SettingsView() {
  */
 function SpaceQuarantine() {
   const n = useSpaceUi((s) => s.quarantine);
+  const [aside, setAside] = useState(false);
+  const [understood, setUnderstood] = useState(false);
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
     void refreshSpaceStatus();
   }, []);
@@ -142,12 +146,57 @@ function SpaceQuarantine() {
         <Row
           icon={<LockKeyhole size={17} />}
           title={n > 1 ? `${n} dossiers en quarantaine chiffrée` : 'Un dossier en quarantaine chiffrée'}
-          desc="Retrouvés en clair dans la bibliothèque sans être cités nulle part, ils ont été scellés par précaution avec la clé des espaces chiffrés, jamais supprimés. Ceux qu’une sauvegarde ou la corbeille restaurée cite peuvent être rendus lisibles avec le mot de passe des espaces chiffrés."
+          desc="Retrouvés en clair dans la bibliothèque sans être cités nulle part, ils ont été scellés par précaution avec la clé des espaces chiffrés, jamais supprimés. Ceux qu’une sauvegarde ou la corbeille restaurée cite peuvent être rendus lisibles avec le mot de passe des espaces chiffrés ou leur clé de secours."
         >
           <button className="btn btn-sm" onClick={() => openSpaceDialog({ t: 'password' })} data-testid="settings-quarantine-open">
             Rendre lisibles…
           </button>
         </Row>
+        {host.spaces?.setAsideQuarantine && (
+          <Row
+            icon={<Archive size={17} />}
+            title="Mot de passe et clé de secours perdus"
+            desc="Sans l’un ou l’autre, ces dossiers ne pourront plus jamais être relus. Vous pouvez les mettre de côté : ils sont déplacés (pas supprimés) dans un dossier daté des données de Marginalia, et la quarantaine est vidée."
+          >
+            {!aside ? (
+              <button className="btn btn-sm" onClick={() => setAside(true)} data-testid="settings-quarantine-aside">
+                Mettre de côté…
+              </button>
+            ) : (
+              <div className="sp-hint" data-testid="settings-quarantine-aside-confirm">
+                <label>
+                  <input type="checkbox" checked={understood} onChange={(e) => setUnderstood(e.target.checked)} data-testid="settings-quarantine-aside-understood" /> J’ai perdu le mot de passe des espaces chiffrés et
+                  leur clé de secours ; ces dossiers ne seront plus lisibles par Marginalia.
+                </label>
+                <div className="sp-actions">
+                  <button className="btn btn-sm" onClick={() => setAside(false)}>
+                    Annuler
+                  </button>
+                  <button
+                    className="btn btn-sm btn-danger"
+                    disabled={!understood || busy}
+                    data-testid="settings-quarantine-aside-go"
+                    onClick={() => {
+                      setBusy(true);
+                      void host
+                        .spaces!.setAsideQuarantine!()
+                        .then((r) => {
+                          const toast = useStore.getState().toast;
+                          if (r.ok) toast(r.dir ? `Dossiers en quarantaine déplacés dans : ${r.dir}` : 'Quarantaine déjà vide.', 'success');
+                          else toast(r.error + (r.dir ? ` (dossier : ${r.dir})` : ''), 'error');
+                          setAside(false);
+                          return refreshSpaceStatus();
+                        })
+                        .finally(() => setBusy(false));
+                    }}
+                  >
+                    Mettre de côté
+                  </button>
+                </div>
+              </div>
+            )}
+          </Row>
+        )}
       </ul>
     </section>
   );

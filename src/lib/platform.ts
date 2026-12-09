@@ -511,6 +511,7 @@ export interface SpacesApi {
   setTouchId(on: boolean, secret?: string): Promise<SpaceResult>;
   /** Dossiers en quarantaine cités par la base ou par un espace ouvert : rendus lisibles. */
   recover?(secret?: string): Promise<{ ok: true; recovered: number; left: number } | { ok: false; error: string; waitMs?: number }>;
+  setAsideQuarantine?(): Promise<{ ok: true; moved: number; dir: string | null } | { ok: false; error: string; dir?: string }>;
   /** Verrouillage automatique demandé par le processus principal (veille, écran verrouillé, inactivité). */
   onAutoLock?(cb: (why: string) => void): () => void;
 }

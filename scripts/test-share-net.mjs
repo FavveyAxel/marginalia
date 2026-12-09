@@ -180,47 +180,81 @@ const codes = [];
   quick.stop();
 }
 
-// ── 4. Code faux ; 5 essais faux → session fermée (coût scrypt réduit pour ce test seulement) ──
+// ── 4. Codes faux : débit borné (plus de fermeture) ; coût scrypt réduit pour ce test seulement ──
 {
   const LOW = { N: 1024, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+  const H = share.handshake;
   const ev = [];
-  const s4 = share.createShareSender({ emit: (e) => ev.push(e), scrypt: LOW });
+  // Par provenance : 3 preuves fausses d'affilée, puis une par seconde ici (une toutes les 10 s par défaut).
+  const s4 = share.createShareSender({ emit: (e) => ev.push(e), scrypt: LOW, rate: { perSource: { cap: 3, perSec: 1 } } });
   const r4 = share.createShareReceiver({ scrypt: LOW });
   const st = await s4.start({ bytes: crypto.randomBytes(1000), meta: { title: 't' } });
   codes.push(st.code);
   const manualAddress = `127.0.0.1:${st.port}`;
-  const A = share.code.CODE_ALPHABET;
-  const wrong = st.code.slice(0, 11) + A[(A.indexOf(st.code[11]) + 1) % A.length];
-  const w = await errOf(r4.findShare(wrong, { manualAddress }));
-  ok(w && w.code === 'bad-code' && /^Code incorrect/.test(w.message), 'code faux refusé', w && w.message);
-  ok(!ev.some((e) => e.type === 'request' || e.type === 'progress' || e.type === 'done'), 'code faux : aucune demande chez l’émetteur, aucun octet du paquet envoyé', ev.map((e) => e.type));
-  // Codes faux dont l'indice de 4 bits correspond : la preuve est présentée et comptée. On les choisit
-  // d'avance (indice calculé hors ligne, comme le ferait un attaquant) : un code faux dont l'indice ne
-  // correspond pas laisse un défi en attente (15 s de garde) et, au-delà de 8 depuis la même adresse,
-  // l'ouverture répond « busy » (bornes de test-net-dos.mjs).
-  const H = share.handshake;
+  // Codes faux choisis d'avance (indice calculé hors ligne, comme le ferait un attaquant) : l'un dont
+  // l'indice diffère (refusé sans preuve), les autres dont l'indice correspond (la preuve part, vérifiée).
   const hello = await fetch(`http://127.0.0.1:${st.port}/mg-share/v2/hello`).then((r) => r.json());
   const hid = Buffer.from(hello.id, 'base64url');
   const hsalt = Buffer.from(hello.salt, 'base64url');
-  const want = H.hintOf(await H.codeKeys(st.code, hsalt, LOW), hid, H.canonicalN(hid));
-  const guesses = [];
-  while (guesses.length < 6) {
+  const hintFor = async (c) => H.hintOf(await H.codeKeys(c, hsalt, LOW), hid, H.canonicalN(hid));
+  const want = await hintFor(st.code);
+  let other = null;
+  const same = [];
+  while (!other || same.length < 4) {
     const g = share.code.newCode();
-    if (g !== st.code && H.hintOf(await H.codeKeys(g, hsalt, LOW), hid, H.canonicalN(hid)) === want) guesses.push(g);
+    if (g === st.code) continue;
+    if ((await hintFor(g)) === want) same.length < 4 && same.push(g);
+    else other = other || g;
   }
+  const w = await errOf(r4.findShare(other, { manualAddress }));
+  ok(w && w.code === 'bad-code' && /^Code incorrect/.test(w.message) && !ev.some((e) => e.type === 'attempt'), 'code faux (indice différent) : refusé sans présenter de preuve', w && w.message);
+  ok(!ev.some((e) => e.type === 'request' || e.type === 'progress' || e.type === 'done'), 'code faux : aucune demande chez l’émetteur, aucun octet du paquet envoyé', ev.map((e) => e.type));
   const seen = [];
-  for (const guess of guesses) {
-    if (seen.includes('tries')) break;
-    const e = await errOf(r4.findShare(guess, { manualAddress }));
-    if (e && e.remaining !== undefined) seen.push(`reste ${e.remaining}`);
-    if (e && e.code === 'tries') seen.push('tries');
+  for (const g of same) {
+    const e = await errOf(r4.findShare(g, { manualAddress }));
     if (!e) throw new Error('un code faux a été accepté');
+    seen.push(e.code);
   }
-  ok(seen.join() === 'reste 4,reste 3,reste 2,reste 1,tries', '5 preuves fausses comptées puis session fermée', seen);
-  ok(ev.filter((e) => e.type === 'attempt').length === 5 && ev.some((e) => e.type === 'stopped' && e.reason === 'tries'), 'émetteur : 5 essais signalés, arrêt « tries »');
+  ok(seen.join() === 'bad-code,bad-code,bad-code,wait', '3 preuves fausses d’affilée, la 4e attend (débit par provenance)', seen);
+  ok(ev.filter((e) => e.type === 'attempt').length === 3, 'émetteur : 3 essais vérifiés, le 4e n’a pas été vérifié');
+  const tooFast = await errOf(r4.findShare(st.code, { manualAddress }));
+  ok(tooFast && tooFast.code === 'wait' && tooFast.retryIn >= 1 && /patientez \d+ s/.test(tooFast.message), 'même le bon code attend son tour (rien n’est vérifié avant)', tooFast && tooFast.message);
+  ok(s4.isOpen() && !ev.some((e) => e.type === 'stopped'), 'l’envoi reste ouvert : plus de fermeture après des codes faux');
+  await wait(1100);
   const right = await errOf(r4.findShare(st.code, { manualAddress }));
-  ok(right && right.code === 'tries' && right.message.startsWith('Trop d’essais'), 'même le bon code : « Trop d’essais »', right && right.message);
+  ok(right === null && ev.some((e) => e.type === 'request'), 'après l’attente : le bon code passe (demande chez l’émetteur)', right && right.message);
   s4.stop();
+  // Au total, toutes provenances confondues (seau global : ici 5, puis 0,5 par seconde).
+  const evg = [];
+  const sg = share.createShareSender({ emit: (e) => evg.push(e), scrypt: LOW, rate: { global: { cap: 5, perSec: 0.5 } } });
+  const sgi = await sg.start({ bytes: crypto.randomBytes(100), meta: { title: 't' } });
+  codes.push(sgi.code);
+  const post = (p, body, src) =>
+    new Promise((res) => {
+      const b = Buffer.from(JSON.stringify(body));
+      const q = http.request({ host: '127.0.0.1', port: sgi.port, path: '/mg-share/v2/' + p, method: 'POST', localAddress: src, agent: false, headers: { 'content-type': 'application/json', 'content-length': b.length } }, (x) => {
+        let d = '';
+        x.on('data', (c) => (d += c));
+        x.on('end', () => res({ status: x.statusCode, json: JSON.parse(d || '{}') }));
+      });
+      q.end(b);
+    });
+  const gh = await fetch(`http://127.0.0.1:${sgi.port}/mg-share/v2/hello`).then((r) => r.json());
+  const gn = H.b64(H.canonicalN(Buffer.from(gh.id, 'base64url')));
+  const st6 = [];
+  for (let i = 0; i < 6; i++) {
+    const src = `127.0.6.${i + 1}`;
+    const o6 = (await post('open', { id: gh.id, n: gn }, src)).json;
+    st6.push(await post('prove', { hs: o6.hs, eph: H.b64(H.x25519().pub), proof: H.b64(crypto.randomBytes(32)), dev: 'x' }, src));
+  }
+  ok(st6.slice(0, 5).every((r) => r.status === 403) && st6[5].status === 429 && st6[5].json.error === 'wait' && st6[5].json.scope === 'all', '5 preuves fausses de 5 adresses, la 6e (autre adresse) attend : seau global', st6.map((r) => r.status));
+  ok(evg.filter((e) => e.type === 'attempt').length === 5 && sg.isOpen(), 'seau global : la 6e preuve n’est pas vérifiée, l’envoi reste ouvert');
+  sg.stop();
+  // Borne annoncée avec les valeurs par défaut.
+  const R = H.PROOF_RATE;
+  const perDay = R.global.cap + R.global.perSec * 86400;
+  const bits = Math.log2(perDay) - (12 * Math.log2(31) - 4);
+  ok(R.perSource.cap === 3 && R.perSource.perSec === 0.1 && R.global.cap === 50 && R.global.perSec === 5 && bits < -36.5, `borne par défaut : ≤ ${perDay} preuves vérifiées par jour, réussite ≤ 2^${bits.toFixed(1)} par jour`, R);
 }
 
 // ── 5. Code expiré (validité raccourcie), trouvé par diffusion ──

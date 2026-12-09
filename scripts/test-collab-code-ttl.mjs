@@ -3,8 +3,8 @@
 //  - le code expire (10 minutes ; ici raccourci par o.codeTtlMs) et il est remplacé automatiquement ;
 //    l'ancien ne sert plus ; l'échéance est donnée à l'interface (info().codeExpiresAt, événement « code ») ;
 //  - les présents restent connectés et reviennent après une coupure sans code (jeton de reconnexion) ;
-//  - les essais faux comptent pour toute la suite des codes remplacés automatiquement (seul « Nouveau code »
-//    les remet à zéro) ; un code fermé après trop d'essais n'est pas rouvert tout seul ;
+//  - le débit des essais faux (plus de fermeture du code) se garde d'un code remplacé automatiquement à
+//    l'autre (seul « Nouveau code » le remet à zéro) ; des essais faux n'arrêtent pas le remplacement ;
 //  - retirer quelqu'un remplace le code ; sa nouvelle demande est signalée même avec un autre nom
 //    d'appareil (même adresse IP) ;
 //  - une demande déjà prouvée survit au remplacement ;
@@ -117,26 +117,28 @@ marc.g.cut(200);
 ok(await until(() => marc.ev.some((e) => e.type === 'hello' && e.resumed), 15000), 'coupure après le remplacement : Marc revient sans code (jeton)');
 ok(ev.filter((e) => e.type === 'request').length === nReq, 'aucune nouvelle demande à l’hôte');
 
-// ── 2. Les essais faux se gardent d'un code remplacé automatiquement à l'autre ──
+// ── 2. Le débit des essais faux se garde d'un code remplacé automatiquement à l'autre ──
+// Hôte à part (ports 6114, 6115) : 2 preuves fausses par provenance, presque sans recharge.
 let c = host.info().code;
-const w1 = await wrongProof(call);
-const w2 = await wrongProof(call);
-ok(w1.json.remaining === 4 && w2.json.remaining === 3, 'deux preuves fausses : 3 essais restants', [w1.json, w2.json]);
-c = await nextCode(c);
-const w3 = await wrongProof(call);
-ok(w3.json.remaining === 2, 'après remplacement automatique : les essais faux comptent toujours', w3.json);
-await host.newCode();
-c = host.info().code;
-const w4 = await wrongProof(call);
-ok(w4.json.remaining === 4, '« Nouveau code » (l’hôte) : essais remis à zéro', w4.json);
-// Code fermé après trop d'essais : pas rouvert tout seul.
-for (let i = 0; i < 4; i++) await wrongProof(call);
-ok(host.info().codeState === 'tries' && host.info().code === null && host.info().codeExpiresAt === null, 'trop d’essais : code fermé, sans échéance', host.info().codeState);
-const nCode = ev.filter((e) => e.type === 'code').length;
-await wait(TTL * 2);
-ok(host.info().codeState === 'tries' && ev.filter((e) => e.type === 'code').length === nCode, 'code fermé : pas rouvert par l’échéance');
-await host.newCode();
-ok(host.info().codeState === 'open' && host.info().code, '« Nouveau code » rouvre');
+{
+  const tev = [];
+  const th = C.createCollabHost({ emit: (e) => tev.push(e), port: 6114, udpPort: 6115, scrypt: COST, codeTtlMs: TTL, awayMs: 30000, rate: { perSource: { cap: 2, perSec: 1 / 3600 } } });
+  const tst = await th.start({ meta: { title: 'Débit' }, profile: { name: 'Hôte' } });
+  const tcall = mkcall(tst.port);
+  const w1 = await wrongProof(tcall);
+  const w2 = await wrongProof(tcall);
+  const w3 = await wrongProof(tcall);
+  ok(w1.status === 403 && w2.status === 403 && w3.status === 429 && w3.json.error === 'wait' && w3.json.scope === 'source', 'deux preuves fausses vérifiées, la 3e attend (débit par provenance)', [w1.status, w2.status, w3.json]);
+  const prev = th.info().code;
+  ok(await until(() => th.info().code && th.info().code !== prev, TTL * 4), 'des preuves fausses n’empêchent pas le remplacement automatique (code toujours ouvert)', th.info().codeState);
+  const w4 = await wrongProof(tcall);
+  ok(w4.status === 429 && w4.json.error === 'wait', 'après remplacement automatique : le débit des essais faux continue', w4.json);
+  await th.newCode();
+  const w5 = await wrongProof(tcall);
+  ok(w5.status === 403 && th.info().codeState === 'open', '« Nouveau code » (l’hôte) : débit remis à zéro', w5.json);
+  ok(!tev.some((e) => e.type === 'code-closed') && tev.filter((e) => e.type === 'attempt').length === 3, 'jamais de fermeture du code ; 3 preuves vérifiées en tout', tev.filter((e) => e.type === 'attempt').length);
+  th.stop();
+}
 
 // ── 3. Retirer quelqu'un remplace le code ; sa nouvelle demande est signalée (même adresse IP) ──
 if (!LAN2) ok(true, 'pas d’autre adresse que la boucle locale : étape « même adresse IP » sautée');

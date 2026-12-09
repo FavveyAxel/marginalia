@@ -174,9 +174,17 @@ for (const c of await sameHintCodes(host.info().port, codes[0], 5)) {
   const e = await errOf(wrongs.g.find(c, { manualAddress: `127.0.0.1:${host.info().port}` }));
   if (e && (e.code === 'bad-code' || e.code === 'tries')) tries++;
 }
-ok(host.info().codeState === 'tries' && hostEv.some((e) => e.type === 'code-closed'), '5 preuves fausses : le code est fermé (la session continue)', { tries, attempts: hostEv.filter((e) => e.type === 'attempt').length });
-const etries = await errOf(mkGuest('X').g.find(codes[0], { manualAddress: `127.0.0.1:${host.info().port}` }));
-ok(etries && etries.code === 'tries', 'même le bon code est refusé ensuite (« Trop d’essais »)', etries && etries.message);
+ok(tries === 5 && host.info().codeState === 'open' && !hostEv.some((e) => e.type === 'code-closed') && hostEv.filter((e) => e.type === 'attempt').length >= 5, '5 preuves fausses : vérifiées et comptées, le code reste ouvert (débit borné, plus de fermeture par n’importe qui)', { tries, attempts: hostEv.filter((e) => e.type === 'attempt').length });
+const nReq = hostEv.filter((e) => e.type === 'request').length;
+const gx = mkGuest('X');
+const fx = await gx.g.find(codes[0], { manualAddress: `127.0.0.1:${host.info().port}`, profile: { name: 'X', color: '#1d4ed8' } }).then((r) => r, (e) => e);
+const px = fx && fx.ticket ? gx.g.join(fx.ticket).then((r) => r, (e) => e) : null;
+await until(() => hostEv.filter((e) => e.type === 'request').length > nReq);
+const reqX = hostEv.filter((e) => e.type === 'request').at(-1);
+ok(fx && fx.ticket && reqX && reqX.name === 'X', 'le bon code passe toujours après des preuves fausses (demande chez l’hôte)', fx && fx.message);
+if (reqX) host.reject(reqX.reqId);
+await px;
+gx.g.leave();
 ok(host.info().members.length === 5, 'les présents restent');
 const nc = await host.newCode();
 codes.push(nc.code);

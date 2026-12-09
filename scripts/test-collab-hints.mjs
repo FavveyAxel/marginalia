@@ -3,8 +3,9 @@
 //  - le « n » canonique donne toujours le même indice (4 bits en tout sur un code de ≈ 59,4 bits) et ne
 //    compte pas comme un essai ; tout autre « n » est refusé dès le premier, sans indice, sans fermer le
 //    code ni l'envoi, sans toucher au compte des essais ;
-//  - un code fermé ne donne plus que l'indice canonique ;
-//  - une inondation de /open n'évince pas le défi d'un autre invité ;
+//  - des preuves fausses ne ferment plus le code (débit borné : test-net-dos.mjs) ; l'indice reste le même ;
+//  - défis sans état : une inondation de /open n'invalide pas le défi d'un autre invité ; un défi falsifié,
+//    expiré ou déjà servi est refusé ;
 //  - ancien protocole (v1, code à 6 chiffres) : un invité 3.62 ou d'avant la 3.57 (versions tirées de
 //    l'historique git) ne se connecte JAMAIS à un hôte v2, et l'hôte est prévenu (« old-peer ») ; un
 //    nouvel invité face à un ancien hôte reçoit le message « mettez à jour Marginalia des deux côtés » ;
@@ -87,18 +88,25 @@ ok(rand.every((r) => r.status === 400 && r.json.hint === undefined && r.json.hs 
 ok(host.info().codeState === 'open' && !ev.some((e) => e.type === 'code-closed' || e.type === 'attempt'), 'collab : des « n » au hasard ne ferment pas le code et ne comptent pas', host.info().codeState);
 const o1 = (await call('POST', 'open', { id: hello.id, n: canon }, '127.0.0.20')).json;
 const p1 = await call('POST', 'prove', badProof(o1.hs), '127.0.0.20');
-ok(p1.status === 403 && p1.json.remaining === 4, 'collab : une preuve fausse → il reste 4 essais (les « n » au hasard n’ont rien coûté)', p1.json);
-for (let i = 0; i < 4; i++) {
+ok(p1.status === 403 && p1.json.error === 'bad-code' && ev.filter((e) => e.type === 'attempt').length === 1, 'collab : une preuve fausse → un seul essai compté (les « n » au hasard n’ont rien coûté)', p1.json);
+// Rejeu du même défi : refusé sans vérification (un défi ne sert qu'à une preuve vérifiée).
+const p1b = await call('POST', 'prove', badProof(o1.hs), '127.0.0.20');
+ok(p1b.status === 400 && ev.filter((e) => e.type === 'attempt').length === 1, 'collab : défi rejoué → refusé (400), aucun essai de plus', p1b.json);
+// Défi falsifié (étiquette modifiée) ou d'un autre code : refusé sans vérification.
+const forged = o1.hs.slice(0, -4) + (o1.hs.endsWith('AAAA') ? 'BBBB' : 'AAAA');
+const p1c = await call('POST', 'prove', badProof(forged), '127.0.0.20');
+ok(p1c.status === 400 && ev.filter((e) => e.type === 'attempt').length === 1, 'collab : défi falsifié → refusé (400), aucun essai', p1c.json);
+for (let i = 0; i < 9; i++) {
   const o = (await call('POST', 'open', { id: hello.id, n: canon }, `127.0.0.${21 + i}`)).json;
   await call('POST', 'prove', badProof(o.hs), `127.0.0.${21 + i}`);
 }
-ok(host.info().codeState === 'tries', 'collab : 5 preuves fausses → code fermé', host.info().codeState);
+ok(host.info().codeState === 'open' && !ev.some((e) => e.type === 'code-closed') && ev.filter((e) => e.type === 'attempt').length === 10, 'collab : 10 preuves fausses → toutes comptées, code toujours ouvert (plus de fermeture par n’importe qui)', host.info().codeState);
 const c1 = await call('POST', 'open', { id: hello.id, n: canon }, '127.0.0.30');
 const c2 = await call('POST', 'open', { id: hello.id, n: randN() }, '127.0.0.30');
-ok(c1.status === 200 && c1.json.state === 'tries' && c1.json.hint === canonHints.values().next().value && !c1.json.hs, 'collab : code fermé → état « tries » et indice canonique seulement', c1.json);
-ok(c2.status === 400 && c2.json.hint === undefined, 'collab : code fermé → aucun indice pour un autre « n »', c2.json);
+ok(c1.status === 200 && c1.json.state === 'open' && c1.json.hint === canonHints.values().next().value && typeof c1.json.hs === 'string', 'collab : après des preuves fausses, toujours le même indice canonique', c1.json.hint);
+ok(c2.status === 400 && c2.json.hint === undefined, 'collab : après des preuves fausses, aucun indice pour un autre « n »', c2.json);
 
-// ── 3. Inondation de /open : le défi d'un invité n'est pas évincé ──
+// ── 3. Inondation de /open : le défi d'un invité reste bon (aucune table à remplir) ──
 await host.newCode();
 const h3 = (await call('GET', 'hello')).json;
 const can3 = H.b64(H.canonicalN(Buffer.from(h3.id, 'base64url')));
@@ -161,7 +169,7 @@ host.stop();
   const sv = (await scall('POST', 'open', { id: sh.id, n: scan }, '127.0.0.1')).json;
   for (let i = 0; i < 200; i++) await scall('POST', 'open', { id: sh.id, n: scan }, `127.0.2.${(i % 50) + 1}`);
   const spv = await scall('POST', 'prove', badProof(sv.hs), '127.0.0.1');
-  ok(spv.status === 403 && spv.json.remaining === 4, 'partage : défi gardé après 200 /open d’autres provenances ; seule la preuve fausse compte', spv.json);
+  ok(spv.status === 403 && spv.json.error === 'bad-code' && sev.filter((e) => e.type === 'attempt').length === 1, 'partage : défi toujours bon après 200 /open d’autres provenances ; seule la preuve fausse compte', spv.json);
   snd.stop();
   // Anciens destinataires (3.62, d'avant la 3.57) : jamais de réception, l'émetteur est prévenu ;
   // nouveau destinataire face à un ancien émetteur : message clair.

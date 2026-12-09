@@ -52,12 +52,12 @@ ok(rebind.status === 403 || rebind.status === 421, 'Host nom de domaine : refus�
 const id = hello.json.id;
 const nc = canonicalN(Buffer.from(id, 'base64url')).toString('base64url');
 const hints = new Set();
-// Une provenance garde au plus HS_PER_SOURCE défis récents (voir test-share-dos.mjs) : on en ouvre un de moins.
-for (let i = 0; i < share.handshake.HS_PER_SOURCE - 1; i++) {
+// Défis sans état : une même provenance peut en ouvrir autant qu'elle veut, l'indice ne change jamais.
+for (let i = 0; i < 40; i++) {
   const r = await req(st.port, 'POST', 'open', { id, n: nc });
   hints.add(r.json && r.json.hint);
 }
-ok(hints.size === 1, '« n » canonique : toujours le même indice (4 bits en tout)', [...hints]);
+ok(hints.size === 1 && !hints.has(undefined), '« n » canonique : 40 ouvertures d’une même adresse, toujours le même indice (4 bits en tout)', [...hints]);
 const free = [];
 for (let i = 1; i <= 6; i++) {
   const r = await req(st.port, 'POST', 'open', { id, n: crypto.randomBytes(16).toString('base64url') });
@@ -74,6 +74,9 @@ const oldHello = await req(st.port, 'GET', 'hello', null, null, 1);
 const oldOpen = await req(st.port, 'POST', 'open', { id, n: nc }, null, 1);
 const oldProve = await req(st.port, 'POST', 'prove', { hs: 'x', eph: 'x', proof: 'x', dev: 'x' }, null, 1);
 ok([oldHello, oldOpen, oldProve].every((r) => r.status === 426 && r.json && r.json.error === 'upgrade' && r.json.hint === undefined && r.json.salt === undefined), 'routes v1 (hello, open, prove) : 426 « upgrade », ni sel, ni indice', [oldHello.status, oldOpen.status, oldProve.status]);
+for (let i = 0; i < 20; i++) await req(st.port, 'GET', 'hello', null, null, 1);
+ok(events.slice(before).filter((e) => e.type === 'old-peer').length === 1, '23 coups v1 en rafale : émetteur prévenu une seule fois (au plus une fois par minute)', events.slice(before).filter((e) => e.type === 'old-peer').length);
+ok(events.filter((e) => e.type === 'old-peer').every((e) => Object.keys(e).every((k) => ['type', 'address', 'at'].includes(k)) && /^[\d.:a-f]+$/.test(e.address)) && !/https?:|www\./.test(share.MSG.oldPeer), 'signalement : adresse de la socket seulement, aucun texte de l’autre côté, message sans lien', events.filter((e) => e.type === 'old-peer'));
 ok(events.slice(before).filter((e) => e.type === 'old-peer').length === 1, 'émetteur prévenu une fois : un ancien Marginalia a frappé (« mettez à jour des deux côtés »)', events.slice(before).map((e) => e.type));
 ok(/mettez à jour Marginalia des deux côtés/.test(share.MSG.oldPeer) && /Mettez à jour Marginalia des deux côtés/.test(share.MSG.oldCode), 'messages en français : mise à jour des deux côtés', share.MSG.oldPeer);
 sender.stop && sender.stop();

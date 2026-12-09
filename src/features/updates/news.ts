@@ -21,6 +21,26 @@ export interface NewsEntry {
 
 export const NEWS: NewsEntry[] = [
   {
+    version: '3.63',
+    items: [
+      {
+        icon: 'update',
+        title: 'Partage : mettez à jour des deux côtés',
+        text: 'Le code à saisir compte maintenant 12 caractères (XXXX-XXXX-XXXX) et un appareil du même réseau ne peut plus bloquer un partage. Cette version ne peut ni envoyer ni recevoir de copie, ni travailler à plusieurs avec une version plus ancienne : les deux personnes doivent être à jour.',
+      },
+      {
+        icon: 'lock',
+        title: 'Espaces chiffrés renforcés',
+        text: 'Un document chiffré ne quitte son espace que par un geste de votre part sur ce document. Une carte qui recopie son texte est chiffrée avec lui, et un avertissement s’affiche au déverrouillage si les fichiers sur le disque contiennent quelque chose que l’espace ne confirme pas.',
+      },
+      {
+        icon: 'sparkles',
+        title: 'Plus légère',
+        text: 'Importer beaucoup de livres avec couverture consomme moins de mémoire, le correcteur orthographique est libéré après votre passage dans l’éditeur, et la position de lecture est enregistrée moins souvent sur le disque.',
+      },
+    ],
+  },
+  {
     version: '3.62',
     items: [
       {

@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const require = createRequire(import.meta.url);
 const K = require(path.join(ROOT, 'electron/spaces.cjs'));
-const { spaceScope, splitDb, mergeCapsule, withoutCapsule, parseCapsule, capsuleHeld, capsuleHeldKeys, foreignEntries } = await import(path.join(ROOT, 'src/lib/spaces.ts'));
+const { spaceScope, splitDb, mergeCapsule, withoutCapsule, parseCapsule, capsuleHeld, capsuleHeldKeys, foreignEntries, lateEntries, strayEntries, copiesText } = await import(path.join(ROOT, 'src/lib/spaces.ts'));
 const X = await import(path.join(ROOT, 'src/lib/spaceExits.ts'));
 const ok = (c, m, extra = '') => {
   console.log((c ? 'OK   ' : 'ÉCHEC ') + m + (extra !== '' ? ' — ' + (typeof extra === 'string' ? extra : JSON.stringify(extra)) : ''));
@@ -141,7 +141,7 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
   ok(JSON.stringify(capP.shared) === '["dR"]', 'sans mémoire d’espace : « shared » d’après les rangements', capP.shared);
   const heldK = capsuleHeldKeys(capP);
   ok(heldK.has('draft:dA') && heldK.has('book:bB') && heldK.has('map:bB') && heldK.has('study:sB') && !heldK.has('study:bB'), 'éléments tenus, par nature (« draft:dA », « book:bB »…)', [...heldK]);
-  const ex = (shares = [], removals = [], entries = [], released = []) => () => ({ shares: new Set(shares), removals: new Map(removals), entries: new Set(entries), released: new Set(released) });
+  const ex = (shares = [], removals = [], entries = [], released = []) => () => ({ shares: new Map(shares), removals: new Map(removals), entries: new Set(entries), released: new Set(released) });
   const none = ex();
   const mem = (exits = none, extra = {}) => ({ ids: new Set(), entries: new Set(), sticky: { held: heldK, shared: new Set(['dR']), exits, ranged: new Set(capP.wsItems.map((i) => i.id)), alsoIn: {}, open: new Set([P]), ...extra } });
   const inCap = (c, id) => capsuleHeld(c).has(id);
@@ -178,14 +178,14 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
     db2.studies.push({ id: 'sF', bookId: 'bB', title: 'x' });
     w('g1', 'map', 'mF')(db2);
     w('g2', 'study', 'sF')(db2);
-    const c2 = spaceScope(db2, P, mem(ex(['map:mF', 'study:sF'])));
+    const c2 = spaceScope(db2, P, mem(ex([['g1', 'map:mF'], ['g2', 'study:sF']])));
     ok(['bB', 'hB', 'kB'].every((x) => inCap(c2, x)), 'carte ou fiche commune qui cite le livre, rangée par la personne : le livre, ses extraits et notes restent dans P');
   }
   // Gestes de sortie sur l'élément lui-même.
   {
     const db2 = structuredClone(clean);
     w('s1', 'book', 'bB')(db2);
-    const c2 = spaceScope(db2, P, mem(ex(['book:bB'])));
+    const c2 = spaceScope(db2, P, mem(ex([['s1', 'book:bB']])));
     ok(!['bB', 'hB', 'sB', 'aB', 'kB'].some((x) => inCap(c2, x)) && !Object.keys(c2.maps).includes('bB'), 'livre rangé par la personne dans un espace ordinaire : il sort avec ses extraits, fiches, reconstructions, carte, cartes de révision', capsuleHeld(c2));
     ok(c2.shared.includes('bB') && !c2.stuck.includes('bB'), 'partage noté dans « shared », rien à signaler', c2.shared);
     ok(inCap(c2, 'dA') && inCap(c2, 'pP'), 'le reste de P y reste');
@@ -196,7 +196,7 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
     const c4 = spaceScope(db3, P, mem());
     ok(inCap(c4, 'dA') && c4.stuck.includes('dA'), 'rangement de P disparu sans geste (base modifiée, corbeille) : l’écrit reste dans P');
     // Un geste nommant un élément commun n'emporte rien de tenu.
-    const c5 = spaceScope(clean, P, mem(ex(['draft:dR', 'book:bX'])));
+    const c5 = spaceScope(clean, P, mem(ex([['x1', 'draft:dR'], ['x2', 'book:bX']])));
     ok(held.size === [...held].filter((x) => inCap(c5, x)).length, 'geste sur des éléments communs : rien de P ne sort');
   }
   // Épingle : retiré de P alors que Q (verrouillé, ou capsule illisible) le cite : reste dans P.
@@ -244,7 +244,7 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
     db2.studies.push({ id: 'bB', bookId: 'nobook', title: 'Fiche à classer' }, { id: 'dA', bookId: 'nobook', title: 'Fiche à ranger' });
     w('c1', 'study', 'bB')(db2);
     w('c2', 'study', 'dA')(db2);
-    const c2 = spaceScope(db2, P, mem(ex(['study:bB', 'study:dA'])));
+    const c2 = spaceScope(db2, P, mem(ex([['c1', 'study:bB'], ['c2', 'study:dA']])));
     ok(['bB', 'hB', 'kB', 'dA'].every((x) => inCap(c2, x)) && !c2.shared.includes('bB') && !c2.shared.includes('dA'), 'fiche forgée portant l’identifiant d’un livre ou d’un écrit tenu, rangée par la personne : rien ne sort, rien n’est noté partagé');
     // A4 / H2 : retrait de l'entrée « carte » d'un livre tenu (rangement authentifié ou forgé).
     const db3 = structuredClone(clean);
@@ -277,7 +277,7 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
     db5.wsItems.push({ id: 'pi9', workspaceId: P, kind: 'draft', refId: 'dA', groupId: null, order: 0 });
     ok(inCap(spaceScope(db5, P, mem(ex([], [['pi1', 'draft:dA']], ['pi9']))), 'dA'), 'retiré puis rangé de nouveau dans P (autre rangement) : reste');
     // Partage puis « Annuler » (ou retiré de l'espace ordinaire) : le partage ne vaut plus.
-    ok(['bB', 'hB'].every((x) => inCap(spaceScope(clean, P, mem(ex(['book:bB']))), x)), 'livre partagé puis retiré de l’espace ordinaire : revient dans P');
+    ok(['bB', 'hB'].every((x) => inCap(spaceScope(clean, P, mem(ex([['s1', 'book:bB']]))), x)), 'livre partagé puis retiré de l’espace ordinaire : revient dans P');
     // Livre retiré de P (son rangement) : il sort avec ce qui lui appartient.
     const db6 = structuredClone(clean);
     db6.wsItems = db6.wsItems.filter((i) => i.id !== 'pi2');
@@ -297,16 +297,82 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
     w('m3', 'map', 'mH')(db3);
     const c3 = spaceScope(db3, P, mem());
     ok(c3.absorbed.includes('mH'), 'carte qui recopie le nom d’un concept et le titre d’un écrit tenus : absorbée');
-    const created = spaceScope(db3, P, mem(ex(['map:mH'])));
+    const created = spaceScope(db3, P, mem(ex([['m3', 'map:mH']])));
     ok(created.absorbed.includes('mH') && Object.keys(created.maps).includes('mH'), 'carte créée dans un espace ordinaire (rangement antérieur à l’absorption) : absorbée quand même');
     db3.concepts = db3.concepts.filter((c) => c.id !== 'cX');
     db3.drafts = db3.drafts.filter((d) => d.id !== 'dA');
     const after = spaceScope(db3, P, mem(none, { absorbed: new Set(c3.absorbed) }));
     ok(after.absorbed.includes('mH') && Object.keys(after.maps).includes('mH'), 'concept et écrit supprimés depuis : la carte (texte recopié) reste absorbée');
-    const early = spaceScope(db3, P, mem(ex(['map:mH']), { absorbed: new Set(c3.absorbed) }));
+    const early = spaceScope(db3, P, mem(ex([['m3', 'map:mH']]), { absorbed: new Set(c3.absorbed) }));
     ok(early.absorbed.includes('mH'), 'carte absorbée, rangement ordinaire antérieur à l’absorption : reste absorbée');
-    const shared = spaceScope(db3, P, mem(ex(['map:mH'], [], [], ['mH']), { absorbed: new Set(c3.absorbed) }));
+    const shared = spaceScope(db3, P, mem(ex([['m3', 'map:mH']], [], [], ['mH']), { absorbed: new Set(c3.absorbed) }));
     ok(!shared.absorbed.includes('mH') && !Object.keys(shared.maps).includes('mH'), 'carte absorbée rangée par la personne dans un espace ordinaire : redevient commune');
+  }
+  // Revue 8 : partage lié au rangement créé par le geste (B1, B2) ; rangement ordinaire d'un élément tenu
+  // sans partage authentifié : écarté ; rangement tardif (version précédente) d'un élément commun : repris ;
+  // texte recopié normalisé (C1) ; titre et zones d'une carte de comparaison, planche d'extraits (C2) ;
+  // correspondance substantielle seulement (L1').
+  {
+    // B2 : rangement ordinaire forgé du livre tenu, déplacé par la personne (aucun partage noté).
+    const db2 = structuredClone(clean);
+    db2.workspaces.push({ id: 'wsO2', name: 'Ordinaire2' });
+    db2.wsItems.push({ id: 'fb', workspaceId: 'wsO2', kind: 'book', refId: 'bB', groupId: null, order: 0 });
+    ok(['bB', 'hB', 'kB'].every((x) => inCap(spaceScope(db2, P, mem()), x)), 'rangement ordinaire forgé d’un livre tenu, déplacé d’un espace ordinaire à l’autre (aucun partage) : le livre reste dans P');
+    const strays = strayEntries(db2, capP);
+    ok(strays.length === 1 && strays[0].id === 'fb', 'rangement ordinaire d’un élément tenu sans partage authentifié : écarté', strays.map((i) => i.id));
+    const m2 = mergeCapsule(withoutCapsule(db2, capP), capP);
+    ok(!m2.wsItems.some((i) => i.id === 'fb') && m2.wsItems.some((i) => i.id === 'oi1'), 'écarté au déverrouillage ; celui d’un partage authentifié (dR, « shared ») reste');
+    // B1 : rangement forgé de dA dans O2 ; la personne range dA dans O (u1), puis « Annuler ».
+    const db3 = structuredClone(clean);
+    db3.workspaces.push({ id: 'wsO2', name: 'Ordinaire2' });
+    db3.wsItems.push({ id: 'pl', workspaceId: 'wsO2', kind: 'draft', refId: 'dA', groupId: null, order: 0 });
+    w('u1', 'draft', 'dA')(db3);
+    ok(!inCap(spaceScope(db3, P, mem(ex([['u1', 'draft:dA']]))), 'dA'), 'écrit rangé par la personne dans O (son rangement existe) : il sort');
+    ok(inCap(spaceScope(db3, P, mem()), 'dA'), 'rangements forgé et ordinaire sans geste : dA reste');
+    db3.wsItems = db3.wsItems.filter((i) => i.id !== 'u1');
+    ok(inCap(spaceScope(db3, P, mem(ex([['u1', 'draft:dA']]))), 'dA'), 'partage annulé (son rangement a disparu), rangement forgé du même écrit ailleurs : dA revient dans P');
+    // Partage épinglé : noté dans « shareItems », vaut encore à l'ouverture suivante, épingle levée.
+    const db4 = structuredClone(clean);
+    w('u2', 'draft', 'dA')(db4);
+    const pinnedCap = spaceScope(db4, P, mem(ex([['u2', 'draft:dA']]), { alsoIn: { dA: ['wsQ'] } }));
+    ok(inCap(pinnedCap, 'dA') && (pinnedCap.shareItems ?? []).includes('u2'), 'partage épinglé (Q verrouillé) : gardé, son rangement noté dans « shareItems »', pinnedCap.shareItems);
+    ok(!strayEntries(db4, pinnedCap).length, 'rangement d’un partage épinglé authentifié : pas écarté à l’ouverture suivante');
+    const next = spaceScope(db4, P, mem(none, { shareItems: new Set(pinnedCap.shareItems), alsoIn: { dA: ['wsQ'] }, open: new Set([P, 'wsQ']) }));
+    ok(!inCap(next, 'dA'), 'ouverture suivante, Q ouvert : le partage authentifié vaut, dA sort');
+    // Rangement tardif : élément commun rangé dans P l'espace verrouillé (bd0055e) : repris ; forgé : écarté.
+    const db5 = structuredClone(clean);
+    db5.drafts.push({ id: 'dC', title: 'Commun' });
+    db5.wsItems.push({ id: 'late', workspaceId: P, kind: 'draft', refId: 'dC', groupId: null, order: 9 }, { id: 'evil', workspaceId: P, kind: 'study', refId: 'bB', groupId: null, order: 9 }, { id: 'dup', workspaceId: P, kind: 'draft', refId: 'dA', groupId: null, order: 9 });
+    const late = lateEntries(db5, capP).map((i) => i.id);
+    const fe5 = foreignEntries(db5, capP).map((i) => i.id);
+    ok(late.join() === 'late' && fe5.sort().join() === 'dup,evil', 'rangement de P absent de la capsule : repris s’il range un élément commun ; écarté s’il nomme un élément tenu ou absent', { late, fe5 });
+    const m5 = mergeCapsule(withoutCapsule(db5, capP), capP);
+    ok(m5.wsItems.some((i) => i.id === 'late') && !m5.wsItems.some((i) => i.id === 'evil' || i.id === 'dup') && inCap(spaceScope(m5, P, mem()), 'dC'), 'repris au déverrouillage : l’élément commun entre dans P');
+    // C1 : nom de concept avec espace insécable et double espace ; carte-concept faite comme conceptNode.
+    const db6 = structuredClone(clean);
+    db6.concepts[0] = { ...db6.concepts[0], name: 'Kant : la  Morale' };
+    db6.maps.mN = { kind: 'board', bookId: '', title: 'Commun', nodes: [{ id: 'n', conceptId: 'cX', text: 'Kant : la morale — DÉFINITION' }], edges: [] };
+    w('mn', 'map', 'mN')(db6);
+    ok(spaceScope(db6, P, mem()).absorbed.includes('mN'), 'concept au nom avec espace insécable (texte de la carte nettoyé) : carte absorbée');
+    ok(copiesText('Café crème', 'Café crème') && copiesText('KANT : LA MORALE', 'Kant : la morale'), 'comparaison : NFC, blancs Unicode, casse');
+    // L1' : une lettre ou un mot court ne suffit pas.
+    const db7 = structuredClone(clean);
+    db7.maps.mE = { kind: 'board', bookId: '', title: 'Commun', nodes: [{ id: 'n', conceptId: 'cX', text: 'e' }, { id: 'm', highlightId: 'hB', text: 'note' }], edges: [] };
+    w('me', 'map', 'mE')(db7);
+    ok(!spaceScope(db7, P, mem()).absorbed.includes('mE'), 'carte dont les cartes ne portent qu’une lettre ou un mot court du libellé : pas absorbée');
+    ok(copiesText('ote secr', 'une note secrète tronquée') === false && copiesText('une note secrète tronq', 'une note secrète tronquée') === true, 'extrait tronqué substantiel : oui ; fragment court : non');
+    // C2 : carte de comparaison (titre « Nom / Nom », zones au nom court) et planche d'extraits du livre.
+    const db8 = structuredClone(clean);
+    db8.books[0] = { ...db8.books[0], author: 'Jean Auteurissime' };
+    db8.maps.mC = { kind: 'board', bookId: '', bookIds: [], title: 'Auteurissime / Commun', zones: [{ id: 'z', title: 'Auteurissime' }], nodes: [], edges: [] };
+    db8.maps.mP = { kind: 'board', bookId: '', bookIds: ['bB'], title: 'Planche', nodes: [{ id: 'h', highlightId: 'hB', text: '' }], edges: [] };
+    db8.maps.mK = { kind: 'board', bookId: '', bookIds: ['bX'], title: 'Livre commun', nodes: [{ id: 'h', highlightId: 'hB', text: '' }], edges: [] };
+    w('mc', 'map', 'mC')(db8);
+    w('mp', 'map', 'mP')(db8);
+    w('mk', 'map', 'mK')(db8);
+    const c8 = spaceScope(db8, P, mem());
+    ok(c8.absorbed.includes('mC') && c8.absorbed.includes('mP'), 'carte de comparaison (titre et zone au nom court du livre tenu) et planche d’extraits du livre : absorbées', c8.absorbed);
+    ok(!c8.absorbed.includes('mK'), 'planche d’un livre commun qui cite un extrait tenu, sans en recopier le texte : pas absorbée');
   }
   // Élément que contient un AUTRE espace chiffré (Q), rangé par P, rangement ordinaire présent à
   // l'ouverture : jamais noté partagé ; partage de la personne alors que Q verrouillé le cite : gardé.
@@ -317,29 +383,29 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
     w('oq', 'draft', 'dQ')(db2);
     const c2 = spaceScope(db2, P, mem(none, { alsoIn: { dQ: ['wsQ'] }, held: new Set([...heldK, 'draft:dQ']) }));
     ok(!c2.shared.includes('dQ') && inCap(c2, 'dQ'), 'cité par un autre espace chiffré, rangement ordinaire présent à l’ouverture : jamais noté partagé, gardé');
-    const c3 = spaceScope(db2, P, mem(ex(['draft:dQ']), { alsoIn: { dQ: ['wsQ'] }, held: new Set([...heldK, 'draft:dQ']) }));
+    const c3 = spaceScope(db2, P, mem(ex([['oq', 'draft:dQ']]), { alsoIn: { dQ: ['wsQ'] }, held: new Set([...heldK, 'draft:dQ']) }));
     ok(!c3.shared.includes('dQ') && inCap(c3, 'dQ'), 'partagé par la personne, Q verrouillé le cite : gardé dans P, pas noté partagé');
   }
   // Gestes : ne valent que pour un espace déjà ouvert quand ils sont faits (un élément commun forgé avec
   // l'identifiant d'un élément tenu, rangé pendant que P est verrouillé, n'emporte rien à son ouverture).
   {
     const wss = [{ id: P, name: 'Privé', encrypted: true }, { id: 'wsO', name: 'Ordinaire' }];
-    X.noteShare(wss, 'wsO', 'draft', 'dA');
+    X.noteShare(wss, 'wsO', 'draft', 'dA', 'iA');
     X.exitsOpened(P);
-    ok(!X.exitsFor(P).shares.has('draft:dA'), 'geste fait avant l’ouverture de P : ne vaut pas pour P');
-    X.noteShare(wss, 'wsO', 'draft', 'dA');
-    X.noteShare(wss, P, 'draft', 'dB');
+    ok(!X.exitsFor(P).shares.has('iA'), 'geste fait avant l’ouverture de P : ne vaut pas pour P');
+    X.noteShare(wss, 'wsO', 'draft', 'dA', 'iA');
+    X.noteShare(wss, P, 'draft', 'dB', 'iB');
     X.noteRemoval(wss, 'wsO', 'iC', 'draft', 'dC');
     X.noteRemoval(wss, P, 'iD', 'draft', 'dD');
     X.noteEntry(wss, P, 'iE');
     X.noteEntry(wss, 'wsO', 'iF');
     const e = X.exitsFor(P);
-    ok(e.shares.has('draft:dA') && !e.shares.has('dA') && !e.shares.has('draft:dB') && !e.removals.has('iC') && e.removals.get('iD') === 'draft:dD' && e.entries.has('iE') && !e.entries.has('iF'), 'P ouvert : partage et retrait notés avec la nature et le rangement ; rien d’autre', { s: [...e.shares], r: [...e.removals], e: [...e.entries] });
-    X.noteShare(wss, 'wsO', 'map', 'mZ');
+    ok(e.shares.get('iA') === 'draft:dA' && !e.shares.has('iB') && ![...e.shares.values()].includes('draft:dB') && !e.removals.has('iC') && e.removals.get('iD') === 'draft:dD' && e.entries.has('iE') && !e.entries.has('iF'), 'P ouvert : partage (lié au rangement créé) et retrait notés avec la nature et le rangement ; rien d’autre', { s: [...e.shares], r: [...e.removals], e: [...e.entries] });
+    X.noteShare(wss, 'wsO', 'map', 'mZ', 'iZ');
     X.noteAbsorbed(P, ['mZ']);
     ok(!X.exitsFor(P).released.has('mZ'), 'carte rangée dans un espace ordinaire puis absorbée : ce rangement ne la libère pas');
     X.noteAbsorbed(P, ['mZ']);
-    X.noteShare(wss, 'wsO', 'map', 'mZ');
+    X.noteShare(wss, 'wsO', 'map', 'mZ', 'iZ');
     ok(X.exitsFor(P).released.has('mZ'), 'carte absorbée puis rangée par la personne dans un espace ordinaire : libérée');
     X.forgetExits(P, false);
     ok(!X.exitsFor(P).shares.size && !X.exitsFor(P).removals.size && !X.exitsFor(P).released.size, 'P verrouillé (plus aucun espace ouvert) : aucun geste ne vaut plus');

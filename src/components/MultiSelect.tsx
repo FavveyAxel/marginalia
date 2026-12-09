@@ -2,7 +2,7 @@
 // barre d'actions flottante, case à cocher des cartes, choix « Ajouter à un espace… ».
 import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { Check, Folder, X } from 'lucide-react';
-import { useStore } from '../lib/store';
+import { LOCKED_RANGE_HINT, useLockedSpaces, useStore } from '../lib/store';
 import type { WorkspaceItemKind } from '../lib/types';
 import { Modal } from '../features/workspaces/wsUi';
 import { sortedGroups } from '../features/workspaces/wsModel';
@@ -69,6 +69,8 @@ export function AddToWorkspaceDialog({ kind, refIds, onClose, onDone }: { kind: 
   const workspaces = useStore((s) => s.workspaces);
   const groups = useStore((s) => s.groups);
   const wsItems = useStore((s) => s.wsItems);
+  // Espace chiffré verrouillé : on ne peut pas y ranger (voir store.refuseLocked).
+  const isLocked = useLockedSpaces();
   const first = useRef<HTMLButtonElement>(null);
   useEffect(() => first.current?.focus(), []);
 
@@ -125,7 +127,8 @@ export function AddToWorkspaceDialog({ kind, refIds, onClose, onDone }: { kind: 
                 ref={i === 0 ? first : undefined}
                 role="listitem"
                 className={`ws-move-row ${r.depth === 0 ? 'msel-ws-root' : ''}`}
-                disabled={all}
+                disabled={all || isLocked(r.wsId)}
+                title={isLocked(r.wsId) ? LOCKED_RANGE_HINT : undefined}
                 style={{ paddingLeft: 10 + r.depth * 14 }}
                 onClick={() => add(r.wsId, r.groupId, r.name)}
               >

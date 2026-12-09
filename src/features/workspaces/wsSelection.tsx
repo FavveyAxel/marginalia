@@ -5,7 +5,7 @@ import { useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { create } from 'zustand';
 import { ArrowRightLeft, FolderInput, FolderPlus, MinusCircle, MoreHorizontal, Trash2, X } from 'lucide-react';
-import { useStore } from '../../lib/store';
+import { LOCKED_RANGE_HINT, useLockedSpaces, useStore } from '../../lib/store';
 import type { TrashKind, WorkspaceItem, WorkspaceItemKind } from '../../lib/types';
 import { commonParent, groupItems, moveItems, sortedGroups, useWorkspaces } from './wsModel';
 import { ConfirmDialog, ContextMenu, useMenu, type MenuEntry } from './wsUi';
@@ -54,6 +54,7 @@ export function useSelectionActions(o: SelectionActionsOpts) {
   const wsItems = useStore((s) => s.wsItems);
   const groups = useStore((s) => s.groups);
   const workspaces = useWorkspaces();
+  const isLocked = useLockedSpaces();
   const items = o.ids.map((id) => wsItems.find((x) => x.id === id)).filter((x): x is WorkspaceItem => !!x);
   const maps = useStore((s) => s.maps);
   // Les cartes libres vont à la corbeille ; la carte d'un livre part seulement avec son livre.
@@ -91,7 +92,7 @@ export function useSelectionActions(o: SelectionActionsOpts) {
     const out = tree(o.workspaceId, ws?.name ?? 'Espace', true);
     const others = workspaces.filter((w) => w.id !== o.workspaceId);
     if (others.length) {
-      out.push({ sep: true }, { label: 'Vers un autre espace', icon: <ArrowRightLeft size={14} />, children: others.map((w) => ({ label: w.name, swatch: w.tint, children: tree(w.id, w.name, false) })) });
+      out.push({ sep: true }, { label: 'Vers un autre espace', icon: <ArrowRightLeft size={14} />, children: others.map((w) => (isLocked(w.id) ? { label: w.name, swatch: w.tint, disabled: true, hint: LOCKED_RANGE_HINT } : { label: w.name, swatch: w.tint, children: tree(w.id, w.name, false) })) });
     }
     return out;
   };

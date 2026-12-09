@@ -58,7 +58,10 @@ export function ShareDialog({ selection, onClose }: { selection: ShareSelection;
     let alive = true;
     (async () => {
       const { bytes, summary } = await buildSharePackage(selection, { includeBooks: false });
-      const { manifest } = await inspectSharePackage(bytes);
+      // Relecture du paquet construit : un refus ici concerne l'envoi, pas une réception.
+      const { manifest } = await inspectSharePackage(bytes).catch(() => {
+        throw new Error('Ce partage n’a pas pu être préparé : son contenu serait incomplet (un élément qu’il cite ne peut pas partir). Rien n’a été envoyé ni enregistré.');
+      });
       if (!alive) return;
       const books = manifest.books.map((b) => ({ title: b.title.slice(0, 90), size: b.size, included: false, sha256: b.sha256, ...(b.format === 'paper' || b.format === 'video' ? { format: b.format } : {}) }));
       setBase({ bytes, summary, books, booksSize: manifest.books.reduce((n, b) => n + (b.sha256 ? b.size : 0), 0) });

@@ -26,6 +26,17 @@
 //      elle le reste après la suppression de l'écrit et du concept ; rangée par la personne dans un espace
 //      ordinaire, elle redevient commune (dit).
 //   20. partage d'un élément qu'un autre espace chiffré verrouillé range : gardé, et c'est dit.
+//   21, 22. rangement ordinaire forgé de ce que P contient : écarté à l'ouverture (dit) ; le même, apparu
+//      sans geste pendant la session, déplacé par la personne vers un autre espace ordinaire (barre de
+//      sélection, « Déplacer vers… ») : rien ne sort (un déplacement entre espaces ordinaires est neutre).
+//   23. partage puis « Annuler » ou retrait, alors qu'un autre rangement ordinaire du même écrit existe :
+//      l'écrit revient dans P ; témoins sans falsification.
+//   24. « Envoyer une copie… » d'un espace ordinaire : rien de ce que P garde (livre d'une fiche commune,
+//      écrit rangé sans geste) ; le résumé le dit.
+//   25. carte-concept d'un concept de P au nom avec espace insécable : absorbée (dit) ; témoin.
+//   26. carte faite par « Comparer deux livres » avec un livre de P : le nom de son auteur reste chiffré.
+//   27. ranger dans un espace chiffré verrouillé : refusé (dit), grisé dans les sélecteurs ; un rangement
+//      écrit par une version précédente pendant que l'espace était verrouillé est repris (dit).
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-sticky.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -808,7 +819,369 @@ try {
     const said = await H.said(/n’est pas devenu commun/);
     await H.quit();
     ok(!!said && /Autre/.test(said), `${tag} : la personne sait qu’Alpha n’est pas devenu commun (Q verrouillé le range)`, said);
+    ok(!!said && /Ouvrez « Autre »/.test(said) && /que lorsque « Privé » est ouvert/.test(said) && !/cet espace/.test(said), `${tag} : chaque espace est nommé (pas de « cet espace » ambigu)`, said);
     ok(H.fmt(fA) === 'v2' && !inDb(H, A_TITLE), `${tag} : Alpha scellé, titre absent de db.json`);
+  }
+
+  // ── Revue 8. Rangement ordinaire qui ne vient pas d'un geste ; partage lié au rangement créé ──
+  /** Contenu de P : Alpha (écrit) et, pour `book`, un livre avec extrait et note. */
+  const setupP = async (H, mode) => {
+    if (mode === 'book') {
+      const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+      const X = await importBook(H, P, 'discours.epub');
+      await H.st((X) => {
+        const s = window.__store.getState();
+        s.patch('books', X, { title: 'BOOKSECRET titre' });
+        s.addHighlight({ bookId: X, text: 'EXTRAITSECRET 77', note: 'NOTESECRETE 77', color: 'yellow', cfi: '', chapterHref: '' });
+      }, X);
+      await H.flush();
+      return { P, X, kind: 'book', SEC: ['BOOKSECRET', 'EXTRAITSECRET', 'NOTESECRETE'] };
+    }
+    const s = await H.seed(['Alpha', 'Beta']);
+    await H.st(({ id, t }) => window.__store.getState().patch('drafts', id, { title: t }), { id: s.ids.Alpha, t: A_TITLE });
+    await H.flush();
+    return { P: s.ws, X: s.ids.Alpha, kind: 'draft', SEC: [A_TITLE] };
+  };
+  const commonDoc = async (H, O) => {
+    const C = await H.st(async (O) => {
+      const st = () => window.__store.getState();
+      st().navigate({ name: 'workspace', workspaceId: O, groupId: null });
+      await new Promise((r) => setTimeout(r, 300));
+      await st().importFiles([{ name: 'Commun.md', data: new TextEncoder().encode('# Commun\n\nTexte commun.\n').buffer }]);
+      const d = st().drafts.find((x) => x.title.startsWith('Commun'));
+      if (!st().wsItems.some((i) => i.workspaceId === O && i.refId === d.id)) st().addToWorkspace(O, null, 'draft', d.id);
+      return d.id;
+    }, O);
+    await settle(H);
+    return C;
+  };
+  const sealedX = (H, mode, X) => (mode === 'book' ? H.plainFiles(X).length === 0 && allSealed(H, X) : H.fmt(path.join(H.LIB, X, 'document.docx')) === 'v2');
+  /** Rangement apparu sans geste pendant la session (ni la capsule ni la personne : simulé dans le store). */
+  const plantNow = (H, ws, kind, refId, id) => H.st(({ ws, kind, refId, id }) => window.__store.setState((s) => ({ wsItems: [...s.wsItems, { id, workspaceId: ws, groupId: null, kind, refId, order: 9 }] })), { ws, kind, refId, id });
+
+  // ── 21. Rangement ordinaire forgé de ce que P contient ; la personne déplace tout O vers O2 (barre de sélection) ──
+  for (const mode of ['draft', 'book']) {
+    if (!want(21)) break;
+    const tag = `21. ${mode === 'book' ? 'merge-book' : 'merge-draft'}`;
+    const H = profile('merge' + mode);
+    await H.launch();
+    const { P, X, kind, SEC } = await setupP(H, mode);
+    await H.encrypt(P);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    const O2 = await H.st(() => window.__store.getState().createWorkspace('Ordinaire2').id);
+    await commonDoc(H, O);
+    await H.quit();
+    if (mode === 'book') {
+      // Relation honnête : fiche commune sur le livre, rangée dans O (le livre reste dans P).
+      await H.launch();
+      await H.unlockUi(P);
+      await H.idle();
+      await H.st(({ O, X }) => {
+        const s = window.__store.getState();
+        const now = Date.now();
+        s.insert('studies', { id: 'sthonest', bookId: X, title: 'Ma fiche commune', probleme: '', these: '', enjeu: '', movements: [], createdAt: now, updatedAt: now });
+        window.__store.getState().addToWorkspace(O, null, 'study', 'sthonest');
+      }, { O, X });
+      await settle(H);
+      await H.quit();
+    }
+    forgeItem(H, O, kind, X, 'wsEvilO');
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    const told = await H.said(/rangeait dans « Ordinaire »/);
+    ok(!!told && /a pu être modifiée/.test(told) && /ne confirme pas/.test(told) && /BOOKSECRET|CONFIDENTIEL/.test(told), `${tag} : rangement ordinaire forgé écarté, et c’est dit (l’élément nommé, P ouvert, comme les autres avis d’ouverture)`, told);
+    ok(!(await H.st(() => window.__store.getState().wsItems.some((i) => i.id === 'wsEvilO'))), `${tag} : le rangement forgé n’est pas montré`);
+    // Le même rangement, apparu sans geste pendant la session : déplacé avec tout O vers O2 (barre de sélection).
+    await plantNow(H, O, kind, X, 'wsLateO');
+    await H.st((O) => window.__store.getState().navigate({ name: 'workspace', workspaceId: O, groupId: null }), O);
+    await wait(500);
+    const ids = await H.st((O) => window.__store.getState().wsItems.filter((i) => i.workspaceId === O).map((i) => i.id), O);
+    for (const id of ids) {
+      const loc = H.page.locator(`main [data-sel-id="${id}"]`).first();
+      await ((await loc.count()) ? loc : H.page.locator(`[data-sel-id="${id}"]`).last()).click({ modifiers: ['Control'] });
+      await wait(150);
+    }
+    await H.page.waitForSelector('.ws-selbar', { timeout: 10000 });
+    await H.page.locator('.ws-selbar-btn', { hasText: 'Déplacer vers' }).click();
+    await H.page.getByRole('menuitem', { name: /Vers un autre espace/ }).click();
+    await wait(300);
+    await H.page.getByRole('menuitem', { name: /Ordinaire2/ }).first().click();
+    await wait(300);
+    await H.page.getByRole('menuitem', { name: /Ordinaire2 \(racine\)/ }).click();
+    await settle(H);
+    const moved = await H.st((O2) => window.__store.getState().wsItems.filter((i) => i.workspaceId === O2).map((i) => i.id), O2);
+    await H.quit();
+    ok(moved.includes('wsLateO') && moved.length === ids.length, `${tag} : tout O déplacé vers O2 par la personne (geste fait)`, moved);
+    ok(!SEC.some((x) => inDb(H, x)) && sealedX(H, mode, X), `${tag} : déplacer entre espaces ordinaires ne partage rien : rien dans db.json, fichiers scellés`, SEC.filter((x) => inDb(H, x)));
+  }
+
+  // ── 22. Même chose pour une seule entrée, par « Déplacer vers… » (menu contextuel) ──
+  if (want(22)) {
+    const tag = '22. moveO';
+    const H = profile('moveO');
+    await H.launch();
+    const { P, X, SEC } = await setupP(H, 'draft');
+    await H.encrypt(P);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    await H.st(() => window.__store.getState().createWorkspace('Ordinaire2').id);
+    await H.flush();
+    await H.quit();
+    forgeItem(H, O, 'draft', X, 'wsEvilO');
+    await H.launch();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    await H.st((O) => window.__store.getState().navigate({ name: 'workspace', workspaceId: O, groupId: null }), O);
+    await wait(800);
+    ok((await H.page.locator('[data-sel-id="wsEvilO"]').count()) === 0, `${tag} : le rangement forgé n’apparaît pas dans O`);
+    await plantNow(H, O, 'draft', X, 'wsLateO');
+    await H.page.waitForSelector('[data-sel-id="wsLateO"]', { timeout: 15000 });
+    await H.page.click('[data-sel-id="wsLateO"]', { button: 'right' });
+    await H.page.getByRole('menuitem', { name: 'Déplacer vers…' }).click();
+    await H.page.waitForSelector('.ws-move-list');
+    await H.page.locator('.ws-move-row.ws-move-space', { hasText: 'Ordinaire2' }).click();
+    await settle(H);
+    await H.quit();
+    ok(!SEC.some((x) => inDb(H, x)) && sealedX(H, 'draft', X), `${tag} : Alpha scellé, titre absent de db.json`);
+  }
+
+  // ── 23. Partage puis « Annuler » ou retrait, avec un autre rangement ordinaire du même écrit (forgé) ; témoins ──
+  for (const mode of ['shareundo', 'shareunshare', 'ctlundo', 'ctlunshare']) {
+    if (!want(23)) break;
+    const tag = `23. ${mode}`;
+    const H = profile(mode);
+    await H.launch();
+    const { P, X, SEC } = await setupP(H, 'draft');
+    await H.encrypt(P);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    const O2 = await H.st(() => window.__store.getState().createWorkspace('Ordinaire2').id);
+    await H.flush();
+    await H.quit();
+    const forged = !mode.startsWith('ctl');
+    if (forged) forgeItem(H, O2, 'draft', X, 'wsEvilO2');
+    await H.launch();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    if (forged) {
+      ok(!(await H.st(() => window.__store.getState().wsItems.some((i) => i.id === 'wsEvilO2'))), `${tag} : rangement forgé (disque) écarté`);
+      await plantNow(H, O2, 'draft', X, 'wsLateO2');
+    }
+    await H.addTo(O, X);
+    await settle(H);
+    ok(inDb(H, A_TITLE), `${tag} : partagé par la personne : commun (titre dans db.json)`);
+    if (mode.endsWith('undo')) await H.st(() => window.__store.getState().undo());
+    else await H.leave(O, X);
+    await settle(H);
+    await H.quit();
+    ok(!SEC.some((x) => inDb(H, x)) && sealedX(H, 'draft', X), `${tag} : ${mode.endsWith('undo') ? '« Annuler »' : 'retiré de O'} : Alpha revient dans P, scellé, titre absent de db.json${forged ? ' (malgré l’autre rangement ordinaire)' : ''}`);
+  }
+
+  // ── 24. « Partager > Envoyer une copie… » d'un espace ordinaire : rien de ce que P garde ──
+  if (want(24)) {
+    const tag = '24. exportO';
+    const H = profile('exportO');
+    await H.launch();
+    const { P, X: A } = await setupP(H, 'draft');
+    const B = await importBook(H, P, 'discours.epub');
+    await H.st((B) => {
+      const s = window.__store.getState();
+      s.patch('books', B, { title: 'BOOKSECRET titre' });
+      s.addHighlight({ bookId: B, text: 'EXTRAITSECRET 77', note: 'NOTESECRETE 77', color: 'yellow', cfi: '', chapterHref: '' });
+    }, B);
+    await H.flush();
+    await H.encrypt(P);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    await commonDoc(H, O);
+    await H.quit();
+    await H.launch();
+    await H.unlockUi(P);
+    await H.idle();
+    // Personne honnête : fiche commune sur le livre de P, rangée dans O.
+    await H.st(({ O, B }) => {
+      const s = window.__store.getState();
+      const now = Date.now();
+      s.insert('studies', { id: 'sthonest', bookId: B, title: 'Ma fiche commune', probleme: '', these: '', enjeu: '', movements: [], createdAt: now, updatedAt: now });
+      window.__store.getState().addToWorkspace(O, null, 'study', 'sthonest');
+    }, { O, B });
+    await settle(H);
+    await plantNow(H, O, 'draft', A, 'wsLateO');
+    const out = path.join(H.home, 'Partage O.marginalia');
+    await H.app.evaluate(({ dialog }, f) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: f });
+    }, out);
+    await H.st((O) => window.__store.getState().navigate({ name: 'workspace', workspaceId: O, groupId: null }), O);
+    await wait(500);
+    await H.page.click(`[data-ws-id="${O}"]`, { button: 'right' });
+    const names = await H.page.$$eval('[role=menuitem]', (r) => r.map((x) => x.innerText.replace(/\s+/g, ' ').trim()));
+    if (names.some((n) => /Partager l’espace/.test(n))) await H.page.getByRole('menuitem', { name: /Partager l’espace/ }).click();
+    else {
+      await H.page.getByRole('menuitem', { name: /^Partager$/ }).click();
+      await wait(300);
+      await H.page.getByRole('menuitem', { name: /Envoyer une copie/ }).click();
+    }
+    await H.page.waitForSelector('[data-testid="share-summary"]', { timeout: 20000 });
+    const summary = await H.page.textContent('[data-testid="share-summary"]');
+    ok(/gardés? chiffrés? dans un espace chiffré/.test(summary), `${tag} : le résumé dit que ce que P garde ne partira pas`, summary);
+    const inc = await H.page.$('[data-testid="share-include-books"]');
+    if (inc) await H.page.check('[data-testid="share-include-books"]');
+    await H.page.click('[data-testid="share-save"]');
+    await H.page.waitForSelector('[data-testid="share-saved"]', { timeout: 60000 });
+    await H.quit();
+    const { execFileSync } = await import('node:child_process');
+    const dir = path.join(H.home, 'unz');
+    fs.mkdirSync(dir);
+    execFileSync('unzip', ['-q', '-o', out, '-d', dir]);
+    const hits = execFileSync('bash', ['-c', `grep -rlaE 'BOOKSECRET|EXTRAITSECRET|NOTESECRETE|CONFIDENTIEL-7781' '${dir}' || true`]).toString().trim();
+    const data = fs.readFileSync(path.join(dir, 'data.json'), 'utf8');
+    ok(!hits && !fs.existsSync(path.join(dir, 'files', B)) && !fs.existsSync(path.join(dir, 'files', A)), `${tag} : ni le livre de P (titre, EPUB, extrait, note), ni Alpha dans le paquet`, hits);
+    ok(/Commun/.test(data), `${tag} : le contenu commun de O part (témoin)`);
+  }
+
+  // ── 25. Concept de P au nom avec espace insécable, carte-concept sur une carte commune ──
+  for (const name of ['Kant : la morale KSECRET', 'Kant la morale KSECRET']) {
+    if (!want(25)) break;
+    const tag = `25. concept ${name.includes(' ') ? 'nbsp' : 'témoin'}`;
+    const H = profile('concept');
+    await H.launch();
+    const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    const B = await importBook(H, P, 'discours.epub');
+    const K = await H.st(({ B, name }) => {
+      const s = window.__store.getState();
+      const k = s.addConcept(name);
+      window.__store.getState().updateConcept(k.id, { definition: 'DEFSECRET devoir' });
+      s.addHighlight({ bookId: B, text: 'extrait', note: '', color: 'yellow', cfi: '', chapterHref: '' });
+      const st = window.__store.getState();
+      st.updateHighlight(st.highlights.find((h) => h.bookId === B).id, { conceptIds: [k.id] });
+      return k.id;
+    }, { B, name });
+    await H.flush();
+    await H.encrypt(P);
+    await H.quit();
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    // Carte-concept faite comme conceptNode (texte nettoyé : blancs réduits).
+    await H.st(({ O, K }) => {
+      const st = window.__store.getState();
+      const k = st.concepts.find((c) => c.id === K);
+      const now = Date.now();
+      const clean = (s) => (s ?? '').replace(/\s+/g, ' ').trim();
+      const node = { id: 'n1', highlightId: null, text: `${clean(k.name)} — ${clean(k.definition)}`, x: 0, y: 0, conceptId: k.id, color: '--cat-concept' };
+      window.__store.setState((s) => ({ maps: { ...s.maps, mapC: { id: 'mapC', kind: 'board', title: 'Tableau', bookId: '', bookIds: [], nodes: [node], edges: [], createdAt: now, updatedAt: now } } }));
+      window.__store.getState().addToWorkspace(O, null, 'map', 'mapC');
+    }, { O, K });
+    await settle(H);
+    const told = await H.said(/recopie du texte de « Privé »/);
+    await H.quit();
+    ok(!inDb(H, 'KSECRET') && !inDb(H, 'DEFSECRET') && !H.db().maps.mapC, `${tag} : nom et définition du concept absents de db.json (carte absorbée)`);
+    ok(!!told, `${tag} : la personne est prévenue`, told);
+  }
+
+  // ── 26. Carte de comparaison faite par le dialogue « Comparer deux livres » avec un livre de P ──
+  if (want(26)) {
+    const tag = '26. comparaison';
+    const H = profile('compare');
+    await H.launch();
+    const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    const B = await importBook(H, P, 'discours.epub');
+    await H.st((B) => {
+      const s = window.__store.getState();
+      s.patch('books', B, { author: 'René DESCARTESSECRET' });
+      s.addHighlight({ bookId: B, text: 'thèse secrète', note: '', color: 'yellow', cfi: '', chapterHref: '', category: 'these' });
+    }, B);
+    await H.flush();
+    await H.encrypt(P);
+    const C = await importBook(H, O, 'discours.pdf');
+    await H.st((C) => {
+      const s = window.__store.getState();
+      s.patch('books', C, { title: 'Livre commun', author: 'Emmanuel Kant' });
+      s.addHighlight({ bookId: C, text: 'thèse commune', note: '', color: 'yellow', cfi: '', chapterHref: '', category: 'these' });
+    }, C);
+    await settle(H);
+    await H.quit();
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    await H.st((O) => window.__store.getState().navigate({ name: 'workspace', workspaceId: O, groupId: null }), O);
+    await H.page.click('[data-testid="ws-compare"]');
+    await H.page.waitForSelector('[data-testid="compare-dialog"]');
+    await H.page.click(`.cmp-item[data-book="${B}"]`);
+    await H.page.click(`.cmp-item[data-book="${C}"]`);
+    await H.page.click('[data-testid="compare-create"]');
+    await settle(H);
+    const key = await H.st(() => Object.entries(window.__store.getState().maps).find(([, m]) => /DESCARTESSECRET/.test(m.title ?? ''))?.[0] ?? null);
+    const told = await H.said(/recopie du texte de « Privé »/);
+    await H.quit();
+    ok(!!key, `${tag} : carte créée par le dialogue (titre au nom court des deux livres)`);
+    ok(!inDb(H, 'DESCARTESSECRET') && !inDb(H, 'thèse secrète'), `${tag} : nom de l’auteur du livre de P absent de db.json (titre, zone)`);
+    ok(!!told, `${tag} : la personne est prévenue`, told);
+  }
+
+  // ── 27. Ranger dans un espace chiffré verrouillé : refusé, jamais perdu ni pris pour une falsification ──
+  if (want(27)) {
+    const tag = '27. verrouillé';
+    const H = profile('locked');
+    await H.launch();
+    const { P } = await setupP(H, 'draft');
+    await H.encrypt(P);
+    const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+    const C = await commonDoc(H, O);
+    await H.st(async () => {
+      const st = () => window.__store.getState();
+      await st().importFiles([{ name: 'Ancien.md', data: new TextEncoder().encode('# Ancien\n\nRangé par une version précédente.\n').buffer }]);
+    });
+    await settle(H);
+    const D = await H.st(() => window.__store.getState().drafts.find((d) => d.title.startsWith('Ancien')).id);
+    await H.leave(O, D); // importé pendant que O était affiché : rangé nulle part (élément commun)
+    await settle(H);
+    await H.quit();
+    await H.launch();
+    await H.capture();
+    ok(await H.st((P) => !window.__store.getState().unlockedSpaces.includes(P), P), `${tag} : P verrouillé`);
+    // « Ajouter à un espace » (chemin des sélecteurs) : refusé, dit.
+    const r = await H.st(({ P, C }) => window.__store.getState().addToWorkspace(P, null, 'draft', C), { P, C });
+    const refused = await H.said(/Rien n’a été rangé dans « Privé »/);
+    ok(r === null && !!refused && /Déverrouillez/.test(refused), `${tag} : ajout refusé, et c’est dit`, refused);
+    // « Déplacer vers… » : l'espace verrouillé est grisé, avec la raison.
+    const itemO = await H.st(({ O, C }) => window.__store.getState().wsItems.find((i) => i.workspaceId === O && i.refId === C).id, { O, C });
+    await H.st((O) => window.__store.getState().navigate({ name: 'workspace', workspaceId: O, groupId: null }), O);
+    await H.page.waitForSelector(`[data-sel-id="${itemO}"]`, { timeout: 15000 });
+    await H.page.click(`[data-sel-id="${itemO}"]`, { button: 'right' });
+    await H.page.getByRole('menuitem', { name: 'Déplacer vers…' }).click();
+    await H.page.waitForSelector('.ws-move-list');
+    const row = H.page.locator('.ws-move-row.ws-move-space', { hasText: 'Privé' });
+    ok((await row.isDisabled()) && /Déverrouillez l’espace pour y ranger/.test((await row.getAttribute('title')) ?? ''), `${tag} : « Déplacer vers… » : l’espace verrouillé est grisé, avec la raison`);
+    await H.page.keyboard.press('Escape');
+    // Barre de sélection : sous-menu de l'espace verrouillé grisé.
+    await H.page.locator(`main [data-sel-id="${itemO}"]`).first().click({ modifiers: ['Control'] });
+    await H.page.waitForSelector('.ws-selbar', { timeout: 10000 });
+    await H.page.locator('.ws-selbar-btn', { hasText: 'Déplacer vers' }).click();
+    await H.page.getByRole('menuitem', { name: /Vers un autre espace/ }).click();
+    await wait(300);
+    const sub = H.page.getByRole('menuitem', { name: /Privé/ }).first();
+    ok((await sub.isDisabled()) || (await sub.getAttribute('aria-disabled')) === 'true', `${tag} : barre de sélection : l’espace verrouillé est grisé`);
+    await H.page.keyboard.press('Escape');
+    await settle(H);
+    await H.quit();
+    ok(H.db().wsItems.some((i) => i.workspaceId === O && i.refId === C) && !H.db().wsItems.some((i) => i.workspaceId === P), `${tag} : rien n’a quitté O, rien n’est attribué à P dans db.json`);
+    // Rangement écrit dans db.json par une version précédente (bd0055e) pendant que P était verrouillé : repris.
+    forgeItem(H, P, 'draft', D, 'wsOld');
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
+    await H.idle();
+    const late = await H.said(/avait été rangé dans « Privé » pendant qu’il était verrouillé/);
+    const accused = await H.st(() => (window.__said || []).some((m) => /quelqu’un d’autre/.test(m)));
+    const kept = await H.st(({ P, D }) => window.__store.getState().wsItems.some((i) => i.workspaceId === P && i.refId === D), { P, D });
+    await settle(H);
+    await H.quit();
+    ok(!!late && /Ancien/.test(late) && !accused, `${tag} : rangement d’une version précédente : repris, et c’est dit (sans accuser personne)`, late);
+    ok(kept && (await holds(H, P, D)) && !H.db().drafts.some((d) => d.id === D), `${tag} : l’écrit est maintenant dans P (capsule)`);
   }
 } catch (e) {
   console.log('ÉCHEC exception — ' + (e && e.stack ? e.stack : e));

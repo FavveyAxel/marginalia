@@ -28,7 +28,7 @@ import {
   Inbox,
   Layers,
   Share2, Pencil } from 'lucide-react';
-import { useStore } from '../../lib/store';
+import { LOCKED_RANGE_HINT, useLockedSpaces, useStore } from '../../lib/store';
 import { openShareDialog } from '../share/shareUi';
 import { host, ACCEPTED_EXTENSIONS, type AppleBook } from '../../lib/platform';
 import { appleBooksAvailable, importAppleBooks } from './appleBooks';
@@ -785,6 +785,7 @@ function BookMenu({
 }) {
   const workspaces = useStore(useShallow((s) => s.workspaces));
   const wsItems = useStore(useShallow((s) => s.wsItems));
+  const isLocked = useLockedSpaces();
   const [mode, setMode] = useState<'root' | 'split' | 'ws'>('root');
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: menu.x, top: menu.y, ready: false });
@@ -885,12 +886,14 @@ function BookMenu({
             {workspaces.length === 0 && <div className="lib-menu-note muted">Aucun espace pour l’instant. Créez-en un depuis la barre latérale.</div>}
             {workspaces.map((w) => {
               const already = wsItems.some((i) => i.workspaceId === w.id && i.kind === 'book' && i.refId === book.id);
+              const locked = isLocked(w.id);
               return (
                 <button
                   key={w.id}
                   className="menu-item"
                   role="menuitem"
-                  disabled={already}
+                  disabled={already || locked}
+                  title={locked ? LOCKED_RANGE_HINT : undefined}
                   onClick={run(() => {
                     st.addToWorkspace(w.id, null, 'book', book.id);
                     st.toast(`Ajouté à « ${w.name} »`, 'success');

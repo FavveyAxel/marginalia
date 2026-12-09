@@ -3,7 +3,7 @@
 // Pour sélectionner un tableau / objet dérivé : useStore(useShallow(sel)).
 // ─────────────────────────────────────────────────────────────
 import { create, type StateCreator } from 'zustand';
-import { MAX_SPACE_WORDS, capsuleHeldKeys, foreignEntries, isSpaceWord, lateEntries, strayEntries, mergeCapsule, parseCapsule, pinnedOf, rememberCapsule, splitDb, withoutCapsule, type Capsule, type SpaceMemory } from './spaces';
+import { MAX_SPACE_WORDS, capsuleHeldKeys, foreignEntries, isSpaceWord, lateEntries, mergeCapsule, parseCapsule, pinnedOf, rememberCapsule, splitDb, withoutCapsule, type Capsule, type SpaceMemory } from './spaces';
 import { exitsFor, exitsOpened, forgetExits, kindKey, noteAbsorbed, noteEntry, noteRemoval, noteShare } from './spaceExits';
 import { diagError } from './diagScrub';
 import type {
@@ -1666,7 +1666,7 @@ async function reopenSpaces(): Promise<void> {
       if (!r.ok) continue;
       const capsule = r.capsule === null ? null : parseCapsule(r.capsule, id);
       if (r.capsule !== null && !capsule) continue;
-      spaceOpened(id, capsule, r.alsoIn, r.unsure);
+      spaceOpened(id, capsule, r.alsoIn, r.unsure, r.shares);
     }
   } catch (e) {
     console.warn('espaces', e);
@@ -1819,25 +1819,36 @@ export function refuseLocked(wsId: string): boolean {
  * capsules authentifiées ; une capsule illisible ou invérifiable est supposée tout citer : `unsure`) ;
  * voir SpaceSticky.
  */
-export function spaceOpened(wsId: string, capsule: Capsule | null, alsoIn?: Record<string, string[]>, unsure?: Record<string, string>): void {
+export function spaceOpened(wsId: string, capsule: Capsule | null, alsoIn?: Record<string, string[]>, unsure?: Record<string, string>, otherShares?: [string, string][]): void {
+  // Ce que gardent les autres espaces ouverts (avant d'ajouter celui-ci) : contenu et partages gardés.
+  const others = capsule ? otherOpenCapsules(wsId) : {};
   openSpaces.add(wsId);
   let shared: string[] = [];
   if (capsule) {
     const memory = rememberCapsule(capsule);
     const held = capsuleHeldKeys(capsule);
-    // Partages authentifiés ; capsule d'avant la liste : partages d'alors (rangés sans être contenus, et
-    // rangés dans un espace ordinaire d'après la base), jamais un élément qu'une autre capsule cite.
+    // Partages authentifiés ; capsule d'avant la liste (écrite par la 3.62) : partages d'alors, c'est-à-dire
+    // les écrits et livres qu'elle range sans les contenir et qui sont COMMUNS (dans la base commune et dans
+    // aucun espace ouvert ; ce que contient un espace verrouillé n'est pas dans la base commune) : la 3.62
+    // les tenait pour communs (rangés aussi dans un espace ordinaire, ou livre d'une fiche commune…). Aucun
+    // doute sur une AUTRE capsule (illisible, invérifiable, ou qui range aussi l'élément) ne les retire : les
+    // noter partagés ici ne change rien à ce qu'une autre capsule contient (elle le garde chiffré), et ne rend
+    // commun que ce qui l'est déjà.
     if (capsule.shared) shared = capsule.shared;
     else {
       const db = pickDb(useStore.getState());
-      const plain = new Set(db.workspaces.filter((w) => !w.encrypted).map((w) => w.id));
+      const keptOpen = new Set<string>();
+      for (const c of Object.values(others)) for (const k of capsuleHeldKeys(c)) keptOpen.add(k);
+      const common = (i: { kind: string; refId: string }) => !keptOpen.has(kindKey(i.kind, i.refId)) && (i.kind === 'draft' ? db.drafts : db.books).some((x) => x.id === i.refId);
       const out = new Set<string>();
-      for (const i of capsule.wsItems) {
-        if ((i.kind !== 'draft' && i.kind !== 'book') || held.has(kindKey(i.kind, i.refId)) || alsoIn?.[i.refId]) continue;
-        if (db.wsItems.some((x) => plain.has(x.workspaceId) && x.kind === i.kind && x.refId === i.refId)) out.add(i.refId);
-      }
+      for (const i of capsule.wsItems) if ((i.kind === 'draft' || i.kind === 'book') && !held.has(kindKey(i.kind, i.refId)) && common(i)) out.add(i.refId);
       shared = [...out];
     }
+    // Partages gardés authentifiés : ceux de cette capsule, ceux des autres capsules (processus principal :
+    // lisibles et non suspectes) et ceux que gardent en ce moment les autres espaces ouverts. Chacun ne vaut
+    // que tant que CE rangement existe sous cette nature (voir spaceScope).
+    const shareItems = new Map<string, string>();
+    for (const [item, key] of [...(capsule.shareItems ?? []), ...(otherShares ?? []), ...Object.values(others).flatMap((c) => c.shareItems ?? [])]) if (typeof item === 'string' && typeof key === 'string') shareItems.set(item, key);
     // Écrit ou livre que la capsule range sans le contenir (contenu par un autre espace chiffré) et qui
     // n'est pas un partage : cité, donc tenu ici aussi (comme pour la règle de sortie, citesId).
     for (const i of capsule.wsItems) if ((i.kind === 'draft' || i.kind === 'book') && !shared.includes(i.refId)) held.add(kindKey(i.kind, i.refId));
@@ -1852,7 +1863,7 @@ export function spaceOpened(wsId: string, capsule: Capsule | null, alsoIn?: Reco
       alsoIn: alsoIn ?? {},
       open: openSpaces,
       left: new Set(capsule.left ?? []),
-      shareItems: new Set(capsule.shareItems ?? []),
+      shareItems,
     };
     absorbedKnown.set(wsId, new Set(capsule.absorbed ?? []));
     spaceMemory.set(wsId, memory);
@@ -1862,40 +1873,56 @@ export function spaceOpened(wsId: string, capsule: Capsule | null, alsoIn?: Reco
   const s = useStore.getState();
   // Rangements de la base commune attribués à l'espace sans que la capsule les authentifie : ni
   // montrés ni gardés (la base est réécrite sans eux), dits une fois ; sauf ceux d'un élément commun
-  // (version précédente : rangé l'espace verrouillé), repris et dits. Rangements ordinaires d'un élément
-  // que l'espace garde, sans partage authentifié : écartés, dits une fois. Capsule d'avant la liste des
-  // partages : ceux d'alors (calculés ci-dessus) comptent comme authentifiés.
+  // (version précédente : rangé l'espace verrouillé), repris et dits. Les rangements des espaces
+  // ordinaires sont tous gardés (voir mergeCapsule). Capsule d'avant la liste des partages : ceux d'alors
+  // (calculés ci-dessus) comptent comme authentifiés.
   const forMerge = capsule && !capsule.shared ? { ...capsule, shared } : capsule;
   const db0 = pickDb(s);
-  const entries = forMerge ? { foreign: foreignEntries(db0, forMerge), late: lateEntries(db0, forMerge), stray: strayEntries(db0, forMerge) } : null;
+  const entries = forMerge ? { foreign: foreignEntries(db0, forMerge), late: lateEntries(db0, forMerge) } : null;
   rawSet({ ...(forMerge ? dbPatch(mergeCapsule(db0, forMerge)) : {}), unlockedSpaces: [...openSpaces] });
   if (capsule) sayOpened(wsId, capsule, shared, unsure ?? {}, entries?.foreign.length ?? 0);
-  if (entries) sayEntries(db0, wsId, entries.late, entries.stray);
+  if (entries) sayEntries(db0, wsId, entries.late);
+}
+/** Capsules des autres espaces ouverts, telles que l'enregistrement les écrirait maintenant. */
+function otherOpenCapsules(wsId: string): Record<string, Capsule> {
+  const db = pickDb(useStore.getState());
+  const ids = openSpaceIds(db).filter((w) => w !== wsId);
+  if (!ids.length) return {};
+  return splitDb(db, ids, spaceMemory).capsules;
 }
 const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
-/** Rangements repris (élément commun rangé l'espace verrouillé) ou écartés (rangement ordinaire d'un élément gardé) : dit. */
-function sayEntries(db: Database, wsId: string, late: WorkspaceItem[], stray: WorkspaceItem[]): void {
+/**
+ * Rangements repris (élément commun rangé dans l'espace pendant qu'il était verrouillé, par la 3.62) : dit,
+ * avec ce qui se passe vraiment. Rangé aussi dans un espace ordinaire, l'élément reste commun, rangé aux
+ * deux endroits (comme en 3.62) ; sinon il est chiffré avec l'espace. Personne n'est accusé : la 3.62 le
+ * faisait, et rien ne distingue ce rangement d'un rangement ajouté hors de Marginalia.
+ */
+function sayEntries(db: Database, wsId: string, late: WorkspaceItem[]): void {
+  if (!late.length) return;
   const name = db.workspaces.find((w) => w.id === wsId)?.name ?? 'cet espace';
   const s = useStore.getState();
-  // Titres : d'après le store fusionné (les éléments que l'espace garde ne sont pas dans la base commune).
-  const merged = pickDb(s);
-  if (late.length) {
-    const many = late.length > 1;
+  const plain = new Set(db.workspaces.filter((w) => !w.encrypted).map((w) => w.id));
+  const wsName = (w: string) => db.workspaces.find((x) => x.id === w)?.name ?? 'un espace ordinaire';
+  const placesOf = (i: WorkspaceItem) => [...new Set(db.wsItems.filter((x) => plain.has(x.workspaceId) && x.kind === i.kind && x.refId === i.refId).map((x) => wsName(x.workspaceId)))];
+  const stays = late.filter((i) => placesOf(i).length);
+  const sealed = late.filter((i) => !placesOf(i).length);
+  const why = `pendant qu’il était verrouillé (version précédente de Marginalia, ou base modifiée hors de Marginalia)`;
+  if (stays.length) {
+    const many = stays.length > 1;
+    const where = [...new Set(stays.flatMap(placesOf))].map((x) => `« ${x} »`).join(', ');
     s.toast(
-      `${many ? `${late.length} éléments communs avaient été rangés` : `${cap(labels(db, late.map((i) => i.refId)) || 'un élément commun')} avait été rangé`} dans « ${name} » pendant qu’il était verrouillé${many ? ` (${labels(db, late.map((i) => i.refId))})` : ''} (version précédente de Marginalia, ou base modifiée hors de Marginalia) : ${many ? 'ils y sont repris, et seront chiffrés' : 'il y est repris, et sera chiffré'} avec l’espace. ` +
-        `Si ce n’est pas vous, retirez-${many ? 'les' : 'le'} de « ${name} ».`,
+      `${cap(labels(db, stays.map((i) => i.refId)) || 'un élément commun')} ${many ? 'avaient été rangés' : 'avait été rangé'} dans « ${name} » ${why} : ${many ? 'ils y sont repris, et restent communs' : 'il y est repris, et reste commun'}, ` +
+        `rangé${many ? 's' : ''} aussi dans ${where} (rien n’est chiffré ni retiré). Si ce n’est pas vous, retirez-${many ? 'les' : 'le'} de « ${name} ».`,
       'info',
       { label: 'OK', run: () => {} },
     );
   }
-  if (stray.length) {
-    const wsName = (w: string) => db.workspaces.find((x) => x.id === w)?.name ?? 'un espace ordinaire';
-    const where = [...new Set(stray.map((i) => wsName(i.workspaceId)))].map((x) => `« ${x} »`).join(', ');
-    const many = stray.length > 1;
+  if (sealed.length) {
+    const many = sealed.length > 1;
     s.toast(
-      `La base commune (en clair sur le disque) rangeait dans ${where} ${many ? `${stray.length} éléments` : 'un élément'} que « ${name} » garde chiffré${many ? 's' : ''} (${labels(merged, stray.map((i) => i.refId)) || 'sans titre'}), sans que vous ${many ? 'les' : 'l’'}y ayez rangé${many ? 's' : ''}, ce que le contenu chiffré de l’espace ne confirme pas : ${many ? 'ces rangements ne sont pas repris' : 'ce rangement n’est pas repris'}, et ${many ? 'ces éléments restent' : 'l’élément reste'} dans « ${name} ». ` +
-        `Si vous n’avez pas modifié vos données hors de Marginalia, la base a pu être modifiée par quelqu’un d’autre. Pour rendre commun un élément, rangez-le vous-même dans un espace ordinaire (« Ajouter à un espace »), « ${name} » ouvert.`,
-      'error',
+      `${cap(labels(db, sealed.map((i) => i.refId)) || 'un élément commun')} ${many ? 'avaient été rangés' : 'avait été rangé'} dans « ${name} » ${why} : ${many ? 'ils y sont repris, et seront chiffrés' : 'il y est repris, et sera chiffré'} avec l’espace (${many ? 'ils ne sont rangés' : 'il n’est rangé'} dans aucun espace ordinaire). ` +
+        `Si ce n’est pas vous, retirez-${many ? 'les' : 'le'} de « ${name} ».`,
+      'info',
       { label: 'OK', run: () => {} },
     );
   }
@@ -1968,8 +1995,8 @@ function sayOpened(wsId: string, capsule: Capsule, shared: string[], unsure: Rec
   if (foreign) {
     const many = foreign > 1;
     s.toast(
-      `La base commune (en clair sur le disque) ajoutait ${many ? `${foreign} rangements` : 'un rangement'} à « ${name} » que le contenu chiffré de l’espace ne confirme pas : ${many ? 'ils ne sont pas repris' : 'il n’est pas repris'} (rien n’est montré ni retiré pour autant). ` +
-        'Si vous n’avez pas modifié vos données hors de Marginalia, la base a pu être modifiée par quelqu’un d’autre.',
+      `La base commune (en clair sur le disque) ajoutait ${many ? `${foreign} rangements` : 'un rangement'} à « ${name} » que le contenu chiffré de l’espace ne confirme pas : ${many ? 'ils ne sont pas repris' : 'il n’est pas repris'} (rien n’est montré ni retiré pour autant ; ${many ? 'les éléments restent' : 'l’élément reste'} là où ${many ? 'ils sont' : 'il est'}). ` +
+        'Une version précédente de Marginalia faisait de tels rangements quand on rangeait dans l’espace pendant qu’il était verrouillé un élément d’un autre espace chiffré ; sinon, la base a été modifiée hors de Marginalia. Pour ranger un élément ici, faites-le « ' + name + ' » ouvert.',
       'error',
       { label: 'OK', run: () => {} },
     );
@@ -2016,13 +2043,18 @@ function sayPinned(db: Database, wsId: string, c: Capsule): void {
     const other = (g?.alsoIn?.[id] ?? []).find((w) => !openSpaces.has(w));
     const why = other && unsure[other];
     const head = shared ? `« ${itemTitle(db, id)} » n’est pas devenu commun : il reste chiffré dans « ${name(wsId)} »` : `« ${itemTitle(db, id)} » reste chiffré dans « ${name(wsId)} »`;
-    const tail = shared ? ` Il n’apparaît dans l’espace ordinaire que lorsque « ${name(wsId)} » est ouvert.` : '';
+    const o = other ? name(other) : '?';
+    // Partage gardé (Capsule.shareItems) : honoré par l'autre espace à son ouverture ; l'élément devient
+    // commun quand les deux espaces sont ouverts ensemble (chacun le garde tant que l'autre est verrouillé).
+    const tail = shared ? ` Il n’apparaît dans l’espace ordinaire que lorsque « ${name(wsId)} » est ouvert, ou « ${o} ».` : '';
     useStore
       .getState()
       .toast(
         (why
           ? `${head} : le contenu chiffré de l’espace « ${name(other!)} » est ${why === 'illisible' ? 'illisible' : 'invérifiable'}, et pourrait le citer.`
-          : `${head} : il est aussi rangé dans l’espace chiffré « ${other ? name(other) : '?'} », verrouillé. Ouvrez « ${other ? name(other) : '?'} » : il y sera gardé.`) + tail,
+          : shared
+            ? `${head} : il est aussi rangé dans l’espace chiffré « ${o} », verrouillé, qui le garde chiffré. Ouvrez « ${o} » pendant que « ${name(wsId)} » est ouvert : il deviendra commun.`
+            : `${head} : il est aussi rangé dans l’espace chiffré « ${o} », verrouillé. Ouvrez « ${o} » : il y sera gardé.`) + tail,
         'info',
       );
   }

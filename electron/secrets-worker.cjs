@@ -174,7 +174,7 @@ function capInfo(ws) {
         }
         lists = spacesKit.capsuleCitesOf(parsed || {});
       }
-      c.info = { gen: o.gen, legacy: !!o.legacy, holds: new Set(lists.h), ranges: new Set(lists.r), shared: lists.s ? new Set(lists.s) : null, released: spacesKit.cleanReleased(o.released || {}) };
+      c.info = { gen: o.gen, legacy: !!o.legacy, holds: new Set(lists.h), ranges: new Set(lists.r), shared: lists.s ? new Set(lists.s) : null, shares: lists.p || [], released: spacesKit.cleanReleased(o.released || {}) };
     } catch (e) {
       if (e && e.code === 'MG_SPACE_LOCKED') throw e;
       c.err = String((e && e.message) || e);
@@ -187,6 +187,9 @@ function capInfo(ws) {
  * des générations (spaces-anchor.json, hors de la base), dont chaque entrée porte un HMAC de la clé
  * maîtresse. Suspecte : repère invalide, repère plus récent que la capsule, ou repère absent alors qu'une
  * capsule de la base a une génération (une capsule sans génération et sans repère : base d'avant la 3.63).
+ * Capsule sans génération et sans entrée au repère : pas encore mise à niveau (écrite par la 3.62, qui
+ * n'écrit ni génération ni repère) — c'est l'état attendu au premier lancement après la mise à jour, même
+ * quand un autre espace, déjà ouvert, a reçu sa génération : pas suspecte (voir openSpaceContent).
  */
 function suspectOf(ws, anchors) {
   const c = capInfo(ws);
@@ -196,6 +199,7 @@ function suspectOf(ws, anchors) {
     if (!spacesKit.isGen(a.n) || !macEq(spacesKit.genMac(needSk(), ws, a.n), a.mac)) return 'repère invalide';
     return a.n > c.info.gen ? 'plus ancienne' : null;
   }
+  if (c.info.legacy) return null;
   for (const w of caps.keys()) {
     const o = capInfo(w);
     if (o && o.info && o.info.gen > 0) return 'repère absent';
@@ -446,6 +450,21 @@ const ops = {
     for (const w of caps.keys()) if (capInfo(w).err) bad.push(w);
     for (const id of Array.isArray(ids) ? ids : []) out[id] = [...caps.keys()].filter((w) => !bad.includes(w) && citesId(capInfo(w).info, id));
     return { citing: out, bad };
+  },
+  /**
+   * Partages gardés (« p », voir spacesKit.sharePairs) des capsules autres que `except`, lisibles et non
+   * suspectes : [rangement ordinaire, « nature:id »]. Un doute sur une capsule n'y ajoute rien (il ne peut
+   * que garder chiffré ce qu'elle garde).
+   */
+  spShares({ except, anchors }) {
+    const out = [];
+    for (const w of caps.keys()) {
+      if (w === except) continue;
+      const c = capInfo(w);
+      if (!c || c.err || suspectOf(w, anchors)) continue;
+      for (const pair of c.info.shares) out.push(pair);
+    }
+    return out;
   },
   /** État de chaque capsule (génération, suspecte ou non : voir suspectOf), sans rien de son contenu. */
   spCapsuleStates({ anchors }) {

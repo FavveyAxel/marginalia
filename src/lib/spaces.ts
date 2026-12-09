@@ -62,11 +62,13 @@ export interface Capsule {
    */
   left?: string[];
   /**
-   * Rangements dans un espace ordinaire faits par la personne (geste de partage) pour un élément que
-   * l'espace garde (épinglé) : authentifiés ici, ils ne sont pas écartés à l'ouverture et leur partage vaut
-   * encore aux ouvertures suivantes (l'élément sort dès que plus rien ne l'épingle).
+   * Partages gardés : [rangement dans un espace ordinaire, « nature:id »] faits par la personne (geste de
+   * partage) pour un élément que l'espace garde encore (épinglé : un autre espace chiffré, verrouillé, le
+   * contient aussi). Authentifiés ici, ils valent aux ouvertures suivantes de cet espace ET de tout autre
+   * espace qui contient l'élément (le processus principal les lui passe), tant que CE rangement existe sous
+   * cette nature : l'élément sort dès que plus rien ne l'épingle.
    */
-  shareItems?: string[];
+  shareItems?: [string, string][];
 }
 /** Mots du dictionnaire d'une capsule : bornés (texte venu du disque). */
 export const MAX_SPACE_WORDS = 5000;
@@ -151,8 +153,8 @@ export interface SpaceSticky {
   open?: Set<string>;
   /** Retraits notés dans la capsule (« nature:id », voir Capsule.left). */
   left?: Set<string>;
-  /** Rangements ordinaires de partage authentifiés par la capsule (voir Capsule.shareItems). */
-  shareItems?: Set<string>;
+  /** Partages gardés authentifiés (cette capsule et les autres) : rangement ordinaire → « nature:id » (voir Capsule.shareItems). */
+  shareItems?: Map<string, string>;
 }
 const HELD_KINDS = [
   ['books', 'book'],
@@ -185,7 +187,9 @@ export function capsuleHeld(c: Capsule): Set<string> {
 export function pinnedOf(g: SpaceSticky | undefined): Set<string> {
   const out = new Set<string>();
   if (!g?.alsoIn) return out;
-  for (const [id, ws] of Object.entries(g.alsoIn)) if (ws.some((w) => !g.open?.has(w))) out.add(id);
+  // Seulement ce que l'espace tient : un élément commun (partage authentifié, ou commun à l'ouverture) n'est
+  // jamais tiré dans l'espace parce qu'une autre capsule, verrouillée ou douteuse, le citerait.
+  for (const [id, ws] of Object.entries(g.alsoIn)) if (ws.some((w) => !g.open?.has(w)) && (g.held.has(kindKey('draft', id)) || g.held.has(kindKey('book', id)))) out.add(id);
   return out;
 }
 /**
@@ -325,7 +329,7 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
   let exits = new Set<string>();
   let shares = new Set<string>();
   let released = new Set<string>();
-  const keptShares = new Set<string>();
+  const keptShares = new Map<string, string>();
   const stick = (set: Set<string>, kind: string, exists: (id: string) => boolean) => {
     if (!g) return;
     for (const key of g.held) {
@@ -347,9 +351,11 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
     // « Annuler »), l'élément revient dans la capsule. Un autre rangement du même élément ne compte pas.
     const plainById = new Map(plainItems.map((i) => [i.id, kindKey(i.kind, i.refId)]));
     const shareItems = new Map<string, string>([...x.shares].filter(([item, key]) => plainById.get(item) === key));
-    for (const item of g.shareItems ?? []) if (plainById.has(item)) shareItems.set(item, plainById.get(item)!);
+    // Partages gardés authentifiés (cette capsule ou une autre) : seulement si CE rangement existe encore,
+    // sous la nature authentifiée (un rangement réécrit dans db.json vers un autre élément ne compte pas).
+    for (const [item, key] of g.shareItems ?? []) if (plainById.get(item) === key) shareItems.set(item, key);
     shares = new Set(shareItems.values());
-    for (const [item, key] of shareItems) if (g.held.has(key) && pinned.has(idOf(key))) keptShares.add(item);
+    for (const [item, key] of shareItems) if (g.held.has(key) && pinned.has(idOf(key))) keptShares.set(item, key);
     released = new Set([...(x.released ?? [])].filter((k) => shares.has(kindKey('map', k))));
     // Retrait : vaut pour un rangement que la capsule authentifie ou que la personne a fait pendant la
     // session, tant qu'il reste retiré de l'espace (« Annuler » le remet : le geste ne vaut plus) et que
@@ -474,15 +480,24 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
     activity: db.activity.filter(about),
     mapVersions: (db.mapVersions ?? []).filter((v) => maps.has(v.mapKey) || (!!memory && (memory.entries.has(v.id) || memory.ids.has(v.mapKey)))),
     // Partages : authentifiés (capsule) ou décidés par un geste de cette session ; sans mémoire d'espace
-    // (fonction appelée seule), d'après les rangements.
+    // (fonction appelée seule), d'après les rangements. Ranger dans l'espace ouvert un élément COMMUN (que
+    // la capsule ne tenait pas à l'ouverture) déjà rangé dans un espace ordinaire est aussi un geste : la
+    // personne voit un élément commun et choisit de l'avoir aussi ici ; il reste commun, rangé là où il est
+    // (comme en 3.62). Noté ici, il l'est dans la capsule au prochain enregistrement.
     shared: [
       ...new Set(
         wsItems
-          .filter((i) => (i.kind === 'draft' || i.kind === 'book') && !drafts.has(i.refId) && !books.has(i.refId) && (g ? g.shared.has(i.refId) || shares.has(kindKey(i.kind, i.refId)) : elsewhere.has(`${i.kind}:${i.refId}`)))
+          .filter(
+            (i) =>
+              (i.kind === 'draft' || i.kind === 'book') &&
+              !drafts.has(i.refId) &&
+              !books.has(i.refId) &&
+              (g ? g.shared.has(i.refId) || shares.has(kindKey(i.kind, i.refId)) || (!g.held.has(kindKey(i.kind, i.refId)) && elsewhere.has(kindKey(i.kind, i.refId))) : elsewhere.has(`${i.kind}:${i.refId}`)),
+          )
           .map((i) => i.refId),
       ),
     ].sort(),
-    ...(g ? { stuck: [...stuck].sort(), absorbed: [...absorbed].sort(), ...(left.size ? { left: [...left].sort() } : {}), ...(keptShares.size ? { shareItems: [...keptShares].sort() } : {}) } : {}),
+    ...(g ? { stuck: [...stuck].sort(), absorbed: [...absorbed].sort(), ...(left.size ? { left: [...left].sort() } : {}), ...(keptShares.size ? { shareItems: [...keptShares].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)) } : {}) } : {}),
   };
 }
 
@@ -551,7 +566,7 @@ export function parseCapsule(json: string, wsId: string): Capsule | null {
   if (Array.isArray(raw.stuck)) out.stuck = raw.stuck.filter((x): x is string => typeof x === 'string');
   if (Array.isArray(raw.absorbed)) out.absorbed = raw.absorbed.filter((x): x is string => typeof x === 'string');
   if (Array.isArray(raw.left)) out.left = raw.left.filter((x): x is string => typeof x === 'string');
-  if (Array.isArray(raw.shareItems)) out.shareItems = raw.shareItems.filter((x): x is string => typeof x === 'string');
+  if (Array.isArray(raw.shareItems)) out.shareItems = raw.shareItems.filter((x): x is [string, string] => Array.isArray(x) && x.length === 2 && typeof x[0] === 'string' && typeof x[1] === 'string');
   if (Array.isArray(raw.dictionary)) out.dictionary = [...new Set(raw.dictionary.filter(isSpaceWord))].slice(0, MAX_SPACE_WORDS);
   return out;
 }
@@ -562,13 +577,14 @@ export function mergeCapsule(db: Database, c: Capsule): Database {
   const rec = out as unknown as Record<string, unknown>;
   // Rangements et groupes de l'espace : ceux de la capsule seulement. Ceux que la base commune (en clair)
   // attribue à l'espace sans que la capsule les authentifie ne sont pas repris (voir foreignEntries), sauf
-  // ceux d'un élément commun (voir lateEntries). Rangements ordinaires d'un élément que la capsule tient,
-  // sans partage authentifié : pas repris non plus (voir strayEntries).
+  // ceux d'un élément commun (voir lateEntries). Les rangements des espaces ORDINAIRES sont tous gardés,
+  // authentifiés ou non : un rangement ordinaire non authentifié d'un élément que la capsule tient n'est
+  // pas un partage (l'élément reste chiffré, voir SpaceSticky), mais il n'est jamais retiré ni caché.
   const mineOnly = <T extends { id: string; workspaceId: string }>(list: T[], keep: { id: string }[]) => {
     const ok = new Set(keep.map((x) => x.id));
     return list.some((x) => x.workspaceId === c.wsId && !ok.has(x.id)) ? list.filter((x) => x.workspaceId !== c.wsId || ok.has(x.id)) : list;
   };
-  const drop = new Set([...foreignEntries(db, c), ...strayEntries(db, c)].map((i) => i.id));
+  const drop = new Set(foreignEntries(db, c).map((i) => i.id));
   out.wsItems = drop.size ? db.wsItems.filter((i) => !drop.has(i.id)) : db.wsItems;
   out.groups = mineOnly(db.groups, c.groups);
   db = out;
@@ -618,8 +634,9 @@ export function allForeign(db: Database, c: Capsule): WorkspaceItem[] {
 /**
  * Rangement dans l'espace, absent de la capsule, d'un élément COMMUN que l'espace ne garde pas : ce que
  * faisait une version précédente (bd0055e et avant) quand la personne rangeait un document dans l'espace
- * verrouillé (le rangement attendait l'ouverture dans la base commune). Repris : l'élément entre dans la
- * capsule à l'enregistrement suivant (sens sûr : du commun vers le chiffré), et c'est dit. Rien ne permet
+ * verrouillé (le rangement attendait l'ouverture dans la base commune). Repris, comme en 3.62 : rangé aussi
+ * dans un espace ordinaire, l'élément reste commun (voir `shared` dans spaceScope) ; sinon il entre dans
+ * la capsule à l'enregistrement suivant (sens sûr : du commun vers le chiffré). C'est dit. Rien ne permet
  * de le distinguer d'un rangement ajouté par quelqu'un d'autre ; repris, il ne peut que cacher un élément
  * commun tant que l'espace est verrouillé, jamais faire sortir ce que l'espace garde (il ne nomme rien de
  * ce que la capsule tient, et son retrait ne vaut geste qu'à partir de la session suivante, authentifié).
@@ -639,17 +656,5 @@ export const foreignEntries = (db: Database, c: Capsule): WorkspaceItem[] => {
   const late = new Set(lateEntries(db, c).map((i) => i.id));
   return allForeign(db, c).filter((i) => !late.has(i.id));
 };
-/**
- * Rangements dans un espace ORDINAIRE d'un élément que la capsule garde, sans partage authentifié
- * (Capsule.shareItems) : la base commune seule les a mis là (un partage fait par la personne fait sortir
- * l'élément de la capsule, ou, épinglé, est noté dans shareItems). Écartés à l'ouverture, et c'est dit.
- */
-export function strayEntries(db: Database, c: Capsule): WorkspaceItem[] {
-  const sealed = new Set(db.workspaces.filter((w) => w.encrypted).map((w) => w.id));
-  const keeps = capsuleKeepsKeys(c);
-  const ok = new Set(c.shareItems ?? []);
-  return db.wsItems.filter((i) => i.workspaceId !== c.wsId && !sealed.has(i.workspaceId) && keeps.has(kindKey(i.kind, i.refId)) && !ok.has(i.id));
-}
-
 /** Nombre d'éléments visibles d'une capsule (résumé dans l'interface). */
 export const capsuleCount = (c: Capsule): number => c.books.length + c.drafts.length + c.plans.length + c.arguments.length + c.studies.length + Object.keys(c.maps).length;

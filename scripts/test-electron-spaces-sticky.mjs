@@ -26,7 +26,7 @@
 //      elle le reste après la suppression de l'écrit et du concept ; rangée par la personne dans un espace
 //      ordinaire, elle redevient commune (dit).
 //   20. partage d'un élément qu'un autre espace chiffré verrouillé range : gardé, et c'est dit.
-//   21, 22. rangement ordinaire forgé de ce que P contient : écarté à l'ouverture (dit) ; le même, apparu
+//   21, 22. rangement ordinaire forgé de ce que P contient : gardé mais pas un partage, l'élément reste chiffré (dit) ; le même, apparu
 //      sans geste pendant la session, déplacé par la personne vers un autre espace ordinaire (barre de
 //      sélection, « Déplacer vers… ») : rien ne sort (un déplacement entre espaces ordinaires est neutre).
 //   23. partage puis « Annuler » ou retrait, alors qu'un autre rangement ordinaire du même écrit existe :
@@ -890,9 +890,12 @@ try {
     await H.capture();
     ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
     await H.idle();
-    const told = await H.said(/rangeait dans « Ordinaire »/);
-    ok(!!told && /a pu être modifiée/.test(told) && /ne confirme pas/.test(told) && /BOOKSECRET|CONFIDENTIEL/.test(told), `${tag} : rangement ordinaire forgé écarté, et c’est dit (l’élément nommé, P ouvert, comme les autres avis d’ouverture)`, told);
-    ok(!(await H.st(() => window.__store.getState().wsItems.some((i) => i.id === 'wsEvilO'))), `${tag} : le rangement forgé n’est pas montré`);
+    // (Livre : déjà signalé, et noté dans la capsule, à cause de la fiche commune faite plus haut ; rien de
+    // nouveau à dire. Écrit : signalé à cette ouverture.)
+    const told = mode === 'draft' ? await H.said(/ne confirme pas/) : 'livre déjà signalé';
+    ok(!!told && (mode !== 'draft' || (/a pu être modifiée/.test(told) && /CONFIDENTIEL/.test(told))), `${tag} : rangement ordinaire forgé : pas un partage, l’élément reste chiffré${mode === 'draft' ? ', et c’est dit (l’élément nommé, P ouvert)' : ''}`, told);
+    // Revue 9 : un rangement ordinaire n'est jamais retiré ni caché parce qu'il n'est pas authentifié.
+    ok(await H.st(() => window.__store.getState().wsItems.some((i) => i.id === 'wsEvilO')), `${tag} : le rangement forgé reste (montré, P ouvert), sans être un partage`);
     // Le même rangement, apparu sans geste pendant la session : déplacé avec tout O vers O2 (barre de sélection).
     await plantNow(H, O, kind, X, 'wsLateO');
     await H.st((O) => window.__store.getState().navigate({ name: 'workspace', workspaceId: O, groupId: null }), O);
@@ -934,7 +937,7 @@ try {
     await H.idle();
     await H.st((O) => window.__store.getState().navigate({ name: 'workspace', workspaceId: O, groupId: null }), O);
     await wait(800);
-    ok((await H.page.locator('[data-sel-id="wsEvilO"]').count()) === 0, `${tag} : le rangement forgé n’apparaît pas dans O`);
+    ok((await H.page.locator('[data-sel-id="wsEvilO"]').count()) > 0, `${tag} : revue 9 : le rangement forgé reste dans O (montré, P ouvert), sans être un partage`);
     await plantNow(H, O, 'draft', X, 'wsLateO');
     await H.page.waitForSelector('[data-sel-id="wsLateO"]', { timeout: 15000 });
     await H.page.click('[data-sel-id="wsLateO"]', { button: 'right' });
@@ -964,7 +967,7 @@ try {
     ok(await H.unlockUi(P), `${tag} : P déverrouillé`);
     await H.idle();
     if (forged) {
-      ok(!(await H.st(() => window.__store.getState().wsItems.some((i) => i.id === 'wsEvilO2'))), `${tag} : rangement forgé (disque) écarté`);
+      ok(await H.st(() => window.__store.getState().wsItems.some((i) => i.id === 'wsEvilO2')), `${tag} : revue 9 : rangement forgé (disque) gardé, sans être un partage`);
       await plantNow(H, O2, 'draft', X, 'wsLateO2');
     }
     await H.addTo(O, X);

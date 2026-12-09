@@ -8,9 +8,11 @@
 //      multiple) et par moveItems quand le rangement déplacé vient d'un espace chiffré. Le partage est lié
 //      au rangement que le geste crée, et ne vaut que tant qu'il existe. Déplacer un rangement d'un espace
 //      ordinaire à un autre est neutre : il garde son identifiant (et donc son partage, s'il en a un), il
-//      n'en crée pas. Un rangement ordinaire d'un élément tenu que ni la capsule (« shareItems ») ni un
-//      geste n'authentifie est écarté à l'ouverture (dit une fois), comme un rangement de l'espace que la
-//      capsule ne confirme pas (voir foreignEntries).
+//      n'en crée pas. Un rangement ordinaire d'un élément tenu que ni un geste ni une capsule (« shareItems »,
+//      la sienne ou celle d'un autre espace qui contient l'élément) n'authentifie n'est pas un partage :
+//      l'élément reste chiffré, le rangement reste dans la base (jamais retiré ni caché ; il montre
+//      l'élément l'espace ouvert, le cadenas l'espace verrouillé), et son retrait ou son déplacement ne
+//      vaut pas geste.
 //   2. Retirer CET élément d'un espace chiffré : noteRemoval, appelé par store.removeFromWorkspace,
 //      store.removeManyFromWorkspace et moveItems.
 //   3. Retirer le chiffrement de l'espace : store.spaceUnsealed (tout le contenu devient commun ; refusé

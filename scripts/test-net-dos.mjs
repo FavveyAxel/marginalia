@@ -8,8 +8,9 @@
 //     une connexion authentifiée sort du compte ;
 //  D. de bout en bout, réglages de production (aucun délai raccourci) : un vrai destinataire et un vrai
 //     invité réussissent du premier coup pendant qu'un attaquant renouvelle sans cesse des /open (16
-//     adresses), des connexions muettes (4 adresses × 16), des connexions qui envoient un octet (16 × 16,
-//     renouvelées toutes les 2,5 s) et des preuves fausses (64 adresses) ;
+//     adresses), des connexions muettes (4 adresses × 16) et des preuves fausses (64 adresses), avec, tour
+//     à tour, des connexions qui envoient un octet (16 × 16, renouvelées toutes les 2,5 s) puis des requêtes
+//     au corps jamais envoyé (17 × 16, idem) ;
 //  E. seau global VIDÉ (débit réduit à 10 par seconde pour le vider avec 200 adresses) : débit vérifié
 //     mesuré, code jamais fermé, et un vrai destinataire passe dès que l'attaque cesse (risque résiduel).
 // Ports 6136 à 6139. Lancer : node scripts/test-net-dos.mjs
@@ -145,10 +146,15 @@ const get = (port, src, p = '/') =>
 {
   const srv = http.createServer((req, res) => {
     if (req.url === '/grant') sockets.grant(req.socket);
-    res.writeHead(200, { connection: 'keep-alive' });
-    res.end('ok');
+    const reply = () => {
+      res.writeHead(200, { connection: 'keep-alive' });
+      res.end('ok');
+    };
+    // Comme readJson : un POST attend son corps avant de répondre.
+    if (req.method === 'POST') (req.resume(), req.on('end', reply));
+    else reply();
   });
-  const sockets = W.guardConnections(srv, { perAddress: 4, preTotal: 8, total: 12, quietMs: 100, partialMs: 600, keepMs: 1500, headersMs: 1200 });
+  const sockets = W.guardConnections(srv, { perAddress: 4, preTotal: 8, total: 12, quietMs: 100, partialMs: 600, busyMs: 400, keepMs: 1500, headersMs: 1200, bodyMs: 1000 });
   await new Promise((r) => srv.listen(6136, '127.0.0.1', r));
   const a = await idle(6136, '127.0.0.2', 10);
   await wait(50);
@@ -200,7 +206,7 @@ const get = (port, src, p = '/') =>
   // Connexion gardée ouverte qui enchaîne les requêtes sans jamais s'authentifier : toujours occupée, elle
   // cède pourtant sa place une fois ouverte depuis plus de keepMs (un vrai client fait une requête par connexion).
   const chatty = await idle(6136, '127.0.0.7', 4);
-  const timers = chatty.map((k) => setInterval(() => !k.destroyed && k.write('GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n'), 100));
+  const timers = chatty.map((k) => setInterval(() => !k.destroyed && k.write('GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n'), 40));
   for (const k of chatty) k.on('data', () => {});
   await wait(700);
   const early2 = await idle(6136, '127.0.0.7', 1);
@@ -213,7 +219,35 @@ const get = (port, src, p = '/') =>
   for (const t of timers) clearInterval(t);
   for (const k of [...chatty, ...early2, ...late2]) k.destroy();
   await wait(1300);
-  ok(W.GUARD_LAN.headersMs === 2000 && W.GUARD_LAN.partialMs === 250 && W.GUARD_IROH.headersMs === 10000 && W.GUARD_IROH.partialMs === 1000, 'délais par défaut : réseau local 250 ms (place) / 2 s (coupure), iroh 1 s / 10 s', { lan: W.GUARD_LAN, iroh: W.GUARD_IROH });
+  // En-têtes complets, corps annoncé jamais envoyé (requête « en cours » sans fin) : la place se libère
+  // au-delà de busyMs sous pression, et la requête est coupée au délai de la requête (bodyMs) de toute façon.
+  const POST = 'POST /lent HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n';
+  const held = await idle(6136, '127.0.0.8', 4);
+  for (const k of held) k.write(POST);
+  await wait(200);
+  const early3 = await idle(6136, '127.0.0.8', 1);
+  await wait(50);
+  ok(alive(held).length === 4 && alive(early3).length === 0, 'corps jamais envoyé, requêtes en cours depuis 250 ms (< busyMs) : gardées, la nouvelle connexion est refusée', { held: alive(held).length });
+  await wait(300);
+  const late3 = await idle(6136, '127.0.0.8', 1);
+  await wait(50);
+  ok(alive(held).length === 3 && alive(late3).length === 1, 'corps jamais envoyé depuis 600 ms (> busyMs) : la plus ancienne requête cède sa place', { held: alive(held).length });
+  await wait(600);
+  ok(alive(held).length === 0, 'corps jamais envoyé : coupé au délai de la requête (bodyMs), même sans pression', { held: alive(held).length });
+  for (const k of [...early3, ...late3]) k.destroy();
+  await wait(1300);
+  // Téléphone lent hors inondation : corps envoyé 700 ms après les en-têtes (> busyMs, < bodyMs) → servi.
+  const slowp = await idle(6136, '127.0.0.9', 1);
+  let ans2 = '';
+  slowp[0].on('data', (d) => (ans2 += d));
+  slowp[0].write(POST);
+  await wait(700);
+  slowp[0].write('x'.repeat(100));
+  await wait(150);
+  ok(/^HTTP\/1\.1 200/.test(ans2), 'hors inondation, corps lent (700 ms) : servi, jamais coupé avant le délai de la requête');
+  slowp[0].destroy();
+  await wait(300);
+  ok(W.GUARD_LAN.headersMs === 2000 && W.GUARD_LAN.partialMs === 250 && W.GUARD_LAN.busyMs === 500 && W.GUARD_LAN.bodyMs === 5000 && W.GUARD_IROH.headersMs === 10000 && W.GUARD_IROH.partialMs === 1000 && W.GUARD_IROH.busyMs === 2000, 'délais par défaut : réseau local 250 ms / 500 ms (place), 2 s / 5 s (coupure) ; iroh plus longs', { lan: W.GUARD_LAN, iroh: W.GUARD_IROH });
   // Connexion authentifiée : sort des places d'avant l'accès (une provenance peut alors en rouvrir).
   const ka = new http.Agent({ keepAlive: true, maxSockets: 1, localAddress: '127.0.0.5' });
   const g = await new Promise((res) => http.get({ host: '127.0.0.1', port: 6136, path: '/grant', agent: ka }, (x) => (x.resume(), x.on('end', () => res(x.statusCode)))).on('error', () => res(0)));
@@ -227,7 +261,7 @@ const get = (port, src, p = '/') =>
 }
 
 // ═════════════ D. De bout en bout, réglages de production ═════════════
-async function attack(port, prefix, { opens = true, conns = true, proofs = true } = {}) {
+async function attack(port, prefix, { opens = true, conns = true, proofs = true, talk = false, held = false } = {}) {
   let stop = false;
   const stats = { opens: 0, conns: 0, proofs: 0 };
   const req = (src, method, p, body) =>
@@ -258,7 +292,7 @@ async function attack(port, prefix, { opens = true, conns = true, proofs = true 
         }
       })());
   // 16 adresses × 16 connexions qui envoient UN octet et vivent 2,5 s (l'attaque qui bloquait toutes les places).
-  if (conns)
+  if (talk)
     for (let s = 0; s < 16; s++)
       for (let k = 0; k < 16; k++)
         loops.push((async () => {
@@ -272,6 +306,26 @@ async function attack(port, prefix, { opens = true, conns = true, proofs = true 
               sock.on('close', () => (clearTimeout(t), r()));
               if (sock.destroyed) r();
             });
+            await wait(100); // comme les scripts de revue : sans pause, l'attaquant (même processus) affame le serveur
+          }
+        })());
+  // 17 adresses × 16 connexions aux en-têtes complets (POST /open, Content-Length 100) dont le corps ne vient
+  // jamais, renouvelées toutes les 2,5 s (l'attaque qui gardait toutes les places « en cours »).
+  if (held)
+    for (let s = 0; s < 17; s++)
+      for (let k = 0; k < 16; k++)
+        loops.push((async () => {
+          await wait((k * 2500) / 16);
+          while (!stop) {
+            const [sock] = await idle(port, `127.0.5.${s + 1}`, 1);
+            if (!sock.destroyed) sock.write(`POST ${prefix}open HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n`);
+            stats.held = (stats.held || 0) + 1;
+            await new Promise((r) => {
+              const t = setTimeout(() => sock.destroy(), 2500);
+              sock.on('close', () => (clearTimeout(t), r()));
+              if (sock.destroyed) r();
+            });
+            await wait(100);
           }
         })());
   // Preuves fausses depuis 64 adresses, aussi vite que le serveur les accepte : 192 en rafale puis 6,4 par
@@ -291,11 +345,16 @@ async function attack(port, prefix, { opens = true, conns = true, proofs = true 
   await wait(3500);
   return { stats, stop: async () => ((stop = true), await Promise.all(loops)) };
 }
-{
+// Chaque attaque qui garde des places (un octet ; corps jamais envoyé) à l'échelle des scripts de revue,
+// en plus des /open, connexions muettes et preuves fausses. Toutes ensemble (≈ 670 connexions d'avant
+// l'accès pour 256 places, renouvelées en 100 ms, dans le même processus que le serveur) dépassent ce que
+// les délais peuvent départager : voir le risque résiduel de guardConnections.
+const HOLDERS = { talk: 'connexions à un octet (16 × 16)', held: 'requêtes au corps jamais envoyé (17 × 16)' };
+for (const holder of Object.keys(HOLDERS)) {
   const sev = [];
   const snd = S.createShareSender({ emit: (e) => sev.push(e), port: 6137, udpPort: 6138, scrypt: COST });
   const st = await snd.start({ bytes: Buffer.from('à recevoir'), meta: { title: 't' } });
-  const atk = await attack(st.port, '/mg-share/v2/');
+  const atk = await attack(st.port, '/mg-share/v2/', { [holder]: true });
   const res = [];
   for (let i = 0; i < 5; i++) {
     const rcv = S.createShareReceiver({ scrypt: COST, udpPort: 6138, targets: () => ['127.0.0.1'] }); // délais de production
@@ -309,30 +368,30 @@ async function attack(port, prefix, { opens = true, conns = true, proofs = true 
     await wait(1000);
   }
   await atk.stop();
-  ok(res.every((r) => r.ok && r.ms < 3000), `envoi : 5 destinataires sur 5 réussissent du premier coup pendant l’attaque (${atk.stats.opens} /open, ${atk.stats.conns} connexions muettes, ${atk.stats.talk} connexions à un octet, ${atk.stats.proofs} preuves fausses)`, res);
+  ok(res.every((r) => r.ok && r.ms < 3000), `envoi, ${HOLDERS[holder]} : 5 destinataires sur 5 réussissent du premier coup (${atk.stats.opens} /open, ${atk.stats.conns} connexions muettes, ${atk.stats.talk || atk.stats.held} connexions qui gardent une place, ${atk.stats.proofs} preuves fausses)`, res);
   ok(atk.stats.proofs > 50 + 5 * 10, 'envoi : plus de preuves fausses vérifiées que l’ancien seau global n’en admettait (il aurait bloqué les codes justes)', atk.stats.proofs);
   ok(snd.isOpen() && !sev.some((e) => e.type === 'stopped'), 'envoi : jamais fermé par les preuves fausses');
   snd.stop();
-}
-{
+  await wait(300);
   const host = C.createCollabHost({ emit: () => {}, port: 6139, udpPort: 6138, scrypt: COST });
-  const st = await host.start({ meta: { title: 't' }, profile: { name: 'H' } });
-  const atk = await attack(st.port, '/mg-collab/v2/');
-  const res = [];
+  const hst = await host.start({ meta: { title: 't' }, profile: { name: 'H' } });
+  const atk2 = await attack(hst.port, '/mg-collab/v2/', { [holder]: true });
+  const res2 = [];
   for (let i = 0; i < 5; i++) {
     const g = C.createCollabGuest({ emit: () => {}, scrypt: COST });
     const t0 = Date.now();
-    const e = await errOf(g.find(st.code, { manualAddress: `127.0.0.1:${st.port}`, profile: { name: 'L' + i } }));
-    res.push({ ok: !e, err: e && e.code, ms: Date.now() - t0 });
+    const e = await errOf(g.find(hst.code, { manualAddress: `127.0.0.1:${hst.port}`, profile: { name: 'L' + i } }));
+    res2.push({ ok: !e, err: e && e.code, ms: Date.now() - t0 });
     for (const q of host.info().requests) host.reject(q.reqId);
     g.leave();
     await wait(1000);
   }
-  await atk.stop();
-  ok(res.every((r) => r.ok && r.ms < 3000), `travail à plusieurs : 5 invités sur 5 trouvent la session du premier coup pendant l’attaque (${atk.stats.opens} /open, ${atk.stats.conns} connexions muettes, ${atk.stats.talk} connexions à un octet, ${atk.stats.proofs} preuves fausses)`, res);
-  ok(atk.stats.proofs >= 64, 'travail à plusieurs : 64 adresses de preuves fausses vérifiées', atk.stats.proofs);
+  await atk2.stop();
+  ok(res2.every((r) => r.ok && r.ms < 3000), `travail à plusieurs, ${HOLDERS[holder]} : 5 invités sur 5 trouvent la session du premier coup (${atk2.stats.opens} /open, ${atk2.stats.conns} connexions muettes, ${atk2.stats.talk || atk2.stats.held} connexions qui gardent une place, ${atk2.stats.proofs} preuves fausses)`, res2);
+  ok(atk2.stats.proofs >= 64, 'travail à plusieurs : 64 adresses de preuves fausses vérifiées', atk2.stats.proofs);
   ok(host.info().codeState === 'open', 'travail à plusieurs : code jamais fermé par les preuves fausses');
   host.stop();
+  await wait(300);
 }
 // ═════════════ E. Seau global vidé (risque résiduel) ═════════════
 {

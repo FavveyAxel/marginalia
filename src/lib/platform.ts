@@ -493,6 +493,11 @@ export interface SpacesStatus {
 /** Un seul mot de passe pour tous les espaces chiffrés ; chacun se verrouille séparément. */
 export interface SpacesApi {
   status(): Promise<SpacesStatus>;
+  /**
+   * Livres et écrits cités mais absents de l'interface : espace chiffré verrouillé auquel la base
+   * (spaceOwners, en clair, non authentifié) attribue leurs fichiers. Indice d'affichage seulement.
+   */
+  heldBy?(ids: string[]): Promise<Record<string, string>>;
   /** Choisit le mot de passe commun ; la clé de secours n'est rendue que cette fois. */
   setup(password: string): Promise<{ ok: true; recoveryKey: string } | { ok: false; error: string }>;
   /** Mot de passe ou clé de secours ; rend le contenu de l'espace (capsule JSON), null s'il est encore vide. */

@@ -12,6 +12,7 @@ import { CenterNode } from './center';
 import { FoldToggle, type FoldData } from './fold';
 import { PortalNode, ReuseBadge } from './portal';
 import { DocNode } from './docNode';
+import { LockedRef, useLockedRef, useLockedRefs } from '../../spaces/LockedRef';
 
 const sides: [Position, string][] = [
   [Position.Top, 't'],
@@ -56,8 +57,24 @@ export function ExtractNode({ id, data, selected }: NodeProps) {
   const d = data as ExtractData;
   const h = d.highlight;
   const conceptNames = useStore(useShallow((s) => (h ? (h.conceptIds.map((cid) => s.concepts.find((c) => c.id === cid)?.name).filter(Boolean) as string[]) : [])));
+  const conceptIds = useStore(useShallow((s) => (h ? h.conceptIds.filter((cid) => !s.concepts.some((c) => c.id === cid)) : [])));
+  const lockedConcepts = useLockedRefs('concept', conceptIds, () => false);
+  const locked = useLockedRef('highlight', d.highlightId, !!h);
   const text = (h?.text ?? '').replace(/\s+/g, ' ').trim();
   const [pRef, m] = useClamp(text);
+  if (!h && locked) {
+    // Extrait tenu par un espace chiffré verrouillé : un cadenas, ni texte ni livre.
+    return (
+      <div className="map-node map-extract map-locked" style={{ '--c': 'var(--faint)' } as CSSProperties} data-testid="map-locked-extract">
+        <div className="map-node-head">
+          <span className="map-node-cat">Extrait</span>
+        </div>
+        <LockedRef wsId={locked.wsId} refKind="highlight" />
+        <Handles />
+        <FoldToggle fold={(data as { fold?: FoldData }).fold} />
+      </div>
+    );
+  }
   if (!h) {
     return (
       <div className="map-node map-extract missing" style={{ '--c': 'var(--faint)' } as CSSProperties}>
@@ -116,10 +133,13 @@ export function ExtractNode({ id, data, selected }: NodeProps) {
           {h.noteKind && <b>{NOTE_KIND_BY_ID[h.noteKind].label}</b>} {h.note}
         </p>
       )}
-      {conceptNames.length > 0 && (
+      {conceptNames.length + lockedConcepts.length > 0 && (
         <div className="map-node-concepts">
           {conceptNames.map((n) => (
             <span key={n}>{n}</span>
+          ))}
+          {lockedConcepts.map((c) => (
+            <LockedRef key={c.id} wsId={c.wsId} refKind="concept" variant="chip" />
           ))}
         </div>
       )}

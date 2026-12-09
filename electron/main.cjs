@@ -3874,6 +3874,23 @@ const spaceOps = {
     return { ...st, keysLost: st.keysLost || (!sp.ks && q > 0), quarantine: q, busy: !!upkeep.job };
   },
   /**
+   * Affichage seulement (marque « Élément chiffré », src/features/spaces/LockedRef.tsx) : pour chaque
+   * identifiant demandé (livre, écrit cité par un élément commun et absent de l'interface), l'espace
+   * chiffré VERROUILLÉ auquel la base attribue ses fichiers (spaceOwners). Rien que db.json ne dise déjà en
+   * clair, et cette liste n'est pas authentifiée : un indice pour choisir quelle fenêtre de
+   * déverrouillage proposer, jamais une décision (rien n'est écrit, rien n'entre ni ne sort d'un espace).
+   */
+  async heldBy({ ids }) {
+    const out = {};
+    if (!Array.isArray(ids)) return out;
+    for (const id of ids.slice(0, 2000)) {
+      if (!spacesKit.isSpaceId(id)) continue;
+      const ws = sp.owners.get(id);
+      if (ws && sp.blobs.has(ws) && !sp.unlocked.has(ws)) out[id] = ws;
+    }
+    return out;
+  },
+  /**
    * Dossiers en quarantaine cités par la base commune ou par un espace ouvert : rendus lisibles
    * (mot de passe demandé si la clé n'est pas en mémoire). Rend le nombre de fichiers rendus et de
    * dossiers qui restent (cités nulle part).

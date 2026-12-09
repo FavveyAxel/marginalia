@@ -335,7 +335,7 @@ function Inner({ source, tools }: { source: MapSource; tools?: MapToolbarItem[] 
             : n.doc
               ? ({ doc: n.doc, central, fold } as DocData)
             : n.highlightId
-              ? ({ highlight: h, central, collapsed: n.collapsed, book: h ? bookTags.get(h.bookId) : undefined, fold } as ExtractData)
+              ? ({ highlight: h, highlightId: n.highlightId, central, collapsed: n.collapsed, book: h ? bookTags.get(h.bookId) : undefined, fold } as ExtractData)
               : n.kind
                 ? { text: n.text, kind: n.kind, fold }
                 : ({ text: n.text, central, color: n.color, fold } as IdeaData),

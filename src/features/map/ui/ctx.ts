@@ -26,6 +26,8 @@ export const useMapCtx = () => useContext(MapCtx) as MapUiCtx;
 
 export interface ExtractData extends Record<string, unknown> {
   highlight: Highlight | null;
+  /** Extrait cité (même absent de l'interface : supprimé, ou tenu par un espace chiffré verrouillé). */
+  highlightId?: string | null;
   central: boolean;
   /** Valeur mémorisée (absent : repli automatique si le texte dépasse 3 lignes). */
   collapsed: boolean | undefined;

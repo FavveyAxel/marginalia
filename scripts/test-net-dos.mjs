@@ -9,7 +9,8 @@
 //  C bis. débit d'ouverture par adresse : un appareil honnête n'est jamais refusé ; au-delà du débit, refus
 //     immédiat sans place ni éviction ni jeton pris ; 127.0.0.1 et connexions authentifiées hors débit ;
 //     table bornée, entrées périmées retirées ;
-//  C ter. côté client : ouverture coupée → « trouvé, mais n'a pas pu répondre », pas « introuvable » ;
+//  C ter. côté client : « trouvé, mais n'a pas pu répondre » seulement si l'indice correspondait (preuve
+//     coupée) ; ouverture coupée ou offre morte avec un code faux → « introuvable », délai de 10 s gardé ;
 //  D. de bout en bout, réglages de production (aucun délai raccourci) : un vrai destinataire et un vrai
 //     invité réussissent du premier coup pendant qu'un attaquant renouvelle sans cesse des /open (16
 //     adresses), des connexions muettes (4 adresses × 16) et des preuves fausses (64 adresses), avec, tour
@@ -20,6 +21,7 @@
 // Ports 6136 à 6139. Lancer : node scripts/test-net-dos.mjs
 import path from 'node:path';
 import net from 'node:net';
+import dgram from 'node:dgram';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -365,20 +367,23 @@ const get = (port, src, p = '/') =>
 }
 
 // ═════════════ C ter. Connexion refusée ou coupée ≠ « aucun envoi avec ce code » ═════════════
-// Un faux émetteur / hôte répond au bonjour puis coupe (ou ne connaît pas) l'ouverture.
-for (const [kind, none, mg, prefix] of [['envoi trouvé', 'aucun envoi', 'share!', '/mg-share/v2/'], ['session trouvée', 'aucune session', 'collab!', '/mg-collab/v2/']]) {
-  for (const mode of ['coupe', 'inconnu']) {
+// « Trouvé » seulement si l'indice correspondait au code (étape de la preuve) ; une ouverture sans réponse ne
+// dit rien du code : « introuvable pour l'instant, vérifiez le code ou réessayez », délai de 10 s gardé.
+for (const [kind, mg, prefix] of [['envoi', 'share!', '/mg-share/v2/'], ['session', 'collab!', '/mg-collab/v2/']]) {
+  for (const mode of ['ouverture coupée', 'ouverture inconnue (404)', 'preuve coupée (indice juste)']) {
+    const code = S.code.newCode();
+    const id = crypto.randomBytes(12);
+    const salt = crypto.randomBytes(16);
+    const keys = await H.codeKeys(code, salt, COST);
     const srv = http.createServer((req, res) => {
-      if (req.url === prefix + 'hello') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        return void res.end(JSON.stringify({ mg, v: 2, id: H.b64(crypto.randomBytes(12)), port: 6136, salt: H.b64(crypto.randomBytes(16)) }));
-      }
-      if (mode === 'coupe') return void req.socket.destroy();
-      res.writeHead(404, { 'content-type': 'application/json' });
-      res.end('{"error":"route"}');
+      const reply = (st, o) => (res.writeHead(st, { 'content-type': 'application/json' }), res.end(JSON.stringify(o)));
+      if (req.url === prefix + 'hello') return void reply(200, { mg, v: 2, id: H.b64(id), port: 6136, salt: H.b64(salt) });
+      if (mode === 'ouverture coupée') return void req.socket.destroy();
+      if (mode === 'ouverture inconnue (404)') return void reply(404, { error: 'route' });
+      if (req.url === prefix + 'open') return void (req.resume(), req.on('end', () => reply(200, { state: 'open', hs: 'x', challenge: H.b64(crypto.randomBytes(32)), eph: H.b64(H.x25519().pub), hint: H.hintOf(keys, id, H.canonicalN(id)) })));
+      req.socket.destroy();
     });
     await new Promise((r) => srv.listen(6136, '127.0.0.1', r));
-    const code = S.code.newCode();
     let e, wl = 0;
     if (mg === 'share!') e = await errOf(S.createShareReceiver({ scrypt: COST, udpPort: 6138, targets: () => ['127.0.0.1'] }).findShare(code, { manualAddress: '127.0.0.1:6136' }));
     else {
@@ -386,10 +391,68 @@ for (const [kind, none, mg, prefix] of [['envoi trouvé', 'aucun envoi', 'share!
       e = await errOf(g.find(code, { manualAddress: '127.0.0.1:6136', profile: { name: 'L' } }));
       wl = g.waitLeft();
     }
-    if (mode === 'coupe') ok(e && e.code === 'refused' && /a été trouvée?, mais/.test(e.message) && wl === 0, `${kind}, ouverture coupée : « n’a pas pu répondre, réessayez », pas « ${none} avec ce code »${mg === 'collab!' ? ' (sans délai de 10 s)' : ''}`, e && [e.code, e.message, wl]);
-    else ok(e && e.code === 'not-found', `${kind}, ouverture inconnue (404) : toujours « introuvable »`, e && [e.code, e.message]);
+    const tenS = mg === 'collab!' ? wl === 10 : true;
+    if (mode === 'ouverture coupée') ok(e && e.code === 'not-found' && /pour l’instant.*Vérifiez le code, ou réessayez/.test(e.message) && !/trouvée?, mais/.test(e.message) && tenS, `${kind}, ${mode} : « introuvable pour l’instant, vérifiez le code ou réessayez », jamais « trouvé »${mg === 'collab!' ? ' (délai de 10 s gardé)' : ''}`, e && [e.code, e.message, wl]);
+    else if (mode === 'ouverture inconnue (404)') ok(e && e.code === 'not-found' && !/pour l’instant/.test(e.message) && tenS, `${kind}, ${mode} : toujours « introuvable »`, e && [e.code, e.message, wl]);
+    else ok(e && e.code === 'refused' && /a été trouvée?, mais/.test(e.message) && wl === 0, `${kind}, ${mode} : « trouvé, mais n’a pas pu répondre, réessayez »${mg === 'collab!' ? ' (sans délai de 10 s)' : ''}`, e && [e.code, e.message, wl]);
     await new Promise((r) => (srv.closeAllConnections?.(), srv.close(r)));
   }
+}
+// Code mal saisi, et un autre ordinateur du réseau qui annonce une offre mais coupe toute connexion (scripts
+// de revue, mask.mjs) : jamais « trouvé » ; le bon code passe toujours.
+{
+  const dead = net.createServer((s) => s.destroy());
+  await new Promise((r) => dead.listen(6136, '127.0.0.9', r));
+  const send0 = dgram.Socket.prototype.send;
+  dgram.Socket.prototype.send = function (buf, ...rest) {
+    try {
+      const q = JSON.parse(Buffer.from(buf).toString());
+      if ((q.mg === 'share?' || q.mg === 'collab?') && q.v === 2) {
+        const mg = q.mg === 'share?' ? 'share!' : 'collab!';
+        setTimeout(() => this.emit('message', Buffer.from(JSON.stringify({ mg, v: 2, id: H.b64(crypto.randomBytes(12)), salt: H.b64(crypto.randomBytes(16)), port: 6136 })), { address: '127.0.0.9', port: 6135 }), 5);
+      }
+    } catch {
+      /* pas une demande de découverte */
+    }
+    return send0.call(this, buf, ...rest);
+  };
+  // Code faux dont l'indice (4 bits) diffère de celui du bon code : sinon la preuve répondrait « code incorrect ».
+  const wrongFor = async (port, prefix, right) => {
+    const h = await new Promise((res) => http.get({ host: '127.0.0.1', port, path: prefix + 'hello' }, (x) => { let d = ''; x.on('data', (c) => (d += c)); x.on('end', () => res(JSON.parse(d))); }));
+    const id = Buffer.from(h.id, 'base64url');
+    const salt = Buffer.from(h.salt, 'base64url');
+    const hintFor = async (c) => H.hintOf(await H.codeKeys(c, salt, COST), id, H.canonicalN(id));
+    const good = await hintFor(right);
+    for (;;) {
+      const c = S.code.newCode();
+      if (c !== right && (await hintFor(c)) !== good) return c;
+    }
+  };
+  const snd = S.createShareSender({ emit: () => {}, port: 6137, udpPort: 6138, scrypt: COST });
+  const st = await snd.start({ bytes: Buffer.from('x'), meta: { title: 't' } });
+  const wrong = await wrongFor(st.port, '/mg-share/v2/', st.code);
+  const rcv = S.createShareReceiver({ scrypt: COST, udpPort: 6138, targets: () => ['127.0.0.1'] });
+  const e1 = await errOf(rcv.findShare(wrong));
+  ok(e1 && e1.code === 'not-found' && !/trouvée?, mais/.test(e1.message), 'envoi, code mal saisi + offre morte sur le réseau : « introuvable » (jamais « trouvé, mais n’a pas pu répondre »)', e1 && [e1.code, e1.message]);
+  const r1 = await errOf(rcv.findShare(st.code));
+  ok(r1 === null, 'envoi, bon code malgré l’offre morte : trouvé', r1 && [r1.code, r1.message]);
+  snd.stop();
+  await wait(200);
+  const host = C.createCollabHost({ emit: () => {}, port: 6139, udpPort: 6138, scrypt: COST });
+  const hs = await host.start({ meta: { title: 't' }, profile: { name: 'H' } });
+  const w2 = await wrongFor(hs.port, '/mg-collab/v2/', hs.code);
+  const g = C.createCollabGuest({ emit: () => {}, scrypt: COST, udpPort: 6138, targets: () => ['127.0.0.1'] });
+  const e2 = await errOf(g.find(w2, { profile: { name: 'L' } }));
+  ok(e2 && e2.code === 'not-found' && !/trouvée?, mais/.test(e2.message) && g.waitLeft() === 10, 'session, code mal saisi + offre morte : « introuvable », délai de 10 s gardé', e2 && [e2.code, e2.message, g.waitLeft()]);
+  const g2 = C.createCollabGuest({ emit: () => {}, scrypt: COST, udpPort: 6138, targets: () => ['127.0.0.1'] });
+  const r2 = await errOf(g2.find(hs.code, { profile: { name: 'M' } }));
+  ok(r2 === null, 'session, bon code malgré l’offre morte : trouvée', r2 && [r2.code, r2.message]);
+  for (const q of host.info().requests) host.reject(q.reqId);
+  g2.leave();
+  host.stop();
+  dgram.Socket.prototype.send = send0;
+  await new Promise((r) => dead.close(r));
+  await wait(200);
 }
 
 // ═════════════ D. De bout en bout, réglages de production ═════════════

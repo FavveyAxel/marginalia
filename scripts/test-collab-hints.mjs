@@ -129,13 +129,18 @@ const h3 = (await call('GET', 'hello')).json;
 const can3 = H.b64(H.canonicalN(Buffer.from(h3.id, 'base64url')));
 const victim = (await call('POST', 'open', { id: h3.id, n: can3 }, '127.0.0.1')).json;
 // 40 /open d'une même adresse : au-delà de son débit d'ouverture (wifi.cjs), les suivants sont refusés.
-let cut3 = 0;
-for (let i = 0; i < 40; i++) await call('POST', 'open', { id: h3.id, n: can3 }, '127.0.0.2').catch(() => cut3++);
+const flood3 = [];
+for (let i = 0; i < 40; i++) flood3.push(await call('POST', 'open', { id: h3.id, n: can3 }, '127.0.0.2').then((r) => r, (e) => e));
+const served3 = flood3.filter((r) => r.status === 200 && r.json && r.json.hint);
+const cut3 = flood3.filter((r) => r instanceof Error);
+// Les premiers (dans le seau de cette adresse, déjà entamé plus haut) sont servis ; les suivants ne sont que
+// des connexions refusées (coupées à l'ouverture), jamais une autre erreur ni une réponse inattendue.
+ok(served3.length >= 8 && served3.length + cut3.length === 40 && cut3.every((e) => e.code === 'ECONNRESET' || e.code === 'EPIPE'), `collab : 40 /open d’une même adresse → ${served3.length} servis, les autres refusés au débit (connexion coupée)`, { served: served3.length, cut: cut3.map((e) => e.code) });
 const opens = [];
 for (let i = 0; i < 200; i++) opens.push(call('POST', 'open', { id: h3.id, n: can3 }, `127.0.1.${(i % 50) + 1}`));
 await Promise.all(opens);
 const pv = await call('POST', 'prove', badProof(victim.hs), '127.0.0.1');
-ok(pv.status === 403 && pv.json.error === 'bad-code', `collab : défi d’un invité gardé après 240 /open d’autres provenances (${cut3} refusés au débit d’une adresse)`, pv);
+ok(pv.status === 403 && pv.json.error === 'bad-code', `collab : défi d’un invité gardé après 240 /open d’autres provenances (${cut3.length} refusés au débit d’une adresse)`, pv);
 ok(host.info().codeState === 'open', 'collab : code toujours ouvert après l’inondation');
 
 // ── 4. Ancien protocole : jamais de connexion, l'hôte est prévenu ──

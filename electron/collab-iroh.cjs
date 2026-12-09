@@ -61,10 +61,16 @@ const MAX_PEERS = 32;
 // faudrait en rouvrir MAX_PEERS toutes les PEER_GRACE_MS, chacune avec une poignée de main QUIC. Les
 // poignées de main en cours comptent dans MAX_PEERS (des arrivées simultanées ne le dépassent pas).
 // Risque résiduel (accepté) : qui connaît le code peut s'authentifier et garder des places ; l'hôte voit
-// ses demandes et change de code. PEER_STREAM_MS laisse le temps d'un relais lent (premier flux).
+// ses demandes et change de code. Sans le code, des identités jetables qui se reconnectent plus vite que
+// PEER_GRACE_MS gardent les places pleines : un invité reçoit alors « plein, réessayez » (mesuré : sur
+// 32 connexions inactives tenues, 1 échec puis 2 réussites). PEER_STREAM_MS laisse le temps d'un relais lent (premier flux).
 const PEER_STREAM_MS = 5000;
 const PEER_AUTH_MS = 20000;
 const PEER_GRACE_MS = 2000;
+// Poignée de main QUIC acceptée mais jamais finie : au-delà, elle ne compte plus dans MAX_PEERS (et la
+// connexion est fermée si elle finit par aboutir). Une vraie poignée de main, même par relais, prend
+// moins d'une seconde.
+const PEER_HANDSHAKE_MS = 10000;
 
 let lib;
 let loadError = null;
@@ -277,12 +283,27 @@ function createInternet(o = {}) {
           slot.pending++;
           (async () => {
             let conn;
+            let late = false;
+            const stalled = setTimeout(() => {
+              late = true;
+              slot.pending--;
+            }, o.peerHandshakeMs ?? PEER_HANDSHAKE_MS);
+            stalled.unref?.();
             try {
               conn = await (await inc.accept()).connect();
             } catch {
               return;
             } finally {
-              slot.pending--;
+              clearTimeout(stalled);
+              if (!late) slot.pending--;
+            }
+            if (late) {
+              try {
+                conn.close(0n, []);
+              } catch {
+                /* déjà fermée */
+              }
+              return;
             }
             const remote = conn.remoteId().toString();
             const peer = {

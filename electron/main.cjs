@@ -2749,6 +2749,14 @@ async function openSpaceContent(wsId) {
     if (!macEq(mac, mark.mac)) {
       warning = 'Impossible de vérifier que le contenu de cet espace est le plus récent : son repère de version a été modifié.';
       diag('espaces', 'repère de génération invalide');
+    } else if (mark.n > c.gen && c.legacy) {
+      // Capsule sans génération : réécrite par une version précédente de Marginalia (qui ne la garde
+      // pas), ou copie d'avant la 3.63 remise en place. Les deux se ressemblent : on le dit, sans trancher.
+      warning =
+        'Le contenu de cet espace a été enregistré par une version précédente de Marginalia, ou une copie plus ancienne de la base a été remise en place : ' +
+        'impossible de vérifier qu’il est le plus récent. Si vous n’avez pas utilisé une version précédente, restaurez une sauvegarde récente.';
+      diag('espaces', 'capsule sans génération, repère présent', { repere: mark.n });
+      gen = mark.n;
     } else if (mark.n > c.gen) {
       warning =
         'Le contenu de cet espace est plus ancien que la dernière version enregistrée sur cet ordinateur (une copie plus ancienne de la base a été remise en place). ' +

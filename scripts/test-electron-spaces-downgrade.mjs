@@ -1,0 +1,170 @@
+// Espaces chiffrés : retour à une version précédente, puis retour à celle-ci (Electron, deux versions).
+// La capsule garde l'enveloppe MGLSPC1 que les versions précédentes savent ouvrir ; génération et
+// drapeaux sont DANS son contenu chiffré (champ que ces versions ignorent).
+//   1. cette version chiffre un espace (fichiers MGLSPC2, capsule avec génération et FILES_V2, repère) ;
+//   2. la version précédente (MARGINALIA_OLD_ROOT) l'ouvre sans « base endommagée », lit les écrits, en
+//      modifie un et en ajoute un (fichier écrit par elle) ; elle réécrit la capsule sans génération ;
+//   3. cette version rouvre : contenu de la version précédente intact, tous les écrits lisibles (le
+//      fichier écrit par la version précédente aussi : elle écrit déjà du MGLSPC2) ; l'écart avec le
+//      repère est signalé avec la bonne explication (version précédente, ou copie plus ancienne), une
+//      fois ; capsule rescellée au-dessus du repère, conversion des fichiers notée de nouveau ;
+//   4. ouverture suivante : sans avertissement.
+// MARGINALIA_OLD_ROOT : dossier d'une version précédente construite (electron/, dist/, node_modules/),
+// par exemple une extraction de bd0055e. Absent : test sauté.
+// Prérequis : npx vite build ; Xvfb. Lancer : MARGINALIA_OLD_ROOT=… xvfb-run -a node scripts/test-electron-spaces-downgrade.mjs
+import { _electron as electron } from 'playwright-core';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const OLD = process.env.MARGINALIA_OLD_ROOT ? path.resolve(process.env.MARGINALIA_OLD_ROOT) : '';
+if (!OLD || !fs.existsSync(path.join(OLD, 'dist', 'index.html'))) {
+  console.log('SAUTÉ : MARGINALIA_OLD_ROOT ne désigne pas une version précédente construite.');
+  process.exit(0);
+}
+const K = require(path.join(ROOT, 'electron/spaces.cjs'));
+const ok = (c, m, extra = '') => {
+  console.log((c ? 'OK   ' : 'ÉCHEC ') + m + (extra !== '' ? ' — ' + (typeof extra === 'string' ? extra : JSON.stringify(extra)) : ''));
+  if (!c) process.exitCode = 1;
+  return c;
+};
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-spaces-downgrade-'));
+const UD = path.join(home, 'donnees');
+const DB = path.join(UD, 'db.json');
+const LIB = path.join(UD, 'library');
+const ANCHOR = path.join(UD, 'spaces-anchor.json');
+const PW = 'mot de passe des espaces 4471';
+let app, page;
+async function launch(root) {
+  app = await electron.launch({
+    executablePath: path.join(root, 'node_modules/electron/dist/electron'),
+    args: ['--no-sandbox', root],
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home, MARGINALIA_E2E: '1', MARGINALIA_E2E_USER_DATA: UD, VITE_DEV_SERVER_URL: '' },
+    timeout: 120000,
+  });
+  page = await app.firstWindow();
+  await page.setViewportSize({ width: 1280, height: 860 }).catch(() => {});
+  await page.waitForFunction(() => window.__store && window.__store.getState().ready, null, { timeout: 120000 });
+  await page.evaluate(() => window.__store.getState().updateSettings({ tourDone: true, mascot: 'off' }));
+}
+const quit = async () => { if (app) await app.close().catch(() => {}); app = null; };
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const st = (fn, arg) => page.evaluate(fn, arg);
+const flush = async () => { await st(() => window.__store.getState().updateSettings({})); await wait(1200); };
+const db = () => JSON.parse(fs.readFileSync(DB, 'utf8'));
+async function idle() {
+  for (let i = 0; i < 300; i++) {
+    if (!(await st(async () => (await window.marginalia.spaces.status()).busy))) return true;
+    await wait(100);
+  }
+  return false;
+}
+async function uiUnlock(ws) {
+  await st((id) => window.__store.getState().navigate({ name: 'workspace', workspaceId: id, groupId: null }), ws);
+  await page.waitForSelector('[data-testid="space-locked"]');
+  await page.fill('[data-testid="space-password"]', PW);
+  await page.click('[data-testid="space-unlock"]');
+  await page.waitForSelector('[data-testid="space-bar"]', { timeout: 30000 }).catch(() => {});
+  return st(() => ({ open: window.__store.getState().unlockedSpaces.slice(), text: document.body.innerText.slice(0, 4000) }));
+}
+const readAll = (ids) => st(async (ids) => {
+  const out = [];
+  for (const id of ids) {
+    try { const b = new Uint8Array(await window.marginalia.readFile(id, 'document.docx')); out.push(b[0] === 0x50 && b[1] === 0x4b); } catch (e) { out.push(String(e && e.message)); }
+  }
+  return out;
+}, ids);
+
+try {
+  // ── 1. Cette version chiffre un espace ──
+  await launch(ROOT);
+  const seed = await st(async () => {
+    const s = () => window.__store.getState();
+    const prive = s().createWorkspace('Privé').id;
+    s().navigate({ name: 'workspace', workspaceId: prive, groupId: null });
+    await new Promise((r) => setTimeout(r, 300));
+    await s().importFiles(['Un', 'Deux'].map((t) => ({ name: `${t}.md`, data: new TextEncoder().encode(`# ${t}\n\nTexte ${t}.\n`).buffer })));
+    const ids = s().drafts.map((d) => d.id);
+    for (const id of ids) if (!s().wsItems.some((i) => i.workspaceId === prive && i.refId === id)) s().addToWorkspace(prive, null, 'draft', id);
+    return { prive, drafts: ids };
+  });
+  await flush();
+  await page.click(`[data-ws-id="${seed.prive}"]`, { button: 'right' });
+  await page.getByRole('menuitem', { name: 'Chiffrer cet espace…' }).click();
+  await page.fill('[data-testid="space-new-password"]', PW);
+  await page.fill('[data-testid="space-new-password2"]', PW);
+  await page.click('[data-testid="space-encrypt-go"]');
+  await page.waitForSelector('[data-testid="space-recovery"]');
+  await page.check('[data-testid="space-kept"]');
+  await page.click('[data-testid="space-encrypt-go"]');
+  await page.waitForSelector('[data-testid="space-encrypt-dialog"]', { state: 'detached', timeout: 30000 });
+  await flush();
+  await flush();
+  await quit();
+  const sk = await K.unlock(db().spaceKeys, PW);
+  const info = () => { const i = K.openCapsuleInfo(sk, seed.prive, db().sealedSpaces[seed.prive]); const j = i.bytes.toString('utf8'); i.bytes.fill(0); return { gen: i.gen, flags: i.flags, legacy: i.legacy, json: j }; };
+  const i1 = info();
+  ok(!i1.legacy && (i1.flags & K.FILES_V2) && fs.existsSync(ANCHOR), 'cette version : capsule avec génération et FILES_V2, repère posé', { gen: i1.gen, flags: i1.flags });
+  const fmt = (id) => { const b = fs.readFileSync(path.join(LIB, id, 'document.docx')); return K.isLegacyFile(b) ? 'v1' : K.isSealed(b) ? 'v2' : 'clair'; };
+
+  // ── 2. Version précédente ──
+  await launch(OLD);
+  const u2 = await uiUnlock(seed.prive);
+  ok(u2.open.includes(seed.prive) && !/endommagée|illisible/.test(u2.text), 'version précédente : espace ouvert, sans « base endommagée »', u2.open.includes(seed.prive) ? '' : u2.text.slice(0, 300));
+  const r2 = await readAll(seed.drafts);
+  ok(r2.every((x) => x === true), 'version précédente : les écrits se lisent', r2);
+  const added = await st(async ({ id, ws }) => {
+    const s = () => window.__store.getState();
+    s().patch('drafts', id, { title: 'Modifié par la version précédente' });
+    const before = new Set(s().drafts.map((d) => d.id));
+    await s().importFiles([{ name: 'Trois.md', data: new TextEncoder().encode('# Trois\n\nÉcrit par la version précédente.\n').buffer }]);
+    const n = s().drafts.find((d) => !before.has(d.id)).id;
+    if (!s().wsItems.some((i) => i.workspaceId === ws && i.refId === n)) s().addToWorkspace(ws, null, 'draft', n);
+    return n;
+  }, { id: seed.drafts[0], ws: seed.prive });
+  await flush();
+  await flush();
+  await quit();
+  const i2 = info();
+  ok(i2.json.includes('Modifié par la version précédente'), 'version précédente : sa modification est dans la capsule');
+  ok(fmt(added) === 'v2' && seed.drafts.every((id) => fmt(id) === 'v2'), 'fichiers sur le disque : tous MGLSPC2 (la version précédente n’écrit pas l’ancien format)', [added, ...seed.drafts].map(fmt));
+  ok(i2.legacy, 'la version précédente a réécrit la capsule sans génération (attendu : elle ignore ce champ)', { legacy: i2.legacy });
+
+  // ── 3. Retour à cette version ──
+  await launch(ROOT);
+  const u3 = await st(({ ws, pw }) => window.marginalia.spaces.unlock(ws, pw), { ws: seed.prive, pw: PW });
+  ok(u3.ok === true && u3.capsule.includes('Modifié par la version précédente'), 'cette version rouvre : contenu de la version précédente intact', u3.ok ? '' : u3);
+  ok(/version précédente de Marginalia/.test(u3.warning || ''), 'écart avec le repère signalé, avec la bonne explication', u3.warning || '(aucun avertissement)');
+  ok(!/base endommagée/.test(u3.warning || ''), 'pas de fausse alarme « base endommagée »');
+  ok(await idle(), 'entretien d’après déverrouillage terminé');
+  const r3 = await readAll([...seed.drafts, added]);
+  ok(r3.every((x) => x === true), 'tous les écrits se lisent, celui écrit par la version précédente aussi', r3);
+  const i3 = info();
+  ok(!i3.legacy && i3.gen > i1.gen && (i3.flags & K.FILES_V2) && JSON.parse(fs.readFileSync(ANCHOR, 'utf8')).gens[seed.prive].n === i3.gen, 'capsule rescellée au-dessus du repère, conversion notée de nouveau, repère à jour', { gen: i3.gen, flags: i3.flags });
+  await quit();
+
+  // ── 4. Ouverture suivante ──
+  await launch(ROOT);
+  const u4 = await st(({ ws, pw }) => window.marginalia.spaces.unlock(ws, pw), { ws: seed.prive, pw: PW });
+  ok(u4.ok === true && !u4.warning, 'ouverture suivante : sans avertissement', u4.warning || '');
+  await quit();
+
+  // ── 5. Et de nouveau la version précédente : toujours lisible ──
+  await launch(OLD);
+  const u5 = await uiUnlock(seed.prive);
+  ok(u5.open.includes(seed.prive), 'version précédente, deuxième fois : espace ouvert');
+  const r5 = await readAll([...seed.drafts, added]);
+  ok(r5.every((x) => x === true), 'version précédente : tous les écrits se lisent', r5);
+  await quit();
+  sk.fill(0);
+} catch (e) {
+  console.log('ÉCHEC exception — ' + (e && e.stack ? e.stack : e));
+  process.exitCode = 1;
+} finally {
+  await quit();
+  fs.rmSync(home, { recursive: true, force: true });
+}
+console.log(process.exitCode ? '\nDes vérifications ont échoué.' : '\nToutes les vérifications sont passées.');

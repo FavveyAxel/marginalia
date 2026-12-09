@@ -22,11 +22,12 @@
 //     par la 3.59 (MGLSPC1, sans l'emplacement) restent lisibles jusqu'à leur conversion (au
 //     déverrouillage, voir main.cjs) ; ensuite, la capsule de l'espace le note (drapeau FILES_V2) et un
 //     fichier MGLSPC1 est refusé.
-//   • capsule (depuis la 3.63) : MGLCAP2\0 (8) | marque (8) | génération (8, entier non signé) |
-//     drapeaux (1) | IV (12) | AES-256-GCM | étiquette (16), tout l'en-tête authentifié. La génération
-//     croît à chaque scellement : comparée à un repère gardé hors de la base (spaces-anchor.json), elle
-//     révèle une capsule plus ancienne remise à la place de la dernière. Les capsules MGLSPC1 (sans
-//     génération) restent lisibles (génération 0) et sont rescellées au format courant.
+//   • capsule : MGLSPC1 (même enveloppe que les versions précédentes, qui l'ouvrent donc toujours). Depuis
+//     la 3.63, son contenu (JSON compressé, authentifié avec le reste) se termine par un champ
+//     « "__mgl":{"g":<génération>,"f":<drapeaux>} », retiré avant de rendre le JSON à l'interface. La
+//     génération croît à chaque scellement : comparée à un repère gardé hors de la base
+//     (spaces-anchor.json), elle révèle une capsule plus ancienne remise à la place de la dernière. Une
+//     capsule sans ce champ (écrite par une version précédente) se lit : génération 0, aucun drapeau.
 'use strict';
 
 const crypto = require('node:crypto');
@@ -109,17 +110,16 @@ function ownerOf(sk, buf, wsIds) {
 }
 
 // ── Capsule d'un espace (dans la base) ──
-const CAP_MAGIC = Buffer.from('MGLCAP2\0', 'latin1');
-const CAP_HEAD = CAP_MAGIC.length + MARK_LEN + 8 + 1; // magie | marque | génération | drapeaux
 /** Drapeau de capsule : tous les fichiers de l'espace sont au format MGLSPC2 (MGLSPC1 refusé). */
 const FILES_V2 = 1;
 const MAX_GEN = Number.MAX_SAFE_INTEGER;
 const isGen = (n) => Number.isSafeInteger(n) && n >= 0 && n <= MAX_GEN;
-const isCapsule2 = (buf) => !!buf && buf.length >= CAP_HEAD + IV_LEN + TAG_LEN && Buffer.compare(buf.subarray(0, CAP_MAGIC.length), CAP_MAGIC) === 0;
+const META_KEY = Buffer.from('"__mgl":{"g":', 'latin1');
+const META_TAIL = /^"__mgl":\{"g":(\d{1,16}),"f":(\d{1,3})\}\}$/;
 
 /**
- * `json` : texte ou octets UTF-8 (mêmes octets sur le disque dans les deux cas). `opts.gen` :
- * génération (entier ≥ 0), `opts.flags` : drapeaux (FILES_V2). Toujours au format MGLCAP2.
+ * `json` : texte ou octets UTF-8 de l'interface (un objet JSON). `opts.gen` : génération (entier ≥ 0),
+ * `opts.flags` : drapeaux (FILES_V2), ajoutés en fin d'objet avant le scellement.
  */
 function sealCapsule(sk, wsId, json, opts = {}) {
   const gen = opts.gen === undefined ? 0 : opts.gen;
@@ -127,70 +127,48 @@ function sealCapsule(sk, wsId, json, opts = {}) {
   if (!isGen(gen)) throw new Error('Génération de capsule invalide');
   if (!Number.isInteger(flags) || flags < 0 || flags > 255) throw new Error('Drapeaux de capsule invalides');
   const bytes = Buffer.isBuffer(json) ? json : Buffer.from(String(json), 'utf8');
-  const packed = zlib.deflateRawSync(bytes, { level: 6 });
-  const key = spaceKey(sk, wsId);
+  let end = bytes.length;
+  while (end > 0 && /\s/.test(String.fromCharCode(bytes[end - 1]))) end--;
+  if (end < 2 || bytes[end - 1] !== 0x7d) throw new Error('Espace invalide');
+  let start = end - 2;
+  while (start > 0 && /\s/.test(String.fromCharCode(bytes[start]))) start--;
+  const empty = bytes[start] === 0x7b; // « {} »
+  const meta = Buffer.from(`${empty ? '' : ','}"__mgl":{"g":${gen},"f":${flags}}}`, 'latin1');
+  const full = Buffer.concat([bytes.subarray(0, end - 1), meta]);
+  const packed = zlib.deflateRawSync(full, { level: 6 });
   try {
-    const g = Buffer.alloc(8);
-    g.writeBigUInt64BE(BigInt(gen));
-    const head = Buffer.concat([CAP_MAGIC, markOf(sk, wsId), g, Buffer.from([flags])]);
-    const iv = crypto.randomBytes(IV_LEN);
-    const c = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_LEN });
-    c.setAAD(head);
-    const body = [c.update(packed), c.final()];
-    return Buffer.concat([head, iv, ...body, c.getAuthTag()]).toString('base64');
+    return seal(sk, wsId, packed).toString('base64');
   } finally {
+    full.fill(0);
     packed.fill(0);
-    key.fill(0);
   }
 }
 /**
- * Capsule ouverte : { bytes (JSON en octets UTF-8, effaçables), gen, flags, legacy }. Une capsule
- * MGLSPC1 (3.59 à 3.62) s'ouvre encore : génération 0, aucun drapeau, legacy = true.
+ * Capsule ouverte : { bytes (JSON de l'interface, octets UTF-8 effaçables), gen, flags, legacy }. Sans
+ * le champ de version (capsule d'une version précédente) : génération 0, aucun drapeau, legacy = true.
  */
 function openCapsuleInfo(sk, wsId, b64) {
   const buf = Buffer.from(String(b64 || ''), 'base64');
-  let plain;
-  let gen = 0;
-  let flags = 0;
-  let legacy = false;
-  if (isCapsule2(buf)) {
-    const bad = () => {
-      const e = new Error('Capsule illisible (autre espace, autre clé ou base endommagée)');
-      e.code = 'MG_BADKEY';
-      return e;
-    };
-    if (!crypto.timingSafeEqual(buf.subarray(CAP_MAGIC.length, CAP_MAGIC.length + MARK_LEN), markOf(sk, wsId))) throw bad();
-    const g = buf.readBigUInt64BE(CAP_MAGIC.length + MARK_LEN);
-    if (g > BigInt(MAX_GEN)) throw bad();
-    const key = spaceKey(sk, wsId);
-    try {
-      const d = crypto.createDecipheriv('aes-256-gcm', key, buf.subarray(CAP_HEAD, CAP_HEAD + IV_LEN), { authTagLength: TAG_LEN });
-      d.setAAD(buf.subarray(0, CAP_HEAD));
-      d.setAuthTag(buf.subarray(buf.length - TAG_LEN));
-      plain = Buffer.concat([d.update(buf.subarray(CAP_HEAD + IV_LEN, buf.length - TAG_LEN)), d.final()]);
-    } catch {
-      throw bad();
-    } finally {
-      key.fill(0);
-    }
-    gen = Number(g);
-    flags = buf[CAP_MAGIC.length + MARK_LEN + 8];
-  } else {
-    // Ancien format : seulement MGLSPC1 (un fichier MGLSPC2 n'est jamais une capsule) ; le reste est
-    // refusé par open() comme avant (« invalide », ou MG_BADKEY).
-    if (hasMagic(buf, MAGIC2)) {
-      const e = new Error('Capsule illisible (autre espace, autre clé ou base endommagée)');
-      e.code = 'MG_BADKEY';
-      throw e;
-    }
-    plain = open(sk, wsId, buf);
-    legacy = true;
+  // Un fichier MGLSPC2 n'est jamais une capsule ; le reste est refusé par open() (« invalide », MG_BADKEY).
+  if (hasMagic(buf, MAGIC2)) {
+    const e = new Error('Capsule illisible (autre espace, autre clé ou base endommagée)');
+    e.code = 'MG_BADKEY';
+    throw e;
   }
+  const plain = open(sk, wsId, buf);
+  let full;
   try {
-    return { bytes: zlib.inflateRawSync(plain, { maxOutputLength: MAX_CAPSULE }), gen, flags, legacy };
+    full = zlib.inflateRawSync(plain, { maxOutputLength: MAX_CAPSULE });
   } finally {
     plain.fill(0);
   }
+  const at = full.lastIndexOf(META_KEY);
+  const m = at > 0 ? META_TAIL.exec(full.subarray(at).toString('latin1')) : null;
+  if (!m || !isGen(Number(m[1])) || Number(m[2]) > 255) return { bytes: full, gen: 0, flags: 0, legacy: true };
+  const comma = full[at - 1] === 0x2c;
+  const bytes = Buffer.concat([full.subarray(0, comma ? at - 1 : at), Buffer.from('}')]);
+  full.fill(0);
+  return { bytes, gen: Number(m[1]), flags: Number(m[2]), legacy: false };
 }
 /** Capsule ouverte, en octets UTF-8 (effaçables, contrairement à une chaîne). */
 function openCapsuleBytes(sk, wsId, b64) {
@@ -266,4 +244,4 @@ function capsuleIds(capsule) {
 }
 
 const isLegacyFile = (buf) => hasMagic(buf, MAGIC);
-module.exports = { MAGIC, MAGIC2, CAP_MAGIC, FILES_V2, isLegacyFile, isCapsule2, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleIds };
+module.exports = { MAGIC, MAGIC2, FILES_V2, isLegacyFile, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleIds };

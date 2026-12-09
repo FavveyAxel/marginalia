@@ -137,13 +137,18 @@ try {
     return r;
   };
   const tmps = () => owned.flatMap((id) => walk(path.join(LIB, id))).filter((f) => f.rel.endsWith('.tmp')).map((f) => f.rel);
-  const capV2 = () => Buffer.from(db().sealedSpaces[seed.prive], 'base64').subarray(0, 8).toString('latin1') === 'MGLCAP2\0';
+  /** La capsule écrite note-t-elle la conversion des fichiers (FILES_V2) ? */
+  const capV2 = () => {
+    const i = K.openCapsuleInfo(sk, seed.prive, db().sealedSpaces[seed.prive]);
+    i.bytes.fill(0);
+    return (i.flags & K.FILES_V2) === K.FILES_V2;
+  };
 
   // ── 1. Arrêt avant le renommage ──
   ok(await launchToCrash('file-upgrade-tmp', () => unlockApi(seed.prive)), 'arrêt brutal : version convertie écrite à côté, avant le renommage');
   let c = check();
   ok(c.bad.length === 0 && c.v1 === plain.size, 'après l’arrêt : tous les fichiers lisibles, originaux intacts', c);
-  ok(!capV2(), 'base inchangée (capsule d’origine)');
+  ok(!capV2(), 'capsule : conversion des fichiers pas notée');
   ok(tmps().length === 1 && tmps()[0].endsWith('.mgl2.tmp'), 'l’arrêt a bien eu lieu avec la version convertie à côté de l’original', tmps());
 
   // ── 2. Arrêt au milieu ──
@@ -168,8 +173,7 @@ try {
   await wait(800);
   c = check();
   ok(c.bad.length === 0 && c.v2 === plain.size, 'conversion terminée : tous les fichiers au format MGLSPC2, identiques', c);
-  const cap = Buffer.from(db().sealedSpaces[seed.prive], 'base64');
-  ok(capV2() && (cap[24] & K.FILES_V2) === K.FILES_V2, 'capsule au format courant, conversion des fichiers notée (FILES_V2)', { flags: cap[24] });
+  ok(capV2(), 'capsule : conversion des fichiers notée (FILES_V2)');
   ok(tmps().length === 0, 'aucun fichier temporaire laissé', tmps());
   const reads = await st(async (ids) => {
     const out = [];

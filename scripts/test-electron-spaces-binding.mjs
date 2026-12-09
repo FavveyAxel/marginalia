@@ -3,7 +3,7 @@
 // remplace sur le disque le fichier de l'écrit A par :
 //   1. le fichier de l'écrit B du même espace (MGLSPC2, autre emplacement) ;
 //   2. le contenu de B rescellé au format MGLSPC1 (sans emplacement) avec la bonne clé ;
-//   3. la capsule de l'espace (MGLCAP2), puis une capsule MGLSPC1 ;
+//   3. la capsule de l'espace, puis la même sans génération ;
 //   4. le contenu de B scellé pour un autre espace, avec l'emplacement de A ;
 //   5. une ancienne version du fichier de A lui-même, MGLSPC1 ;
 // chaque fois : lecture refusée, et rien n'est réécrit par-dessus. L'original remis : il se lit.
@@ -86,8 +86,9 @@ try {
   const fileB = path.join(UD, 'library', seed.b, 'document.docx');
   const origA = fs.readFileSync(fileA);
   const origB = fs.readFileSync(fileB);
-  const cap = Buffer.from(db().sealedSpaces[seed.prive], 'base64');
-  ok(K.isSealed(origA) && !K.isLegacyFile(origA) && (cap[24] & K.FILES_V2) === K.FILES_V2, 'espace chiffré par cette version : fichiers MGLSPC2, capsule FILES_V2');
+  const cap = db().sealedSpaces[seed.prive];
+  const flags = K.openCapsuleInfo(sk, seed.prive, cap).flags;
+  ok(K.isSealed(origA) && !K.isLegacyFile(origA) && (flags & K.FILES_V2) === K.FILES_V2, 'espace chiffré par cette version : fichiers MGLSPC2, capsule FILES_V2');
   const plainA = K.open(sk, seed.prive, origA, `${seed.a}/document.docx`);
   const plainB = K.open(sk, seed.prive, origB, `${seed.b}/document.docx`);
   const capInfo = K.openCapsuleInfo(sk, seed.prive, db().sealedSpaces[seed.prive]);
@@ -101,8 +102,8 @@ try {
   const swaps = [
     ['fichier de B (autre emplacement, même espace)', origB],
     ['contenu de B rescellé en MGLSPC1 (sans emplacement)', K.seal(sk, seed.prive, plainB)],
-    ['capsule de l’espace (MGLCAP2)', cap],
-    ['capsule MGLSPC1 de l’espace', K.seal(sk, seed.prive, zlib.deflateRawSync(capInfo.bytes))],
+    ['capsule de l’espace', Buffer.from(cap, 'base64')],
+    ['capsule de l’espace sans génération', K.seal(sk, seed.prive, zlib.deflateRawSync(capInfo.bytes))],
     ['contenu de B scellé pour un autre espace, emplacement de A', K.seal(sk, 'autre-espace', plainB, `${seed.a}/document.docx`)],
     ['ancienne version de A, MGLSPC1', K.seal(sk, seed.prive, plainA)],
   ];

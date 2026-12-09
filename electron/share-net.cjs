@@ -159,7 +159,8 @@ const MSG = {
   notFoundAnywhere: 'Aucun envoi trouvé avec ce code, ni sur ce réseau ni par Internet. Vérifiez le code (il n’est valable que deux minutes).',
   badCode: (n) => `Code incorrect${n > 0 ? ` (encore ${n} essai${n > 1 ? 's' : ''})` : ''}.`,
   expired: 'Code expiré : demandez un nouveau code à l’expéditeur.',
-  tries: 'Trop d’essais : cet envoi a été fermé par sécurité. Demandez un nouveau code à l’expéditeur.',
+  // Réponse d'un envoi déjà fermé (pierre tombale) : plus aucune fermeture pour « trop d'essais ».
+  tries: 'Cet envoi est fermé : demandez un nouveau code à l’expéditeur.',
   busy: 'L’expéditeur examine déjà une autre demande ; réessayez dans un instant.',
   locked: 'Marginalia est verrouillée sur l’ordinateur qui envoie.',
   address: 'Adresse invalide : saisissez par exemple « 192.168.1.20:47802 ».',
@@ -297,6 +298,10 @@ function handshakeTokens() {
 // aussi les codes justes (« busy », le destinataire réessaie) tant qu'il continue : il faut pour cela
 // 100 preuves fausses par seconde, soit environ 1 000 adresses du réseau local (0,1 par seconde chacune
 // après la rafale de 3), ou des pairs Internet qui connaissent déjà le code. Le code ne se ferme jamais.
+// Mesuré (scripts de revue) : 60 adresses, aucun effet ; 300 adresses en connexions gardées ouvertes,
+// les destinataires passent mais en 6 à 9 s ; 1 200 adresses saturent déjà les connexions et le
+// processeur (destinataires « injoignable ») avant même de vider le seau : à cette échelle, le réseau
+// local est perdu de toute façon.
 const PROOF_RATE = { perSource: { cap: 3, perSec: 0.1 }, global: { cap: 200, perSec: 100 } };
 /**
  * Seaux à jetons des preuves fausses. wait(src) : 0 si une preuve peut être vérifiée maintenant, sinon

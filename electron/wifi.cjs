@@ -108,26 +108,37 @@ function trackConnections(server, { perAddress = 24, total = 96 } = {}) {
  * chaque réponse) : sans eux au bout de `headersMs`, elle est coupée. Un vrai client (une requête par
  * connexion, agent: false) les écrit en un seul segment dès la connexion : sur le réseau local, ils
  * arrivent en quelques millisecondes, en moins d'une seconde même après deux retransmissions TCP
- * (RTO de 200 à 300 ms). Quand il faut une place, la victime est choisie dans la provenance du demandeur
- * si elle est pleine, sinon dans celle qui en a le plus (strictement plus que lui), dans cet ordre :
+ * (RTO de 200 à 300 ms). Une requête commencée (en-têtes complets) doit finir, corps et réponse compris,
+ * en `bodyMs` (5 s) : un corps annoncé qui n'arrive jamais ne garde pas la place. Hors inondation, ce sont
+ * les seules coupures : un téléphone lent a 2 s pour ses en-têtes et 5 s pour sa requête (quelques
+ * centaines d'octets), une connexion authentifiée (grant) n'est jamais coupée ni évincée.
+ * Quand il faut une place, la victime est choisie dans la provenance du demandeur si elle est pleine,
+ * sinon parmi les provenances qui en tiennent strictement plus que lui, la plus chargée d'abord ; pour un
+ * nouvel appareil (aucune connexion), TOUTE provenance qui en tient une est candidate, la sienne comprise.
+ * Ordre :
  *  1. la plus ancienne connexion MUETTE (aucun octet depuis l'ouverture ou la dernière réponse) depuis
  *     plus de `quietMs` ;
  *  2. la plus ancienne qui a commencé sans finir ses en-têtes depuis plus de `partialMs` (un octet
  *     n'achète plus la place) ;
- *  3. la plus ancienne connexion ouverte depuis plus de `keepMs`, quel que soit son état (une connexion
- *     gardée ouverte qui enchaîne les requêtes sans s'authentifier ne garde pas sa place pour autant ; un
- *     vrai client fait UNE requête par connexion, bien plus courte).
- * Un client lent n'est pas coupé par une inondation : la victime vient toujours d'une provenance qui
- * tient PLUS de connexions que le nouveau venu (ou de la sienne, pleine), jamais d'un appareil qui n'en a
- * qu'une ou deux ; seul le délai des en-têtes (2 s, bien au-delà de deux retransmissions) le concerne.
- * `partialMs` court (250 ms) : des attaquants qui se reconnectent dès qu'on les coupe gardent leurs
- * connexions jeunes ; mesuré (32 adresses × 16, 190 000 connexions), 1 s laissait échouer 3 essais sur 8,
- * 250 ms aucun. Flux iroh (Internet, relais possible, pertes QUIC) : délais `iroh`, plus longs.
+ *  3. la plus ancienne requête en cours depuis plus de `busyMs` (en-têtes complets, corps qui traîne :
+ *     une vraie requête d'avant l'accès finit en quelques millisecondes) ;
+ *  4. la plus ancienne connexion ouverte depuis plus de `keepMs`, quel que soit son état (une connexion
+ *     gardée ouverte qui enchaîne les requêtes sans s'authentifier ne garde pas sa place).
+ * Sous inondation, une connexion honnête d'avant l'accès PEUT donc être évincée si elle dépasse ces
+ * délais (muette ou en-têtes inachevés depuis 250 ms, requête de plus de 500 ms, ouverte depuis plus de
+ * 3 s) et que les provenances plus chargées n'offrent pas de victime d'abord ; le client réessaie.
+ * Délais courts : des attaquants qui se reconnectent dès qu'on les coupe gardent leurs connexions jeunes.
+ * Mesuré aux réglages par défaut (scripts de revue, connexions renouvelées toutes les 2,5 s) : en-têtes
+ * inachevés, 32 adresses × 16 : 8 essais sur 8 (1 s au lieu de 250 ms : 5 sur 8) ; corps jamais envoyé,
+ * 17 × 16 et 32 × 16 : 8 sur 8 (busyMs 1 s : 5 sur 6 à 32 × 16). Risque résiduel : plusieurs de ces
+ * attaques à la fois (≈ 40 adresses, 670 connexions pour 256 places, renouvelées en 100 ms) gardent toutes
+ * les places assez jeunes pour qu'aucune ne soit évinçable, et les nouveaux appareils sont refusés tant
+ * que cela dure ; au-delà d'environ un millier d'adresses, c'est le processeur qui cède. Flux iroh (Internet, relais possible, pertes QUIC) : délais `iroh`.
  * Plusieurs appareils derrière une même adresse (box, NAT) ont `perAddress` places à eux tous.
  * Renvoie l'ensemble des connexions ouvertes, avec grant(sock) et stats().
  */
-const GUARD_LAN = { quietMs: 250, partialMs: 250, keepMs: 3000, headersMs: 2000 };
-const GUARD_IROH = { quietMs: 1000, partialMs: 1000, keepMs: 5000, headersMs: 10000 };
+const GUARD_LAN = { quietMs: 250, partialMs: 250, busyMs: 500, keepMs: 3000, headersMs: 2000, bodyMs: 5000 };
+const GUARD_IROH = { quietMs: 1000, partialMs: 1000, busyMs: 2000, keepMs: 5000, headersMs: 10000, bodyMs: 15000 };
 function guardConnections(server, { perAddress = 16, preTotal = 256, total = 1024, iroh = {}, ...lan } = {}) {
   const LAN = { ...GUARD_LAN, ...lan };
   const IROH = { ...GUARD_IROH, ...iroh };
@@ -169,7 +180,7 @@ function guardConnections(server, { perAddress = 16, preTotal = 256, total = 102
     for (const s of pre.get(a) || []) {
       const i = info.get(s);
       const age = now - i.at;
-      const t = !i.busy && silent(s, i) && age >= i.d.quietMs ? 0 : !i.busy && !silent(s, i) && age >= i.d.partialMs ? 1 : now - i.opened >= i.d.keepMs ? 2 : 9;
+      const t = !i.busy && silent(s, i) && age >= i.d.quietMs ? 0 : !i.busy && !silent(s, i) && age >= i.d.partialMs ? 1 : i.busy && age >= i.d.busyMs ? 2 : now - i.opened >= i.d.keepMs ? 3 : 9;
       if (t < tier || (t === tier && t < 9 && i.at < info.get(best).at)) {
         best = s;
         tier = t;
@@ -209,6 +220,12 @@ function guardConnections(server, { perAddress = 16, preTotal = 256, total = 102
     clearTimeout(i.timer);
     i.busy = true;
     i.at = Date.now();
+    // Délai de la requête (corps compris, réponse comprise) : une requête d'avant l'accès est minuscule ;
+    // un corps annoncé qui n'arrive jamais ne garde pas la place (readJson n'a pas de délai à lui).
+    i.timer = setTimeout(() => {
+      if (!i.granted && i.busy) sock.destroy();
+    }, i.d.bodyMs);
+    i.timer.unref?.();
     return i;
   };
   server.prependListener('request', (req, res) => {

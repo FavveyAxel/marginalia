@@ -478,8 +478,8 @@ function createCollabHost(o) {
     if (!h || !ephR || !proof) return H.json(res, 400, { error: 'handshake' });
     // Débit des preuves fausses, AVANT la vérification : après un code faux, la même provenance attend
     // 10 s ; au total, 100 preuves fausses par seconde au plus (H.rateGate). Le code n'est plus jamais
-    // fermé. Risque résiduel (share-net.cjs, PROOF_RATE) : environ 1 000 adresses qui vident le seau global
-    // retardent aussi les codes justes tant qu'elles continuent.
+    // fermé. Risque résiduel (share-net.cjs, PROOF_RATE, échelle mesurée) : quelques centaines d'adresses
+    // retardent les codes justes de quelques secondes, plus d'un millier saturent le serveur.
     const w = cur.gate.wait(from);
     if (w) return H.json(res, 429, { error: 'wait', retryIn: w.retryIn, scope: w.scope });
     cur.hs.consume(h);

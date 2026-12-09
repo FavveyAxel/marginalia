@@ -900,11 +900,11 @@ try {
     // signalé à cette ouverture.)
     const told =
       mode === 'draft'
-        ? await H.said(/ne confirme pas/)
+        ? await H.said(/à du contenu hors de l’espace : (il reste chiffré|ils restent chiffrés) dans «/)
         : ((await capsuleOf(H, P)).c.stuck ?? []).includes(X) && (await holds(H, P, X)) && (await H.st((X) => window.__store.getState().books.some((b) => b.id === X), X))
           ? 'livre déjà noté dans la capsule, toujours dans P'
           : null;
-    ok(!!told && (mode !== 'draft' || (/a pu être modifiée/.test(told) && /CONFIDENTIEL/.test(told))), `${tag} : rangement ordinaire forgé : pas un partage, l’élément reste chiffré${mode === 'draft' ? ', et c’est dit (l’élément nommé, P ouvert)' : ''}`, told);
+    ok(!!told && (mode !== 'draft' || (!/a pu être modifiée|quelqu’un d’autre|ne confirme pas/.test(told) && /CONFIDENTIEL/.test(told))), `${tag} : rangement ordinaire forgé : pas un partage, l’élément reste chiffré${mode === 'draft' ? ', et c’est dit (l’élément nommé, P ouvert)' : ''}`, told);
     // Revue 9 : un rangement ordinaire n'est jamais retiré ni caché parce qu'il n'est pas authentifié.
     ok(await H.st(() => window.__store.getState().wsItems.some((i) => i.id === 'wsEvilO')), `${tag} : le rangement forgé reste (montré, P ouvert), sans être un partage`);
     // Le même rangement, apparu sans geste pendant la session : déplacé avec tout O vers O2 (barre de sélection).

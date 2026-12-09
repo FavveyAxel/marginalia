@@ -263,8 +263,8 @@ try {
     ok(H.fmt(fA) === 'v2' && !inDb(H, A_TITLE), '1. P verrouillé, une modification : rien ne sort', H.fmt(fA));
     await H.capture();
     ok(await H.unlockUi(P), '1. P déverrouillé');
-    const said = await H.said(/ne confirme pas/);
-    ok(!!said && said.includes(A_TITLE), '1. la personne est prévenue : la base commune dit Alpha rangé ailleurs, indication ignorée', said);
+    const said = await H.said(/à du contenu hors de l’espace : (il reste chiffré|ils restent chiffrés) dans «/);
+    ok(!!said && said.includes(A_TITLE) && !/quelqu’un d’autre|ne confirme pas/.test(said), '1. la personne est prévenue : la base commune dit Alpha rangé ailleurs, indication ignorée', said);
     await H.idle();
     await wait(2500);
     await H.idle();
@@ -410,8 +410,8 @@ try {
     await H.launch();
     await H.capture();
     ok(await H.unlockUi(P), '3. P déverrouillé');
-    const said = await H.said(/ne confirme pas/);
-    ok(!!said && said.includes('LIVRE-SECRET-4410'), '3. la personne est prévenue (fiche forgée ignorée pour ce livre)', said);
+    const said = await H.said(/à du contenu hors de l’espace : (il reste chiffré|ils restent chiffrés) dans «/);
+    ok(!!said && said.includes('LIVRE-SECRET-4410') && !/quelqu’un d’autre|ne confirme pas/.test(said), '3. la personne est prévenue (fiche forgée ignorée pour ce livre)', said);
     await H.idle();
     await H.st(() => window.__store.getState().updateSettings({}));
     await settle(H);

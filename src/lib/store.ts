@@ -1979,13 +1979,21 @@ function sayEntries(db: Database, wsId: string, late: WorkspaceItem[]): void {
   const keptBy = new Map<string, string>();
   for (const [w, c] of Object.entries(otherOpenCapsules(wsId))) for (const k of capsuleHeldKeys(c)) if (!keptBy.has(k)) keptBy.set(k, w);
   const holder = (i: WorkspaceItem) => keptBy.get(kindKey(i.kind, i.refId));
+  // L'espace qui le gardera vraiment : celui dont la capsule le contient une fois la base répartie entre
+  // tous les espaces ouverts (ce que l'enregistrement écrira), pas forcément celui qui le contenait. Lu
+  // sur le store actuel (rangements repris compris), pas sur `db`, qui peut les précéder.
+  const after = new Map<string, string>();
+  const cur = pickDb(useStore.getState());
+  const openIds = openSpaceIds(cur);
+  if (openIds.includes(wsId)) for (const [w, c] of Object.entries(splitDb(cur, openIds, spaceMemory).capsules)) for (const k of capsuleHeldKeys(c)) if (!after.has(k)) after.set(k, w);
+  const keeper = (i: WorkspaceItem) => after.get(kindKey(i.kind, i.refId)) ?? holder(i)!;
   const kept = late.filter((i) => holder(i));
   const stays = late.filter((i) => !holder(i) && placesOf(i).length);
   const sealed = late.filter((i) => !holder(i) && !placesOf(i).length);
   const why = `pendant qu’il était verrouillé (version précédente de Marginalia, ou base modifiée hors de Marginalia)`;
   if (kept.length) {
     const many = kept.length > 1;
-    const where = [...new Set(kept.map((i) => wsName(holder(i)!)))].map((x) => `« ${x} »`).join(', ');
+    const where = [...new Set(kept.map((i) => wsName(keeper(i))))].map((x) => `« ${x} »`).join(', ');
     s.toast(
       `${cap(labels(db, kept.map((i) => i.refId)) || 'un élément')} ${many ? 'avaient été rangés' : 'avait été rangé'} dans « ${name} » ${why} : ${many ? 'ils y sont repris, et restent chiffrés' : 'il y est repris, et reste chiffré'} ` +
         `(contenu${many ? 's' : ''} par l’espace chiffré ${where} ; rien n’est retiré). Si ce n’est pas vous, retirez-${many ? 'les' : 'le'} de « ${name} ».`,
@@ -2069,12 +2077,10 @@ function sayOpened(wsId: string, capsule: Capsule, shared: string[], unsure: Rec
     const many = fresh.length > 1;
     const canShare = fresh.some((id) => rangeable(db, id));
     s.toast(
-      `La base commune (en clair sur le disque) relie ${many ? `${fresh.length} éléments` : 'un élément'} de « ${name} » (${labels(db, fresh)}) à du contenu hors de l’espace, ` +
-        `ce que le contenu chiffré de l’espace ne confirme pas : ${many ? 'ils restent chiffrés' : 'il reste chiffré'} dans l’espace. ` +
-        'Si vous n’avez pas modifié vos données hors de Marginalia, la base a pu être modifiée par quelqu’un d’autre. ' +
-        `Un rangement dans un espace ordinaire qui ne vient pas de vous peut être retiré de cet espace ordinaire : ${many ? 'ces éléments restent' : 'l’élément reste'} dans « ${name} ».` +
+      `La base commune (en clair sur le disque) relie ${many ? `${fresh.length} éléments` : 'un élément'} de « ${name} » (${labels(db, fresh)}) à du contenu hors de l’espace : ` +
+        `${many ? 'ils restent chiffrés' : 'il reste chiffré'} dans « ${name} » (rien n’est retiré ni rendu commun).` +
         (canShare ? ` Pour rendre commun un écrit, un livre, un plan, une fiche ou une carte, rangez-le vous-même dans un espace ordinaire (« Ajouter à un espace »), « ${name} » ouvert.` : ''),
-      'error',
+      'info',
       { label: 'OK', run: () => {} },
     );
   }

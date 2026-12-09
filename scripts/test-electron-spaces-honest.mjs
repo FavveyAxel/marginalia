@@ -25,7 +25,11 @@
 //      quand les deux sont ouverts, l'écrit reste chiffré ; aucun message n'accuse ni ne ment.
 //   6. Trois espaces chiffrés : partage d'un écrit, déplacé entre espaces ordinaires (« Déplacer vers… »),
 //      mis à la corbeille puis restauré ; livre d'un troisième espace ; relances dans plusieurs ordres.
-//   À chaque étape des sections 3 à 6 : aucun titre, extrait ni note de ce qui est chiffré dans db.json
+//   7. Messages d'usages honnêtes qui accusaient (revue 11) : fiche commune sur un livre de P faite AVANT de
+//      chiffrer P (7a) ; écrit de Q rangé aussi dans P, Q verrouillé, chiffrement de P retiré, puis Q (7b) ;
+//      rangement U3 de la version publiée, chiffrement de P retiré, puis Q (7c). Aucun message n'accuse ;
+//      l'espace qu'un message dit garder l'élément chiffré le garde vraiment (seul, il l'ouvre).
+//   À chaque étape des sections 3 à 7 : aucun titre, extrait ni note de ce qui est chiffré dans db.json
 //   (journal compris) ni dans db.json.bak.
 // MARGINALIA_TEST_ONLY=1,2 : ces sections seulement. MARGINALIA_OLD_ROOT : version précédente construite
 // (electron/, dist/, node_modules/) ; absent : construite ici (git archive de MARGINALIA_OLD_REF).
@@ -43,7 +47,7 @@ const only = String(process.env.MARGINALIA_TEST_ONLY || '').split(',').filter(Bo
 const want = (n) => !only.length || only.includes(String(n));
 let OLD = process.env.MARGINALIA_OLD_ROOT ? path.resolve(process.env.MARGINALIA_OLD_ROOT) : '';
 let builtOld = '';
-if ((want(1) || want(5)) && !OLD) {
+if ((want(1) || want(5) || want(7)) && !OLD) {
   const ref = process.env.MARGINALIA_OLD_REF || 'bd0055e';
   builtOld = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-old-'));
   try {
@@ -61,7 +65,7 @@ if ((want(1) || want(5)) && !OLD) {
     process.exit(1);
   }
 }
-if ((want(1) || want(5)) && !fs.existsSync(path.join(OLD, 'dist', 'index.html'))) {
+if ((want(1) || want(5) || want(7)) && !fs.existsSync(path.join(OLD, 'dist', 'index.html'))) {
   console.log(`ÉCHEC MARGINALIA_OLD_ROOT (${OLD}) ne désigne pas une version précédente construite (dist/index.html absent).`);
   process.exit(1);
 }
@@ -174,6 +178,20 @@ function profile(tag, from) {
     await H.flush();
     await H.flush();
     await H.idle();
+  };
+  /** « Retirer le chiffrement… » : rend vrai si l'espace n'est plus chiffré. */
+  H.decrypt = async (ws) => {
+    await H.page.click(`[data-ws-id="${ws}"]`, { button: 'right' });
+    await H.page.getByRole('menuitem', { name: 'Retirer le chiffrement…' }).click();
+    await H.page.waitForSelector('[data-testid="space-decrypt-dialog"]');
+    await H.page.fill('[data-testid="space-decrypt-dialog"] [data-testid="space-password"]', PW);
+    await H.page.click('[data-testid="space-decrypt-go"]');
+    const gone = await H.page.waitForSelector('[data-testid="space-decrypt-dialog"]', { state: 'detached', timeout: 30000 }).then(() => true, () => false);
+    await H.flush();
+    await H.idle();
+    await H.flush();
+    await H.collect();
+    return gone && !H.db().workspaces.find((w) => w.id === ws).encrypted;
   };
   H.fmt = (id, f = 'document.docx') => {
     try {
@@ -306,6 +324,9 @@ async function moveUi(H, fromWs, itemId, dest) {
   await H.idle();
   await H.flush();
 }
+/** Espace qu'un message dit garder l'élément chiffré (« contenu par l’espace chiffré « X » » ou « reste chiffré dans « X » »). */
+const namedHolders = (msg) => [...String(msg).matchAll(/(?:contenus? par l’espace chiffré|restent? chiffrés? dans) « ([^»]+) »/g)].map((m) => m[1]);
+const readable = (H, id) => H.st((id) => window.__store.getState().drafts.some((d) => d.id === id) || window.__store.getState().books.some((d) => d.id === id), id);
 const itemOf = (H, ws, id) => H.st(({ ws, id }) => window.__store.getState().wsItems.find((i) => i.workspaceId === ws && i.refId === id)?.id ?? null, { ws, id });
 const newStudy = (H, O, K, id) =>
   H.st(({ O, K, id }) => {
@@ -632,6 +653,17 @@ try {
       await H.lock(Q);
       noLeak(H, `${tag} : tout verrouillé`, SEC);
       await H.quit();
+      // Revue 11 (B2) : l'espace que le message nomme garde vraiment Y (seul ouvert, il le lit).
+      const named = namedHolders(late || '');
+      ok(named.length === 1 && ['Privé', 'Autre'].includes(named[0]), `${tag} : le message nomme un seul espace qui garde Y`, named);
+      if (named.length === 1) {
+        await H.launch();
+        const hw = named[0] === 'Privé' ? P : Q;
+        ok(await H.unlock(hw), `${tag} : relance, « ${named[0]} » seul (nommé par le message)`);
+        ok(await readable(H, ids.Y), `${tag} : « ${named[0]} » seul ouvre Y : le message disait vrai`);
+        await H.lock(hw);
+        await H.quit();
+      }
       // Relance : P seul, puis Q seul, puis les deux : le rangement est toujours là.
       await H.launch();
       ok(await H.unlock(P), `${tag} : relance, P seul`);
@@ -642,6 +674,112 @@ try {
       ok(await pRanged(H), `${tag} : relance, Q puis P : Y rangé dans P`);
       invariants(H, `${tag} : relance`, ids, O, base);
       noLeak(H, `${tag} : relance`, SEC);
+      await H.quit();
+    }
+  }
+
+  // ══ 7. Revue 11 : usages honnêtes qui recevaient un message accusateur ══
+  if (want(7)) {
+    // Aucun message accusateur ; tout espace nommé comme gardant l'élément chiffré est ouvert et le lit.
+    const honestSaid = async (H, tag) => {
+      await H.collect();
+      noTamper(H, tag);
+      for (const m of H.said) {
+        for (const n of namedHolders(m)) {
+          const open = await H.st((n) => { const s = window.__store.getState(); const w = s.workspaces.find((x) => x.name === n); return !!w && (!w.encrypted || s.unlockedSpaces.includes(w.id)); }, n);
+          ok(open, `${tag} : l’espace nommé par le message (« ${n} ») est ouvert`, m.slice(0, 200));
+        }
+      }
+    };
+    // 7a. Fiche commune sur le livre K de P faite avant de chiffrer P.
+    {
+      const tag = '7a. fiche commune avant le chiffrement';
+      const H = profile('r11a');
+      await H.launch();
+      const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+      const O = await H.st(() => window.__store.getState().createWorkspace('Ordinaire').id);
+      const Kid = await importBook(H, P);
+      await H.st((K) => window.__store.getState().addHighlight({ bookId: K, text: 'HON~extrait~K7', note: 'HON~note~K7', color: 'yellow', cfi: '', chapterHref: '' }), Kid);
+      await newStudy(H, O, Kid, 'honstudy7');
+      await H.flush();
+      await H.capture();
+      await H.encrypt(P, true);
+      await H.idle();
+      await H.flush();
+      await honestSaid(H, `${tag} : juste après le chiffrement`);
+      const SEC = [T('K'), 'HON~extrait~K7', 'HON~note~K7'];
+      noLeak(H, `${tag} : P chiffré`, SEC);
+      await H.lock(P);
+      noLeak(H, `${tag} : P verrouillé`, SEC);
+      await H.quit();
+      await H.launch();
+      ok(await H.unlock(P), `${tag} : relance, P déverrouillé`);
+      ok((await readable(H, Kid)) && (await H.st(() => window.__store.getState().studies.some((x) => x.id === 'honstudy7'))), `${tag} : livre et fiche toujours là`);
+      await honestSaid(H, `${tag} : relance`);
+      noLeak(H, `${tag} : relance`, SEC);
+      await H.quit();
+    }
+    // 7b. Écrit Y de Q rangé aussi dans P (les deux ouverts) ; Q verrouillé ; chiffrement de P retiré ; Q ensuite.
+    {
+      const tag = '7b. chiffrement retiré, puis Q';
+      const H = profile('r11b');
+      await H.launch();
+      const Q = await H.st(() => window.__store.getState().createWorkspace('Autre').id);
+      await wait(30);
+      const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+      const ids = { ...(await importDrafts(H, Q, ['Y'])) };
+      Object.assign(ids, await importDrafts(H, P, ['B']));
+      await H.flush();
+      await H.encrypt(P, true);
+      await H.encrypt(Q, false);
+      await addTo(H, P, 'draft', ids.Y);
+      await H.flush();
+      await H.idle();
+      await H.lock(Q);
+      const done = await H.decrypt(P);
+      ok(done, `${tag} : chiffrement de P retiré (Q verrouillé)`, { order: Q < P });
+      noLeak(H, `${tag} : P déchiffré`, [T('Y')]);
+      await H.quit();
+      await H.launch();
+      await H.capture();
+      ok(await H.unlock(Q), `${tag} : relance, Q déverrouillé`);
+      ok(await readable(H, ids.Y), `${tag} : Y lisible avec Q`);
+      await honestSaid(H, tag);
+      noLeak(H, `${tag} : Q ouvert`, [T('Y')]);
+      await H.lock(Q);
+      noLeak(H, `${tag} : Q verrouillé`, [T('Y')]);
+      await H.quit();
+    }
+    // 7c. Rangement U3 (version publiée), puis cette version : P, chiffrement de P retiré, relance, Q.
+    {
+      const tag = '7c. U3, chiffrement de P retiré, puis Q';
+      const H = profile('r11c');
+      await H.launch(OLD);
+      const P = await H.st(() => window.__store.getState().createWorkspace('Privé').id);
+      const Q = await H.st(() => window.__store.getState().createWorkspace('Autre').id);
+      const ids = { ...(await importDrafts(H, P, ['B'])) };
+      Object.assign(ids, await importDrafts(H, Q, ['Y']));
+      await H.flush();
+      await H.encrypt(P, true);
+      await H.encrypt(Q, false);
+      await H.lock(P);
+      await addTo(H, P, 'draft', ids.Y);
+      await H.flush();
+      await H.idle();
+      await H.lock(Q);
+      await H.quit();
+      await H.launch();
+      ok(await H.unlock(P), `${tag} : P déverrouillé`);
+      ok(await H.decrypt(P), `${tag} : chiffrement de P retiré`);
+      await H.quit();
+      await H.launch();
+      await H.capture();
+      ok(await H.unlock(Q), `${tag} : relance, Q déverrouillé`);
+      ok(await readable(H, ids.Y), `${tag} : Y lisible avec Q`);
+      await honestSaid(H, tag);
+      noLeak(H, `${tag} : Q ouvert`, [T('Y')]);
+      await H.lock(Q);
+      noLeak(H, `${tag} : Q verrouillé`, [T('Y')]);
       await H.quit();
     }
   }

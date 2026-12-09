@@ -564,6 +564,10 @@ async function loadDbSafely() {
     if (!r.ok) continue;
     const st = await fsp.stat(f).catch(() => null);
     await writeData(dbPath(), r.text);
+    // Base reprise d'une copie (plus ancienne) : ses capsules peuvent précéder le repère des générations,
+    // sans que personne ait rien remis en place. Comme pour une restauration, le repère est mis de côté
+    // (gardé, renommé) ; il est refait au prochain déverrouillage.
+    await fsp.rename(anchorFile(), `${anchorFile()}.avant-reprise-${stamp()}`).catch((e) => e && e.code !== 'ENOENT' && diag('espaces', 'repère non mis de côté', e.message));
     onDbLoaded(r);
     diag('base', 'restauree depuis', path.basename(f), st ? new Date(st.mtimeMs).toISOString() : '');
     if (!main.missing) {

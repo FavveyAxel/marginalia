@@ -11,6 +11,8 @@
 //      Avec un repère (version précédente utilisée entre-temps, ou ancienne copie) : avertissement qui dit
 //      les deux possibilités, une fois.
 //   5. Une restauration de sauvegarde met le repère de côté : pas de faux avertissement après.
+//   6. Base illisible, reprise automatiquement depuis db.json.bak (capsule d'une génération plus
+//      ancienne) : repère mis de côté, pas de faux avertissement.
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-rollback.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -224,6 +226,33 @@ try {
   ok(moved && fs.readdirSync(path.join(UD, 'backups')).some((n) => n.startsWith('avant-restauration-') && fs.existsSync(path.join(UD, 'backups', n, 'spaces-anchor.json'))), 'restauration : repère mis de côté avec l’état précédent', await app.evaluate(() => globalThis.__restoreError || ''));
   const r6 = await unlockApi(seed.prive);
   ok(r6.ok === true && !r6.warning && r6.capsule.includes('Version-ANCIENNE'), 'après la restauration : capsule de la sauvegarde ouverte, sans avertissement', r6.ok ? r6.warning || '' : r6);
+  await quit();
+  // Deux enregistrements de l'espace, ouvert par l'interface : la copie .bak garde l'avant-dernier.
+  await launch();
+  await st((id) => window.__store.getState().navigate({ name: 'workspace', workspaceId: id, groupId: null }), seed.prive);
+  await page.waitForSelector('[data-testid="space-locked"]');
+  await page.fill('[data-testid="space-password"]', PW);
+  await page.click('[data-testid="space-unlock"]');
+  await page.waitForSelector('[data-testid="space-bar"]', { timeout: 30000 });
+  await idle();
+  await rename('Version-6a');
+  await rename('Version-6b');
+  await quit();
+
+  // ── 6. Base illisible : reprise automatique depuis db.json.bak (copie de l'écriture précédente) ──
+  const bak = JSON.parse(fs.readFileSync(DB + '.bak', 'utf8'));
+  const genBak = capInfo(bak.sealedSpaces[seed.prive]).gen;
+  const genAnchor = anchor().gens[seed.prive].n;
+  ok(genBak < genAnchor, 'préparation : la copie .bak porte une génération plus ancienne que le repère', { genBak, genAnchor });
+  fs.writeFileSync(DB, '{"base coupée par un arrêt');
+  await launch();
+  await page.waitForFunction(() => document.body.innerText.includes('restaurée automatiquement'), null, { timeout: 15000 }).catch(() => {});
+  const asideAnchor = fs.readdirSync(UD).some((n) => n.startsWith('spaces-anchor.json.avant-reprise-'));
+  ok(asideAnchor && !fs.existsSync(ANCHOR), 'reprise depuis .bak : repère mis de côté (gardé, renommé)', fs.readdirSync(UD));
+  const r7 = await unlockApi(seed.prive);
+  ok(r7.ok === true && !r7.warning, 'déverrouillage après la reprise automatique : pas de faux avertissement', r7.ok ? r7.warning || '' : r7);
+  await idle();
+  ok(anchor() && anchor().gens[seed.prive].n === capInfo(db().sealedSpaces[seed.prive]).gen, 'repère refait d’après la capsule écrite');
   sk.fill(0);
   await quit();
 } catch (e) {

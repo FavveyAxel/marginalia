@@ -263,7 +263,7 @@ try {
     ok(H.fmt(fA) === 'v2' && !inDb(H, A_TITLE), '1. P verrouillé, une modification : rien ne sort', H.fmt(fA));
     await H.capture();
     ok(await H.unlockUi(P), '1. P déverrouillé');
-    const said = await H.said(/indication ignorée/);
+    const said = await H.said(/ne confirme pas/);
     ok(!!said && said.includes(A_TITLE), '1. la personne est prévenue : la base commune dit Alpha rangé ailleurs, indication ignorée', said);
     await H.idle();
     await wait(2500);
@@ -410,7 +410,7 @@ try {
     await H.launch();
     await H.capture();
     ok(await H.unlockUi(P), '3. P déverrouillé');
-    const said = await H.said(/indication ignorée/);
+    const said = await H.said(/ne confirme pas/);
     ok(!!said && said.includes('LIVRE-SECRET-4410'), '3. la personne est prévenue (fiche forgée ignorée pour ce livre)', said);
     await H.idle();
     await H.st(() => window.__store.getState().updateSettings({}));
@@ -451,7 +451,7 @@ try {
     await H.launch();
     await H.capture();
     ok(await H.unlockUi(P), '4. P déverrouillé');
-    const said = await H.said(/Déjà communs/);
+    const said = await H.said(/Déjà commun/);
     ok(!!said && /Alpha/.test(said) && !/Beta/.test(said), '4. la personne voit qu’Alpha est déjà commun (et pas Beta)', said);
     await H.idle();
     await settle(H);

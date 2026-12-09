@@ -7,7 +7,8 @@ import { createRequire } from 'node:module';
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const require = createRequire(import.meta.url);
 const K = require(path.join(ROOT, 'electron/spaces.cjs'));
-const { spaceScope, splitDb, mergeCapsule, withoutCapsule, parseCapsule, capsuleHeld, evidenceKeys } = await import(path.join(ROOT, 'src/lib/spaces.ts'));
+const { spaceScope, splitDb, mergeCapsule, withoutCapsule, parseCapsule, capsuleHeld } = await import(path.join(ROOT, 'src/lib/spaces.ts'));
+const X = await import(path.join(ROOT, 'src/lib/spaceExits.ts'));
 const ok = (c, m, extra = '') => {
   console.log((c ? 'OK   ' : 'ÉCHEC ') + m + (extra !== '' ? ' — ' + (typeof extra === 'string' ? extra : JSON.stringify(extra)) : ''));
   if (!c) process.exitCode = 1;
@@ -105,11 +106,12 @@ ok(parseCapsule('{"v":1,"wsId":"X"}', 'A') === null && parseCapsule('[]', 'A') =
 const evil = parseCapsule(JSON.stringify({ v: 1, wsId: 'A', wsItems: [{ id: 'e', workspaceId: 'P', kind: 'draft', refId: 'd-normal' }], groups: [{ id: 'g', workspaceId: 'P' }], maps: { __proto__: { nodes: [] } }, books: [null, 3, { id: 5 }] }), 'A');
 ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length === 0 && {}.nodes === undefined, 'capsule piégée : rien d’étranger à l’espace, pas de pollution de prototype');
 
-// ── 3. Garde : la base commune (en clair) ne fait sortir de l'espace rien que la capsule contenait ──
+// ── 3. Tenu par la capsule : rien n'en sort sans geste de sortie de la personne ──
 // P (chiffré) contient un écrit, un livre (extrait, fiche, reconstruction, carte), un plan et son écrit,
-// un concept. Chaque relation que le partage consulte est forgée dans la base commune, une à la fois :
-// présente à l'ouverture (indice ignoré, l'élément reste dans P) ; créée pendant la session (geste de la
-// personne : l'élément devient commun, partage voulu).
+// un concept. Chaque relation que le partage consulte est ajoutée à la base commune, une à la fois :
+// qu'elle y soit à l'ouverture (forgée) ou qu'elle apparaisse pendant la session (corbeille, « Annuler »,
+// geste sur un AUTRE élément), l'élément reste dans P. Seul un geste de sortie sur CET élément (ranger
+// dans un espace ordinaire, retirer de l'espace) le fait sortir, avec ce qui lui appartient.
 {
   const P = 'wsP';
   const clean = {
@@ -126,18 +128,23 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
     books: [{ id: 'bB', title: 'Livre secret' }, { id: 'bX', title: 'Livre commun' }],
     drafts: [{ id: 'dA', title: 'Journal secret' }, { id: 'dPlan', title: 'Écrit du plan secret' }, { id: 'dR', title: 'Partagé' }],
     plans: [{ id: 'pP', title: 'Plan secret', draftId: 'dPlan', parts: [] }],
-    highlights: [{ id: 'hB', bookId: 'bB', text: 'note secrète', conceptIds: ['cX'] }],
+    highlights: [{ id: 'hB', bookId: 'bB', text: 'note secrète', note: 'NOTE', conceptIds: ['cX'] }],
     concepts: [{ id: 'cX', name: 'Concept secret', senses: [], links: [] }],
     maps: { bB: { bookId: 'bB', nodes: [], edges: [] } },
     arguments: [{ id: 'aB', bookId: 'bB', title: 'Arg secret' }],
     studies: [{ id: 'sB', bookId: 'bB', title: 'Fiche secrète' }],
-    cards: [], bookmarks: [], trash: [], activity: [], mapVersions: [], settings: {},
+    cards: [{ id: 'kB', bookId: 'bB', highlightId: 'hB', conceptId: null }], bookmarks: [], trash: [], activity: [], mapVersions: [], settings: {},
   };
   const capP = spaceScope(clean, P);
   const held = capsuleHeld(capP);
-  ok(['dA', 'bB', 'pP', 'dPlan', 'hB', 'cX', 'aB', 'sB'].every((x) => held.has(x)) && !held.has('dR'), 'capsule de P : contenu de référence', [...held]);
-  ok(JSON.stringify(capP.shared) === '["dR"]', 'liste « shared » : rangé dans P et dans un espace ordinaire, non contenu', capP.shared);
-  // Relations forgées : [nom, ajout à la base, élément qui sortirait]
+  ok(['dA', 'bB', 'pP', 'dPlan', 'hB', 'cX', 'aB', 'sB', 'kB'].every((x) => held.has(x)) && !held.has('dR'), 'capsule de P : contenu de référence', [...held]);
+  ok(JSON.stringify(capP.shared) === '["dR"]', 'sans mémoire d’espace : « shared » d’après les rangements', capP.shared);
+  const none = () => ({ shares: new Set(), removals: new Set() });
+  const mem = (exits = none, extra = {}) => ({ ids: new Set(), entries: new Set(), sticky: { held, shared: new Set(['dR']), exits, alsoIn: {}, open: new Set([P]), ...extra } });
+  const inCap = (c, id) => capsuleHeld(c).has(id);
+  const stable = spaceScope(clean, P, mem());
+  ok(norm({ ...stable, stuck: undefined, absorbed: undefined }) === norm({ ...capP, stuck: undefined, absorbed: undefined }) && stable.stuck.length === 0, 'tenu, rien de changé : même capsule, rien à signaler');
+  // Relations ajoutées à la base : [nom, ajout, élément qui sortirait par les relations]
   const w = (id, kind, refId) => (d) => d.wsItems.push({ id, workspaceId: 'wsO', kind, refId, groupId: null, order: 9 });
   const forged = [
     ['rangement ordinaire d’un écrit (draft)', w('f1', 'draft', 'dA'), 'dA'],
@@ -146,53 +153,102 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
     ['rangement ordinaire de la fiche (study)', w('f4', 'study', 'sB'), 'sB'],
     ['rangement ordinaire de la reconstruction (argument)', w('f5', 'argument', 'aB'), 'aB'],
     ['rangement ordinaire de la carte du livre (map)', w('f6', 'map', 'bB'), 'bB'],
-    ['fiche commune forgée sur le livre (study → book)', (d) => { d.studies.push({ id: 'sF', bookId: 'bB', title: 'x' }); w('f7', 'study', 'sF')(d); }, 'bB'],
-    ['reconstruction forgée sur le livre (argument → book)', (d) => { d.arguments.push({ id: 'aF', bookId: 'bB', title: 'x' }); w('f8', 'argument', 'aF')(d); }, 'bB'],
-    ['carte forgée sur le livre (map → book)', (d) => { d.maps.mF = { kind: 'board', bookId: 'bB', nodes: [], edges: [] }; w('f9', 'map', 'mF')(d); }, 'bB'],
-    ['plan commun forgé sur l’écrit du plan (plan → draft)', (d) => d.plans.push({ id: 'pF', title: 'x', draftId: 'dPlan', parts: [] }), 'dPlan'],
-    ['extrait commun forgé sur le concept (highlight → concept)', (d) => d.highlights.push({ id: 'hF', bookId: 'bX', text: 'x', conceptIds: ['cX'] }), 'cX'],
-    ['carte commune forgée sur le concept (map → concept)', (d) => { d.maps.mC = { kind: 'board', bookId: '', nodes: [{ id: 'n', conceptId: 'cX' }], edges: [] }; }, 'cX'],
-    ['plan commun forgé sur le concept (plan → concept)', (d) => d.plans.push({ id: 'pC', title: 'x', parts: [{ id: 'n', title: '', note: '', items: [{ id: 'x', ref: { kind: 'concept', id: 'cX' } }], children: [] }] }), 'cX'],
+    ['fiche commune sur le livre, rangée (study → book)', (d) => { d.studies.push({ id: 'sF', bookId: 'bB', title: 'x' }); w('f7', 'study', 'sF')(d); }, 'bB'],
+    ['reconstruction commune sur le livre, rangée (argument → book)', (d) => { d.arguments.push({ id: 'aF', bookId: 'bB', title: 'x' }); w('f8', 'argument', 'aF')(d); }, 'bB'],
+    ['carte commune sur le livre, rangée (map → book)', (d) => { d.maps.mF = { kind: 'board', bookId: 'bB', nodes: [], edges: [] }; w('f9', 'map', 'mF')(d); }, 'bB'],
+    ['plan commun sur l’écrit du plan (plan → draft)', (d) => d.plans.push({ id: 'pF', title: 'x', draftId: 'dPlan', parts: [] }), 'dPlan'],
+    ['extrait commun étiqueté du concept (highlight → concept)', (d) => d.highlights.push({ id: 'hF', bookId: 'bX', text: 'x', conceptIds: ['cX'] }), 'cX'],
+    ['plan commun qui cite le concept (plan → concept)', (d) => d.plans.push({ id: 'pC', title: 'x', parts: [{ id: 'n', title: '', note: '', items: [{ id: 'x', ref: { kind: 'concept', id: 'cX' } }], children: [] }] }), 'cX'],
   ];
-  const inCap = (c, id) => capsuleHeld(c).has(id);
   for (const [name, add, target] of forged) {
     const db2 = structuredClone(clean);
     add(db2);
     const bare = spaceScope(db2, P, { ids: new Set(), entries: new Set() });
-    // Ouverture : la base forgée était déjà là.
-    const atOpen = spaceScope(db2, P, { ids: new Set(), entries: new Set(), guard: { held, base: evidenceKeys(db2), alsoIn: {}, open: new Set([P]) } });
-    // Pendant la session : la même relation créée après l'ouverture (base = la base propre).
-    const inSession = spaceScope(db2, P, { ids: new Set(), entries: new Set(), guard: { held, base: evidenceKeys(clean), alsoIn: {}, open: new Set([P]) } });
-    ok(!inCap(bare, target), `${name} : sans garde, ${target} sortirait (test significatif)`);
-    ok(inCap(atOpen, target) && norm(atOpen) === norm({ ...capP, wsItems: atOpen.wsItems }), `${name} : présente à l’ouverture, ignorée — ${target} reste dans P, capsule inchangée`);
-    ok(!inCap(inSession, target), `${name} : créée pendant la session, ${target} devient commun (partage voulu)`);
+    const kept = spaceScope(db2, P, mem());
+    ok(!inCap(bare, target), `${name} : par les seules relations, ${target} sortirait (test significatif)`);
+    ok(held.size === [...held].filter((x) => inCap(kept, x)).length && kept.stuck.includes(target), `${name} : ${target} et tout ce que P contient restent dans P ; noté « stuck »`, kept.stuck);
   }
-  // Rangement ordinaire d'un écrit contenu, créé pendant la session : noté dans « shared ».
+  // Geste sur un AUTRE élément (commun) qui cite un élément tenu : n'emporte rien (N1).
   {
     const db2 = structuredClone(clean);
-    w('s1', 'draft', 'dA')(db2);
-    const c2 = spaceScope(db2, P, { ids: new Set(), entries: new Set(), guard: { held, base: evidenceKeys(clean), alsoIn: {}, open: new Set([P]) } });
-    ok(!inCap(c2, 'dA') && c2.shared.includes('dA'), 'partage pendant la session : l’écrit quitte la capsule et la liste « shared » le note', c2.shared);
-    const c3 = spaceScope(db2, P, { ids: new Set(), entries: new Set(), guard: { held, base: evidenceKeys(db2), alsoIn: {}, open: new Set([P]) } });
-    ok(inCap(c3, 'dA') && !c3.shared.includes('dA'), 'même rangement présent à l’ouverture : ni sortie, ni « shared »', c3.shared);
+    db2.maps.mF = { kind: 'board', bookId: 'bB', bookIds: ['bB'], nodes: [], edges: [] };
+    db2.studies.push({ id: 'sF', bookId: 'bB', title: 'x' });
+    w('g1', 'map', 'mF')(db2);
+    w('g2', 'study', 'sF')(db2);
+    const c2 = spaceScope(db2, P, mem(() => ({ shares: new Set(['mF', 'sF']), removals: new Set() })));
+    ok(['bB', 'hB', 'kB'].every((x) => inCap(c2, x)), 'carte ou fiche commune qui cite le livre, rangée par la personne : le livre, ses extraits et notes restent dans P');
   }
-  // Élément qu'un autre espace chiffré cite (alsoIn) : ajouté à `held` par l'interface (store.spaceOpened).
+  // Gestes de sortie sur l'élément lui-même.
   {
     const db2 = structuredClone(clean);
-    db2.wsItems.push({ id: 'f10', workspaceId: 'wsO', kind: 'draft', refId: 'dR2', groupId: null, order: 9 }, { id: 'pi9', workspaceId: P, kind: 'draft', refId: 'dR2', groupId: null, order: 9 });
-    db2.drafts.push({ id: 'dR2', title: 'Tenu par Q' });
-    const g = { held: new Set([...held, 'dR2']), base: evidenceKeys(db2), alsoIn: { dR2: ['wsQ'] }, open: new Set([P, 'wsQ']) };
-    const c2 = spaceScope(db2, P, { ids: new Set(), entries: new Set(), guard: g });
-    ok(!c2.shared.includes('dR2'), 'élément cité par un autre espace chiffré, rangement ordinaire présent à l’ouverture : jamais noté « shared »', c2.shared);
+    w('s1', 'book', 'bB')(db2);
+    const c2 = spaceScope(db2, P, mem(() => ({ shares: new Set(['bB']), removals: new Set() })));
+    ok(!['bB', 'hB', 'sB', 'aB', 'kB'].some((x) => inCap(c2, x)) && !Object.keys(c2.maps).includes('bB'), 'livre rangé par la personne dans un espace ordinaire : il sort avec ses extraits, fiches, reconstructions, carte, cartes de révision', capsuleHeld(c2));
+    ok(c2.shared.includes('bB') && !c2.stuck.includes('bB'), 'partage noté dans « shared », rien à signaler', c2.shared);
+    ok(inCap(c2, 'dA') && inCap(c2, 'pP'), 'le reste de P y reste');
+    const db3 = structuredClone(clean);
+    db3.wsItems = db3.wsItems.filter((i) => i.id !== 'pi1');
+    const c3 = spaceScope(db3, P, mem(() => ({ shares: new Set(), removals: new Set(['dA']) })));
+    ok(!inCap(c3, 'dA'), 'écrit retiré de P par la personne : il sort');
+    const c4 = spaceScope(db3, P, mem());
+    ok(inCap(c4, 'dA') && c4.stuck.includes('dA'), 'rangement de P disparu sans geste (base modifiée, corbeille) : l’écrit reste dans P');
+    // Un geste nommant un élément commun n'emporte rien de tenu.
+    const c5 = spaceScope(clean, P, mem(() => ({ shares: new Set(['dR', 'bX']), removals: new Set() })));
+    ok(held.size === [...held].filter((x) => inCap(c5, x)).length, 'geste sur des éléments communs : rien de P ne sort');
   }
-  // Épingle : retiré de P alors que Q (verrouillé) le cite : reste dans P ; Q ouvert : la place se décide là-bas.
+  // Épingle : retiré de P alors que Q (verrouillé, ou capsule illisible) le cite : reste dans P.
   {
     const db2 = structuredClone(clean);
     db2.wsItems = db2.wsItems.filter((i) => i.id !== 'pi1');
-    const locked = spaceScope(db2, P, { ids: new Set(), entries: new Set(), guard: { held, base: evidenceKeys(clean), alsoIn: { dA: ['wsQ'] }, open: new Set([P]) } });
-    const opened = spaceScope(db2, P, { ids: new Set(), entries: new Set(), guard: { held, base: evidenceKeys(clean), alsoIn: { dA: ['wsQ'] }, open: new Set([P, 'wsQ']) } });
+    const rm = () => ({ shares: new Set(), removals: new Set(['dA']) });
+    const locked = spaceScope(db2, P, mem(rm, { alsoIn: { dA: ['wsQ'] }, open: new Set([P]) }));
+    const opened = spaceScope(db2, P, mem(rm, { alsoIn: { dA: ['wsQ'] }, open: new Set([P, 'wsQ']) }));
     ok(inCap(locked, 'dA'), 'retiré de P, cité par Q verrouillé : reste chiffré dans P');
     ok(!inCap(opened, 'dA'), 'retiré de P, Q ouvert : P ne le garde plus (Q le prend s’il le range)');
+    ok(JSON.stringify(locked.left) === '["dA"]', 'retrait épinglé noté dans la capsule (« left »)', locked.left);
+    // Session suivante, sans geste : le retrait noté dans la capsule vaut encore.
+    const later = (open, ranged = db2) => spaceScope(ranged, P, mem(none, { alsoIn: { dA: ['wsQ'] }, open, left: new Set(locked.left) }));
+    ok(inCap(later(new Set([P])), 'dA') && JSON.stringify(later(new Set([P])).left) === '["dA"]', 'session suivante, Q verrouillé : toujours gardé, retrait toujours noté');
+    ok(!inCap(later(new Set([P, 'wsQ'])), 'dA') && !later(new Set([P, 'wsQ'])).left, 'session suivante, Q ouvert : le retrait noté s’applique, dA quitte P');
+    ok(inCap(later(new Set([P, 'wsQ']), clean), 'dA') && !later(new Set([P, 'wsQ']), clean).left, 'rangé de nouveau dans P : le retrait noté ne vaut plus');
+    ok(inCap(spaceScope(db2, P, mem(none, { alsoIn: {}, open: new Set([P]) })), 'dA'), 'sans retrait noté (base seule) : reste dans P');
+  }
+  // Carte commune qui copie le texte d'un élément tenu : absorbée (chiffrée avec lui), pas tenue.
+  {
+    const db2 = structuredClone(clean);
+    db2.maps.mC = { kind: 'board', bookId: '', title: 'Tableau', nodes: [{ id: 'n', conceptId: 'cX', text: 'Concept secret' }], edges: [] };
+    w('m1', 'map', 'mC')(db2);
+    const c2 = spaceScope(db2, P, mem());
+    ok(Object.keys(c2.maps).includes('mC') && c2.absorbed.includes('mC') && inCap(c2, 'cX'), 'carte commune avec une carte-concept d’un concept tenu : absorbée dans P (le nom ne va pas dans la base commune)', c2.absorbed);
+    ok(!capsuleHeld(c2).has('mC'), 'carte absorbée : pas tenue (redevient commune quand elle ne le cite plus)');
+    db2.maps.mC.nodes = [];
+    const c3 = spaceScope(db2, P, mem());
+    ok(!Object.keys(c3.maps).includes('mC'), 'carte qui ne cite plus rien de P : commune');
+  }
+  // Journal : l'entrée d'un enregistrement commun qui désigne un élément tenu suit P (nom du concept).
+  {
+    const db2 = structuredClone(clean);
+    db2.highlights.push({ id: 'hC', bookId: 'bX', text: 'commun', conceptIds: [] });
+    db2.activity.push({ id: 'eK', at: 1, refId: 'hC', bookId: 'bX', title: 'Concept « Concept secret » associé', changes: [{ col: 'highlights', id: 'hC', before: { id: 'hC', conceptIds: [] }, after: { id: 'hC', conceptIds: ['cX'] } }] });
+    db2.trash.push({ id: 'tG', refId: 'dG', title: 'Gamma', changes: [{ col: 'wsItems', id: 'wsEvil', before: { id: 'wsEvil', workspaceId: 'wsO', kind: 'draft', refId: 'dA' }, after: null }], files: [] });
+    const c2 = spaceScope(db2, P, mem());
+    ok(c2.activity.some((e) => e.id === 'eK') && c2.trash.some((e) => e.id === 'tG'), 'entrée de journal ou de corbeille qui désigne un élément tenu (même cachée dans ses changements) : dans P, pas dans la base commune');
+  }
+  // Gestes : ne valent que pour un espace déjà ouvert quand ils sont faits (un élément commun forgé avec
+  // l'identifiant d'un élément tenu, rangé pendant que P est verrouillé, n'emporte rien à son ouverture).
+  {
+    const wss = [{ id: P, name: 'Privé', encrypted: true }, { id: 'wsO', name: 'Ordinaire' }];
+    X.noteShare(wss, 'wsO', 'dA');
+    X.exitsOpened(P);
+    ok(!X.exitsFor(P).shares.has('dA'), 'geste fait avant l’ouverture de P : ne vaut pas pour P');
+    X.noteShare(wss, 'wsO', 'dA');
+    X.noteShare(wss, P, 'dB');
+    X.noteRemoval(wss, 'wsO', 'dC');
+    X.noteRemoval(wss, P, 'dD');
+    const e = X.exitsFor(P);
+    ok(e.shares.has('dA') && !e.shares.has('dB') && !e.removals.has('dC') && e.removals.has('dD'), 'P ouvert : rangé dans un espace ordinaire (partage), retiré de P (retrait) ; rien d’autre', { s: [...e.shares], r: [...e.removals] });
+    X.forgetExits(P, false);
+    ok(!X.exitsFor(P).shares.size && !X.exitsFor(P).removals.size, 'P verrouillé (plus aucun espace ouvert) : aucun geste ne vaut plus');
   }
   // Liste des citations scellée avec la capsule (« c ») : relue sans le contenu ; capsule sans liste : null.
   {

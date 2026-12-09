@@ -2283,6 +2283,10 @@ function lockedFor(wsId) {
   return new SpaceLockedError(name ? `Ce fichier est chiffré avec la clé de l’espace « ${name} », verrouillé : déverrouillez cet espace pour y accéder.` : undefined);
 }
 const itemError = (code, message, extra = {}) => Object.assign(new Error(message), { code }, extra);
+// Refus voulu (le message à la personne est déjà affiché) : le rendu reconnaît REFUSED dans le message de
+// l'erreur (seul le texte traverse l'IPC) et n'y ajoute pas « Enregistrement impossible… ».
+const REFUSED = 'MG_REFUSED';
+const refusal = (code, extra = {}) => itemError(code, `${REFUSED} : retrait du chiffrement refusé, rien n’a changé`, extra);
 const relKey = (rel) => String(rel).split(/[\\/]+/).filter(Boolean).join('/');
 // ── Sortie d'un fichier scellé : une seule règle, appliquée par le processus des secrets ──
 // Un fichier scellé ne quitte son espace (en clair, ou rescellé pour un autre espace) que par exitFile, qui
@@ -2319,6 +2323,19 @@ async function citingOf(ids) {
 async function capsuleStates() {
   await syncCapsules();
   return secretsCall('spCapsuleStates', { anchors: await anchorsObj() });
+}
+/**
+ * Espaces chiffrés (autres que `except`) dont la capsule est illisible ou invérifiable (repère invalide,
+ * absent, plus récent) : rien ne dit ce qu'elle cite, elle est donc supposée TOUT citer (épingle,
+ * retrait du chiffrement refusé). Rend { espace: 'illisible' | 'invérifiable' }. Erreur : rejetée.
+ */
+async function unsureCapsules(except) {
+  const out = {};
+  for (const [w, st] of Object.entries(await capsuleStates())) {
+    if (w === except || !st || !st.suspect) continue;
+    out[w] = st.err || st.suspect === 'illisible' ? 'illisible' : 'invérifiable';
+  }
+  return out;
 }
 /**
  * Fichier `buf` de l'élément `id` (chemin `rel`), scellé par `from`, vers `to` (espace, ou null : en
@@ -2621,7 +2638,8 @@ async function reconcilePending() {
         settled(id);
         changed = true;
       }
-      blocked.set(id, r.why);
+      // `common` : l'élément est noté commun, sa fiche (titre, notes) est donc dans la base commune.
+      blocked.set(id, { ...r.why, common: !sp.owners.has(id) });
     }
   }
   reportBlocked(blocked);
@@ -2638,7 +2656,10 @@ function reportBlocked(blocked) {
     if (['MG_SPACE_LOCKED', 'BUSY', 'CHANGED', 'MG_NOT_CITED'].includes(why.code) || blockedSaid.get(id) === why.code) continue;
     blockedSaid.set(id, why.code);
     if (why.code === 'MG_NO_RELEASE') kept.set(why.ws, [...(kept.get(why.ws) || []), id]);
-    else if (['MG_CITED', 'MG_SUSPECT', 'MG_V1_FOREIGN', 'MG_CAPSULE'].includes(why.code)) other.set(`${why.code} ${why.ws || ''}`, [...(other.get(`${why.code} ${why.ws || ''}`) || []), id]);
+    else if (['MG_CITED', 'MG_SUSPECT', 'MG_V1_FOREIGN', 'MG_CAPSULE'].includes(why.code)) {
+      const key = `${why.code} ${why.ws || ''} ${why.common ? 'c' : ''}`;
+      other.set(key, [...(other.get(key) || []), id]);
+    }
     else if (why.code === 'MG_BADKEY' || why.code === 'MG_PLAIN') bad.push(id);
     else {
       io.push(id);
@@ -2672,9 +2693,19 @@ function reportBlocked(blocked) {
       ids,
     );
   }
+  // Fiche dans la base commune : seul le fichier reste chiffré, on ne dit pas « rien n'est perdu » comme si
+  // le document entier était protégé.
   for (const [key, ids] of other) {
-    const [c, ws] = key.split(' ');
-    notify(`${ids.length > 1 ? 'Des documents restent chiffrés' : 'Un document reste chiffré'}{éléments}${exitWhy(c, ws || null)}. Rien n’est perdu.`, 'error', ids);
+    const [c, ws, common] = key.split(' ');
+    const many = ids.length > 1;
+    if (common)
+      notify(
+        `${many ? 'Les fichiers de documents restent chiffrés' : 'Le fichier d’un document reste chiffré'}{éléments}${exitWhy(c, ws || null)}. ` +
+          `Seul ${many ? 'leur fichier est' : 'son fichier est'} protégé : ${many ? 'ces documents figurent' : 'ce document figure'} dans la base commune (titre, notes, liens).`,
+        'error',
+        ids,
+      );
+    else notify(`${many ? 'Des documents restent chiffrés' : 'Un document reste chiffré'}{éléments}${exitWhy(c, ws || null)}. Rien n’est perdu.`, 'error', ids);
   }
 }
 /**
@@ -2689,12 +2720,28 @@ async function dropSpaceFiles(wsId) {
   // Éléments de l'espace : cités par sa capsule (sp.owners est refait d'après elle à l'ouverture), ou
   // nouveaux de cette session. Un élément qui en est sorti n'est rendu que si sa sortie est notée (comme
   // toujours : la liste des éléments notés, en clair, ne décide de rien).
-  const owned = ownedBy(wsId);
+  // Les éléments que la capsule cite comptent toujours, quoi que dise sp.owners (liste en clair de la base :
+  // un autre espace qui y serait noté ne fait pas sortir un élément de ce contrôle).
+  const owned = [...new Set([...ownedBy(wsId), ...(sp.cites.get(wsId) || EMPTY)])];
   // Élément de l'espace qu'un autre espace chiffré range aussi (sa capsule le cite, verrouillé ou non) :
   // le retrait est refusé, rien ne change. Le rendre lisible ou le passer à l'autre espace serait une
   // décision que la personne n'a pas prise (et, l'autre espace verrouillé, son titre irait dans la base
-  // commune) ; elle choisit en le retirant de l'un des deux espaces.
+  // commune) ; elle choisit en le retirant de l'un des deux espaces. Une capsule illisible ou
+  // invérifiable est supposée tout citer : refusé aussi, tant qu'elle l'est.
   if (owned.length) {
+    const unsure = Object.entries(await unsureCapsules(wsId));
+    if (unsure.length) {
+      const [other, why] = unsure[0];
+      const name = spaceName(wsId);
+      const oname = spaceName(other);
+      notify(
+        `Le chiffrement de ${name ? `l’espace « ${name} »` : 'cet espace'} n’a pas été retiré : le contenu chiffré de ${oname ? `l’espace « ${oname} »` : 'un autre espace chiffré'} est ${why === 'illisible' ? 'illisible' : 'impossible à vérifier'}, ` +
+          `rien ne dit qu’il ne range pas aussi des documents de cet espace. Rien n’a changé. ` +
+          (why === 'illisible' ? 'Restaurez une sauvegarde récente de la base, puis réessayez.' : `Déverrouillez ${oname ? `« ${oname} »` : 'cet autre espace'} (l’avertissement dira quoi faire), puis réessayez.`),
+        'error',
+      );
+      throw refusal(why === 'illisible' ? 'MG_CAPSULE' : 'MG_SUSPECT', { ws: other });
+    }
     const { citing } = await citingOf(owned);
     const shared = new Map(); // autre espace → éléments
     for (const id of owned) {
@@ -2718,7 +2765,7 @@ async function dropSpaceFiles(wsId) {
         'error',
         ids.length === all.length ? ids : all,
       );
-      throw itemError('MG_CITED', 'élément rangé aussi dans un autre espace chiffré', { ws: other });
+      throw refusal('MG_CITED', { ws: other });
     }
   }
   const leaving = [...sp.pending].filter((id) => !sp.owners.has(id));
@@ -2746,7 +2793,7 @@ async function dropSpaceFiles(wsId) {
       'error',
       stuck,
     );
-    throw itemError('MG_STILL_SEALED', 'document encore chiffré par l’espace, sortie non notée');
+    throw refusal('MG_STILL_SEALED');
   }
   const ids = [...owned, ...leaving];
   if (!ids.length) return;
@@ -3712,10 +3759,14 @@ async function openSpaceContent(wsId) {
     // reportBlocked) ; la note ne peut que le laisser scellé, jamais le rendre lisible.
     if (common.has(id)) sp.pending.add(id);
   }
+  // Noté (base commune, en clair) à un autre espace chiffré : gardé là seulement si la capsule de cet
+  // espace le cite aussi (déplacé vers lui) ; sinon la note est fausse ou périmée, il est à celui-ci.
+  const elsewhereNoted = [...cited].filter((id) => { const cur = sp.owners.get(id); return cur && cur !== wsId; });
+  const citedBy = elsewhereNoted.length ? await citingOf(elsewhereNoted).then((r) => r.citing, () => null) : {};
   for (const id of cited) {
     const cur = sp.owners.get(id);
     if (cur === wsId) continue;
-    if (cur && sp.blobs.has(cur)) continue; // à un autre espace chiffré (déplacé vers lui)
+    if (cur && sp.blobs.has(cur) && (!citedBy || (citedBy[id] || []).includes(cur))) continue;
     sp.owners.set(id, wsId);
     sp.pending.add(id);
     sp.leaving.delete(id);
@@ -3760,19 +3811,28 @@ async function openSpaceContent(wsId) {
   if (warning) notify(warning, 'error');
   scheduleUpkeep(wsId);
   // Éléments de cette capsule qu'un AUTRE espace chiffré cite (verrouillé compris), d'après les capsules
-  // authentifiées : l'interface les garde dans cet espace (voir SpaceGuard, src/lib/spaces.ts).
+  // authentifiées : l'interface les garde dans cet espace (épingles, voir SpaceSticky, src/lib/spaces.ts).
+  // Capsule illisible ou invérifiable : supposée citer tout ce que contient celle-ci (`unsure`, dit à
+  // l'ouverture). Impossible de le savoir (erreur) : tout est épinglé à un pseudo-espace inconnu.
   const alsoIn = {};
+  let unsure = {};
+  const ids = [...new Set([...c.fileIds, ...(c.ranged || [])])].filter(spacesKit.isSpaceId);
   try {
-    const ids = [...new Set([...c.fileIds, ...(c.ranged || [])])].filter(spacesKit.isSpaceId);
+    unsure = await unsureCapsules(wsId);
     const { citing } = ids.length ? await citingOf(ids) : { citing: {} };
     for (const id of ids) {
-      const ws = (citing[id] || []).filter((w) => w !== wsId);
+      const ws = [...new Set([...(citing[id] || []), ...Object.keys(unsure)])].filter((w) => w !== wsId);
       if (ws.length) alsoIn[id] = ws;
     }
   } catch (e) {
     diag('espaces', 'citations des autres espaces', e && e.message);
+    unsure = { '?': 'illisible' };
+    for (const id of ids) alsoIn[id] = ['?'];
   }
-  return warning ? { ok: true, capsule, warning, alsoIn } : { ok: true, capsule, alsoIn };
+  const out = { ok: true, capsule, alsoIn };
+  if (Object.keys(unsure).length) out.unsure = unsure;
+  if (warning) out.warning = warning;
+  return out;
 }
 /** Itinéraire où le rendu neuf reprend (identifiants seulement), après un verrouillage. */
 function routeParam(route) {

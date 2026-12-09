@@ -263,6 +263,7 @@ function DecryptDialog({ wsId, onClose }: { wsId: string; onClose: () => void })
           setError(null);
           const r = await decryptSpace(wsId, pw);
           setBusy(false);
+          if (!r.ok && r.refused) return onClose();
           if (!r.ok) return setError(r.error);
           useStore.getState().toast(`« ${ws.name} » n’est plus chiffré`, 'success');
           onClose();

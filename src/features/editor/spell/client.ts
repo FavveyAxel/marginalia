@@ -78,6 +78,10 @@ export interface SpellTimings {
   lastSuggestMs: number;
 }
 
+/** Délai avant d'arrêter le worker une fois le dernier éditeur fermé. */
+const WORKER_IDLE_MS = 30_000;
+const WORKER_BUSY_RETRY_MS = 5_000;
+
 type Pending = { resolve: (v: SpellResponse) => void; reject: (e: Error) => void };
 
 class SpellClient {
@@ -85,6 +89,8 @@ class SpellClient {
   private seq = 0;
   private pending = new Map<number, Pending>();
   private readyP: Promise<void> | null = null;
+  /** Le worker a fini d'analyser le dictionnaire (faux pendant le démarrage). */
+  private workerReady = false;
   readonly timings: SpellTimings = { fetchMs: 0, parseMs: 0, readyMs: 0, lastCheckMs: 0, lastCheckSegments: 0, lastSuggestMs: 0 };
   /** Mots ignorés pour la session (« Ignorer »), toutes fenêtres d'édition confondues. */
   readonly ignored = new Set<string>();
@@ -113,9 +119,11 @@ class SpellClient {
         return;
       }
       this.worker = w;
+      this.workerReady = false;
       w.onmessage = (ev: MessageEvent<SpellResponse>) => {
         const m = ev.data;
         if (m.type === 'ready') {
+          this.workerReady = true;
           Object.assign(this.timings, { fetchMs: m.fetchMs, parseMs: m.parseMs, readyMs: Math.round(performance.now() - t0) });
           resolve();
         } else if (m.type === 'failed') reject(new Error(m.error));
@@ -137,6 +145,7 @@ class SpellClient {
       // nouvel essai possible plus tard
       this.worker?.terminate();
       this.worker = null;
+      this.workerReady = false;
       this.readyP = null;
     });
     return this.readyP;
@@ -150,20 +159,35 @@ class SpellClient {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = null;
   }
-  /** Plus d'éditeur : le worker (≈ 300 Mo une fois le dictionnaire analysé) est arrêté après 5 min. */
+  /**
+   * Plus d'éditeur : le worker (≈ 300 Mo une fois le dictionnaire analysé) est arrêté après 30 s.
+   * Un nouvel éditeur le relance à la première vérification (le dictionnaire est ré-analysé, ~5 s,
+   * hors du fil de l'interface). Un arrêt n'est jamais fait pendant le démarrage ni avec des
+   * requêtes en cours : l'arrêt est alors repoussé, aucune requête n'est perdue.
+   */
   release(): void {
     this.users = Math.max(0, this.users - 1);
     if (this.users > 0 || !this.worker) return;
+    this.armIdleStop(WORKER_IDLE_MS);
+  }
+
+  private armIdleStop(ms: number): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
-      if (this.users > 0) return;
-      this.worker?.terminate();
+      if (this.users > 0 || !this.worker) return;
+      if (!this.workerReady || this.pending.size > 0) {
+        this.armIdleStop(WORKER_BUSY_RETRY_MS);
+        return;
+      }
+      this.worker.terminate();
       this.worker = null;
+      this.workerReady = false;
       this.readyP = null;
-      for (const p of this.pending.values()) p.reject(new Error('Correcteur arrêté'));
-      this.pending.clear();
-    }, 5 * 60_000);
+      // le worker suivant repart de zéro (noms propres appris, mots ajoutés) : le cache n'est plus fiable
+      this.epoch = 0;
+      this.cache.clear();
+    }, ms);
   }
 
   private post(m: SpellRequest) {

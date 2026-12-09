@@ -266,6 +266,31 @@ try {
   console.log(`  500 paragraphes (${perf.words} mots) : ${perf.worker} ms dans le worker, ${perf.wall} ms aller-retour`);
   check('Vérification d’un long document < 2 s', perf.wall < 2000, `${perf.wall} ms`);
 
+  // ── 6b. Arrêt du worker 30 s après la sortie de l'éditeur, redémarrage au retour ──
+  const alive = () => page.evaluate(() => { const c = window.__spell.client; return { worker: !!c.worker, ready: c.workerReady, pending: c.pending.size }; });
+  await page.evaluate(() => {
+    const c = window.__spell.client;
+    c.pending.set(-1, { resolve() {}, reject() {} }); // requête « en cours » simulée
+    c.release(); // le seul éditeur est « fermé » : le minuteur de 30 s démarre
+  });
+  await page.waitForTimeout(20000);
+  const s20 = await alive();
+  await page.waitForTimeout(16000);
+  const s36 = await alive();
+  check('Worker : vivant à +20 s, et pas arrêté à +36 s tant qu’une requête est en cours', s20.worker && s36.worker && s36.ready, JSON.stringify({ s20, s36 }));
+  await page.evaluate(() => window.__spell.client.pending.delete(-1));
+  await page.waitForTimeout(7000);
+  const sStop = await alive();
+  check('Worker : arrêté (≈ 30 s) une fois les requêtes terminées', !sStop.worker && !sStop.ready, JSON.stringify(sStop));
+  const back = await page.evaluate(async () => {
+    const c = window.__spell.client;
+    c.retain(); // retour dans l'éditeur
+    const r = await c.check([{ id: 'a', text: 'Le mot consience est fautif, et aussi la philosofie.' }]);
+    return { worker: !!c.worker, ready: c.workerReady, words: r.flatMap((x) => x.misses.map((m) => m.word)) };
+  });
+  console.log('  retour dans l’éditeur :', JSON.stringify(back));
+  check('Worker : redémarre au retour et vérifie correctement', back.worker && back.ready && back.words.includes('consience') && back.words.includes('philosofie'), JSON.stringify(back));
+
   // ── 7. Frappe non bloquée pendant le chargement ? (thread principal libre) ──
   check('Aucune requête réseau externe', external.length === 0, external.slice(0, 3).join(' '));
   await shot(page, 'shots/editor-spell/3-final.png');

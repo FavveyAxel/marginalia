@@ -369,5 +369,20 @@ ok(evil.wsItems.length === 0 && evil.groups.length === 0 && evil.books.length ==
   ok(kept.includes('court') && kept.includes('m'.repeat(100)), 'dictionnaire d’un espace : mots ajoutés', kept.map((w) => w.length));
   ok(back && back.dictionary.length === kept.length && kept.every((w) => back.dictionary.includes(w)), 'dictionnaire d’un espace : tout mot gardé à l’ajout est relu de la capsule', { ajout: kept.map((w) => w.length), relu: back && back.dictionary.map((w) => w.length) });
 }
+// Cadenas « Élément chiffré » (src/lib/lockedRefs.ts) : tenu par un espace verrouillé ou supprimé ?
+{
+  const { lockedRef, plainTraceOf } = await import(path.join(ROOT, 'src/lib/lockedRefs.ts'));
+  const base = { locked: ['P'], trash: [], activity: [], owners: {} };
+  ok(lockedRef('concept', 'k1', { ...base, locked: [] }) === null, 'cadenas : aucun espace verrouillé, rien');
+  ok(lockedRef('concept', 'k1', base)?.wsId === 'P', 'cadenas : concept absent, un seul espace verrouillé : proposé');
+  ok(lockedRef('highlight', 'h1', { ...base, locked: ['P', 'Q'] })?.wsId === null, 'cadenas : deux espaces verrouillés, extrait sans indice : cadenas sans espace');
+  ok(lockedRef('book', 'b1', base) === null, 'cadenas : livre sans espace dans la base (spaceOwners) : supprimé, pas de cadenas');
+  ok(lockedRef('book', 'b1', { ...base, locked: ['P', 'Q'], owners: { b1: 'Q' } })?.wsId === 'Q', 'cadenas : livre attribué à Q verrouillé : Q proposé');
+  ok(lockedRef('draft', 'd1', { ...base, owners: { d1: 'R' } }) === null, 'cadenas : écrit attribué à un espace qui n’est pas verrouillé : rien');
+  const trash = [{ id: 't', kind: 'concept', refId: 'k1', title: '', detail: '', bookId: null, deletedAt: 1, changes: [{ col: 'highlights', id: 'h2', before: {}, after: null }], files: [] }];
+  ok(lockedRef('concept', 'k1', { ...base, trash }) === null && lockedRef('highlight', 'h2', { ...base, trash }) === null, 'cadenas : élément dans la corbeille en clair (lui ou avec ce qui l’a emporté) : supprimé');
+  ok(lockedRef('book', 'b1', { ...base, owners: { b1: 'P' }, activity: [{ id: 'a', refId: 'b1' }] }) === null, 'cadenas : entrée du journal en clair sur l’élément : il n’est tenu par aucun espace');
+  ok(!plainTraceOf('x', trash, []) && lockedRef('concept', '', base) === null && lockedRef('concept', '__proto__', { ...base, owners: {} })?.wsId === 'P', 'cadenas : identifiants sans trace ; vide : rien');
+}
 console.log(process.exitCode ? '\nDes vérifications ont échoué.' : '\nToutes les vérifications sont passées.');
 process.exit(process.exitCode || 0);

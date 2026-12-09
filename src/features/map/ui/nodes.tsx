@@ -58,7 +58,7 @@ export function ExtractNode({ id, data, selected }: NodeProps) {
   const h = d.highlight;
   const conceptNames = useStore(useShallow((s) => (h ? (h.conceptIds.map((cid) => s.concepts.find((c) => c.id === cid)?.name).filter(Boolean) as string[]) : [])));
   const conceptIds = useStore(useShallow((s) => (h ? h.conceptIds.filter((cid) => !s.concepts.some((c) => c.id === cid)) : [])));
-  const lockedConcepts = useLockedRefs('concept', conceptIds, () => false);
+  const lockedConcepts = useLockedRefs('concept', conceptIds);
   const locked = useLockedRef('highlight', d.highlightId, !!h);
   const text = (h?.text ?? '').replace(/\s+/g, ' ').trim();
   const [pRef, m] = useClamp(text);

@@ -3,14 +3,17 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import { useMultiSelect, type MultiSelect } from '../../lib/useMultiSelect';
 import { ChevronRight, Folder, FolderOpen, Lock, LockOpen, MoreHorizontal, Plus } from 'lucide-react';
 import { useStore } from '../../lib/store';
-import type { WorkspaceGroup } from '../../lib/types';
+import type { WorkspaceGroup, WorkspaceItem } from '../../lib/types';
+import { LOCKED_HINT, LOCKED_LABEL, openLocked } from '../spaces/LockedRef';
 import {
+  KIND_LABEL,
   countInGroup,
   goToWorkspace,
   openItem,
   renameGroup,
   renameWorkspace,
   sortedGroups,
+  useLockedItems,
   useResolvedItems,
   useWorkspaces,
   type DragPayload,
@@ -308,6 +311,7 @@ function WsNode({ id }: { id: string }) {
   const env = useContext(EnvCtx);
   const ws = useStore((s) => s.workspaces.find((w) => w.id === id));
   const items = useResolvedItems(id);
+  const lockedItems = useLockedItems(id, items);
   const spaceOpen = useStore((s) => s.unlockedSpaces.includes(id));
   const collab = useCollabMark(id);
   const open = !env.collapsedWs.has(id);
@@ -326,7 +330,9 @@ function WsNode({ id }: { id: string }) {
   const entries = () => workspaceMenu(env.ctx, id, ws.tint);
   const rootGroups = sortedGroups(env.groups, id, null);
   const rootItems = items.filter((i) => i.item.groupId === null);
-  const empty = rootGroups.length === 0 && rootItems.length === 0 && !(env.editing?.t === 'newGroup' && env.editing.workspaceId === id);
+  // Espace lui-même verrouillé : il ne montre rien (pas même de cadenas pour ce que la base lui attribue).
+  const lockedRoot = ws.encrypted && !spaceOpen ? [] : lockedItems.filter((x) => x.item.groupId === null);
+  const empty = rootGroups.length === 0 && rootItems.length === 0 && lockedRoot.length === 0 && !(env.editing?.t === 'newGroup' && env.editing.workspaceId === id);
 
   const onKey = (e: KeyboardEvent) => {
     if (e.target !== e.currentTarget) return;
@@ -396,10 +402,13 @@ function WsNode({ id }: { id: string }) {
         <div role="group">
           {env.editing?.t === 'newGroup' && env.editing.workspaceId === id && env.editing.parentId === null && <NewGroupRow depth={1} workspaceId={id} parentId={null} />}
           {rootGroups.map((g) => (
-            <GroupNode key={g.id} g={g} depth={1} items={items} />
+            <GroupNode key={g.id} g={g} depth={1} items={items} locked={ws.encrypted && !spaceOpen ? [] : lockedItems} />
           ))}
           {rootItems.map((r) => (
             <ItemRow key={r.item.id} r={r} depth={1} />
+          ))}
+          {lockedRoot.map((x) => (
+            <LockedRow key={x.item.id} item={x.item} wsId={x.wsId} depth={1} />
           ))}
           {empty && (
             <div className="ws-hint" style={{ ['--d' as string]: 1 }}>
@@ -433,10 +442,11 @@ function NewGroupRow({ depth, workspaceId, parentId }: { depth: number; workspac
 
 // ── Groupe ─────────────────────────────────────────────────
 
-function GroupNode({ g, depth, items }: { g: WorkspaceGroup; depth: number; items: ResolvedItem[] }) {
+function GroupNode({ g, depth, items, locked }: { g: WorkspaceGroup; depth: number; items: ResolvedItem[]; locked: { item: WorkspaceItem; wsId: string | null }[] }) {
   const env = useContext(EnvCtx);
   const children = sortedGroups(env.groups, g.workspaceId, g.id);
   const own = items.filter((i) => i.item.groupId === g.id);
+  const ownLocked = locked.filter((x) => x.item.groupId === g.id);
   const open = !g.collapsed;
   const total = countInGroup(env.groups, items, g.id).items;
   const setOpen = (v: boolean) => useStore.getState().patch('groups', g.id, { collapsed: !v });
@@ -445,7 +455,7 @@ function GroupNode({ g, depth, items }: { g: WorkspaceGroup; depth: number; item
   const editing = env.editing?.t === 'rename' && env.editing.kind === 'group' && env.editing.id === g.id;
   const entries = () => groupMenu(env.ctx, g);
   const payload: DragPayload = { type: 'group', id: g.id, workspaceId: g.workspaceId };
-  const hasKids = children.length + own.length > 0;
+  const hasKids = children.length + own.length + ownLocked.length > 0;
 
   const dh = useDropHandlers({
     key: `group:${g.id}`,
@@ -529,10 +539,13 @@ function GroupNode({ g, depth, items }: { g: WorkspaceGroup; depth: number; item
         <div role="group">
           {env.editing?.t === 'newGroup' && env.editing.parentId === g.id && <NewGroupRow depth={depth + 1} workspaceId={g.workspaceId} parentId={g.id} />}
           {children.map((c) => (
-            <GroupNode key={c.id} g={c} depth={depth + 1} items={items} />
+            <GroupNode key={c.id} g={c} depth={depth + 1} items={items} locked={locked} />
           ))}
           {own.map((r) => (
             <ItemRow key={r.item.id} r={r} depth={depth + 1} />
+          ))}
+          {ownLocked.map((x) => (
+            <LockedRow key={x.item.id} item={x.item} wsId={x.wsId} depth={depth + 1} />
           ))}
         </div>
       </Collapse>
@@ -541,6 +554,31 @@ function GroupNode({ g, depth, items }: { g: WorkspaceGroup; depth: number; item
 }
 
 // ── Élément ────────────────────────────────────────────────
+
+/** Rangement d'un élément qu'un espace chiffré verrouillé contient : sa nature, un cadenas ; un clic propose de déverrouiller. */
+function LockedRow({ item, wsId, depth }: { item: WorkspaceItem; wsId: string | null; depth: number }) {
+  return (
+    <div
+      role="treeitem"
+      aria-selected={false}
+      tabIndex={0}
+      title={`${KIND_LABEL[item.kind]} : ${LOCKED_LABEL}. ${LOCKED_HINT}.`}
+      className="ws-row ws-row-item ws-row-locked"
+      style={{ ['--d' as string]: depth }}
+      data-testid="locked-ref"
+      data-ref-kind={item.kind}
+      onClick={() => openLocked(wsId)}
+      onKeyDown={(e) => e.target === e.currentTarget && e.key === 'Enter' && openLocked(wsId)}
+    >
+      <span className="ws-chev-slot" />
+      <span className={`ws-ico ws-ico-${item.kind}`}>
+        <ItemIcon kind={item.kind} />
+      </span>
+      <span className="ws-name truncate muted">{LOCKED_LABEL}</span>
+      <Lock size={12} className="ws-lock" aria-hidden />
+    </div>
+  );
+}
 
 function ItemRow({ r, depth }: { r: ResolvedItem; depth: number }) {
   const isVideo = useStore((s) => r.item.kind === 'book' && s.books.some((b) => b.id === r.item.refId && b.format === 'video'));

@@ -70,20 +70,32 @@ export function useLockedRef(kind: LockedKind, id: string | null | undefined, ex
   return exists ? null : lockedRef(kind, id, ctx);
 }
 
-/** Plusieurs identifiants d'une même nature : ceux qui sont tenus par un espace verrouillé (les autres : rien). */
-export function useLockedRefs(kind: LockedKind, ids: readonly string[], exists: (id: string) => boolean): { id: string; wsId: string | null }[] {
+/**
+ * Éléments cités ABSENTS de l'interface (à l'appelant de les choisir), de natures diverses : ceux qu'un
+ * espace chiffré verrouillé tient, avec l'espace à proposer. Les autres (supprimés) : écartés.
+ */
+export function useLockedList<T>(list: readonly T[], kindOf: (x: T) => LockedKind, idOf: (x: T) => string): { item: T; wsId: string | null }[] {
   const ctx = useCtx();
-  const missing = ids.filter((id) => !exists(id));
-  const key = FILE_KINDS.has(kind) && ctx.locked.length ? missing.join('|') : '';
+  const key = ctx.locked.length
+    ? list
+        .filter((x) => FILE_KINDS.has(kindOf(x)) || kindOf(x) === 'map')
+        .map(idOf)
+        .join('|')
+    : '';
   useEffect(() => {
     if (key) for (const id of key.split('|')) ask(id);
   }, [key]);
-  const out: { id: string; wsId: string | null }[] = [];
-  for (const id of missing) {
-    const r = lockedRef(kind, id, ctx);
-    if (r) out.push({ id, wsId: r.wsId });
+  const out: { item: T; wsId: string | null }[] = [];
+  for (const x of list) {
+    const r = lockedRef(kindOf(x), idOf(x), ctx);
+    if (r) out.push({ item: x, wsId: r.wsId });
   }
   return out;
+}
+
+/** Plusieurs identifiants d'une même nature, absents de l'interface : ceux qu'un espace verrouillé tient. */
+export function useLockedRefs(kind: LockedKind, ids: readonly string[]): { id: string; wsId: string | null }[] {
+  return useLockedList(ids, () => kind, (id) => id).map((r) => ({ id: r.item, wsId: r.wsId }));
 }
 
 /** Hors rendu (commande « Ouvrir »…) : comme useLockedRef, d'après l'état du moment. */
@@ -111,7 +123,8 @@ function useTitle(wsId: string | null): string {
 
 /**
  * Le cadenas. `variant` : 'card' (bloc, dans une carte ou une liste), 'chip' (pastille, à la place d'un
- * nom), 'line' (ligne discrète, à la place d'un sous-titre), 'panel' (écran entier, à la place d'une vue).
+ * nom), 'line' (ligne discrète, à la place d'un sous-titre), 'panel' (écran entier, à la place d'une vue),
+ * 'mark' (marque sans action, dans un élément déjà cliquable).
  * `kind` : nature affichée en tête (seulement quand la citation la dit en clair), sinon rien.
  */
 export function LockedRef({
@@ -124,7 +137,7 @@ export function LockedRef({
 }: {
   wsId: string | null;
   refKind: LockedKind;
-  variant?: 'card' | 'chip' | 'line' | 'panel';
+  variant?: 'card' | 'chip' | 'line' | 'panel' | 'mark';
   kindLabel?: string;
   className?: string;
   style?: CSSProperties;
@@ -149,6 +162,13 @@ export function LockedRef({
       <button type="button" className={`sp-ref sp-ref-chip nodrag ${className}`} aria-label={`${LOCKED_LABEL}. ${LOCKED_HINT}`} {...common}>
         <Lock size={10} strokeWidth={2.2} /> {LOCKED_LABEL}
       </button>
+    );
+  if (variant === 'mark')
+    // Dans un élément déjà cliquable (carte d'un espace, ligne d'une liste) : marque seule, sans action.
+    return (
+      <span className={`sp-ref sp-ref-line sp-ref-mark ${className}`} data-testid="locked-ref" data-ref-kind={refKind} title={title} style={style}>
+        <Lock size={11} strokeWidth={2.2} /> {LOCKED_LABEL}
+      </span>
     );
   if (variant === 'line')
     return (
@@ -180,5 +200,18 @@ export function LockedRef({
         <span className="sp-ref-hint">{LOCKED_HINT}</span>
       </span>
     </button>
+  );
+}
+
+/** Concepts d'un extrait absents de l'interface parce qu'un espace chiffré verrouillé les contient : une pastille chacun. */
+export function LockedConceptChips({ ids }: { ids: readonly string[] }) {
+  const missing = useStore(useShallow((s) => ids.filter((id) => !s.concepts.some((c) => c.id === id))));
+  const locked = useLockedRefs('concept', missing);
+  return (
+    <>
+      {locked.map((c) => (
+        <LockedRef key={c.id} wsId={c.wsId} refKind="concept" variant="chip" />
+      ))}
+    </>
   );
 }

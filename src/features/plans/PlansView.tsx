@@ -9,6 +9,7 @@ import { PlanEditor } from './PlanEditor';
 import { countItems } from './planTree';
 import { refDragSource } from '../workspaces/wsUi';
 import './plans.css';
+import { LockedRef, useLockedRef } from '../spaces/LockedRef';
 
 const norm = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 
@@ -126,6 +127,13 @@ function PlanList({ missing }: { missing: boolean }) {
 /** Plan rattaché à un écrit : le nom de l'écrit. */
 function LinkedDraftTag({ draftId }: { draftId: string | null }) {
   const d = useStore((s) => (draftId ? s.drafts.find((x) => x.id === draftId) : undefined));
+  const locked = useLockedRef('draft', draftId, !draftId || !!d);
+  if (!d && locked)
+    return (
+      <span className="plan-card-meta plan-card-draft truncate" data-testid="plan-draft-tag">
+        <FilePen size={12} /> Lié à <LockedRef wsId={locked.wsId} refKind="draft" variant="mark" />
+      </span>
+    );
   if (!d) return null;
   return (
     <span className="plan-card-meta plan-card-draft truncate" data-testid="plan-draft-tag">

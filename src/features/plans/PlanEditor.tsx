@@ -42,6 +42,7 @@ import {
   shiftNode,
   updateNode,
 } from './planTree';
+import { LockedRef, useLockedRef } from '../spaces/LockedRef';
 
 export function PlanEditor({ plan }: { plan: EssayPlan }) {
   const patch = useStore((s) => s.patch);
@@ -68,6 +69,9 @@ export function PlanEditor({ plan }: { plan: EssayPlan }) {
   // ── Lien avec l'écrit (planLink.ts) ──
   const draft = useStore((s) => (plan.draftId ? s.drafts.find((d) => d.id === plan.draftId) : undefined));
   const linked = !!draft;
+  // Écrit rattaché qu'un espace chiffré verrouillé contient : un cadenas à sa place, et ni « Créer
+  // l'écrit » ni « Rattacher » (ils remplaceraient la référence par un autre écrit).
+  const draftLocked = useLockedRef('draft', plan.draftId, !plan.draftId || linked);
   const outline = draft?.outline;
   // Le plan suit les titres de l'écrit (relevés par l'éditeur) : à l'ouverture et à chaque relevé.
   useEffect(() => {
@@ -306,7 +310,7 @@ export function PlanEditor({ plan }: { plan: EssayPlan }) {
           <button className="btn btn-primary" onClick={() => navigate({ name: 'write', draftId: plan.draftId })} title="Ouvrir l’écrit rattaché (⌘⌥P)" data-testid="plan-open-draft">
             <FilePen size={14} /> Ouvrir l’écrit
           </button>
-        ) : (
+        ) : draftLocked ? null : (
           <>
             <AttachButton plan={plan} />
             <button className="btn btn-primary" onClick={send} disabled={sending || !hasContent} data-testid="plan-send">
@@ -322,6 +326,7 @@ export function PlanEditor({ plan }: { plan: EssayPlan }) {
             <div className="pv-head">
               <h1 className="pv-title">{plan.sujet.trim() || plan.title || 'Plan sans titre'}</h1>
               {linked && <LinkedLine plan={plan} draftTitle={draft!.title} />}
+              {draftLocked && <LockedLine wsId={draftLocked.wsId} />}
               <ProgressBar plan={plan} words={totalWords} goal={totalGoal(plan)} />
               {view === 'fiches' && <p className="pv-hint">{linked ? 'Glissez une fiche pour changer l’ordre : le texte de l’écrit suivra. Touches 1 à 4 : statut de la fiche choisie.' : 'Glissez une fiche pour changer l’ordre du plan. Touches 1 à 4 : statut de la fiche choisie.'}</p>}
               {view === 'tableau' && <p className="pv-hint">Glissez une fiche d’une colonne à l’autre pour changer son statut. L’ordre du plan ne bouge pas.</p>}
@@ -342,6 +347,7 @@ export function PlanEditor({ plan }: { plan: EssayPlan }) {
               onChange={(v) => set({ sujet: v, title: v.trim() ? v.trim().slice(0, 80) : 'Nouveau plan' })}
             />
             {linked && <LinkedLine plan={plan} draftTitle={draft!.title} />}
+            {draftLocked && <LockedLine wsId={draftLocked.wsId} />}
             {(linked || plan.parts.length > 0) && <ProgressBar plan={plan} words={totalWords} goal={totalGoal(plan)} />}
             <SectionBar label="Introduction" k="intro" progress={plan.introProgress ?? {}} vp={vp} />
 
@@ -685,6 +691,7 @@ function ItemCard({ id, refItem, onRemove }: { id: string; refItem: PlanItemRef;
   const book = useStore((s) => (hl ? s.books.find((b) => b.id === hl.bookId) : undefined));
   const cpt = useStore((s) => (refItem.kind === 'concept' ? s.concepts.find((c) => c.id === refItem.id) : undefined));
   const arg = useStore((s) => (refItem.kind === 'argument' ? s.arguments.find((a) => a.id === refItem.id) : undefined));
+  const locked = useLockedRef(refItem.kind === 'text' ? 'concept' : refItem.kind, refItem.kind === 'text' ? null : refItem.id, refItem.kind === 'text' || !!(hl || cpt || arg));
 
   let kind = 'Texte';
   let body = '';
@@ -731,9 +738,12 @@ function ItemCard({ id, refItem, onRemove }: { id: string; refItem: PlanItemRef;
           {refItem.kind === 'highlight' && hl && <KindDot h={hl} size={7} />}
           {kind}
         </div>
-        <div className={`plan-item-body${refItem.kind === 'highlight' ? ' read' : ''}`}>
-          {missing ? 'Élément supprimé de la bibliothèque' : body}
-        </div>
+        {missing && locked ? (
+          // Tenu par un espace chiffré verrouillé : un cadenas, pas « supprimé ».
+          <LockedRef wsId={locked.wsId} refKind={refItem.kind as 'highlight' | 'concept' | 'argument'} />
+        ) : (
+          <div className={`plan-item-body${refItem.kind === 'highlight' ? ' read' : ''}`}>{missing ? 'Élément supprimé de la bibliothèque' : body}</div>
+        )}
         {meta && <div className="plan-item-meta truncate">{meta}</div>}
       </div>
       <button className="icon-btn sm plan-item-x" aria-label="Retirer du plan" title="Retirer du plan" onClick={onRemove}>
@@ -796,6 +806,18 @@ function LinkedLine({ plan, draftTitle }: { plan: EssayPlan; draftTitle: string 
       >
         Détacher
       </button>
+    </div>
+  );
+}
+
+/** Écrit rattaché qu'un espace chiffré verrouillé contient : à la place de « Lié à l'écrit … ». */
+function LockedLine({ wsId }: { wsId: string | null }) {
+  return (
+    <div className="plan-linked plan-linked-locked" data-testid="plan-linked-locked">
+      <Link2 size={13} />
+      Lié à un écrit
+      <LockedRef wsId={wsId} refKind="draft" variant="chip" />
+      <span className="muted">· Déverrouillez l’espace pour le voir</span>
     </div>
   );
 }

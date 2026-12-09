@@ -6,7 +6,8 @@ import { useCollab } from '../collab/collabState';
 import { Check, CheckSquare, ChevronRight, FilePen, Folder, FolderPlus, GitCompareArrows, Lock, MonitorPlay, MoreHorizontal, Network, PackagePlus, Pencil, Upload } from 'lucide-react';
 import { LassoBox, useLasso, useMultiSelect, useSelectionKeys, type MultiSelect } from '../../lib/useMultiSelect';
 import { useStore } from '../../lib/store';
-import type { WorkspaceGroup } from '../../lib/types';
+import type { WorkspaceGroup, WorkspaceItem } from '../../lib/types';
+import { LOCKED_HINT, LOCKED_LABEL, LockedRef, openLocked, useLockedRef } from '../spaces/LockedRef';
 import { BookCover } from '../library/BookCover';
 import {
   KIND_LABEL,
@@ -19,6 +20,7 @@ import {
   renameWorkspace,
   sortedGroups,
   subtreeIds,
+  useLockedItems,
   useResolvedItems,
   type DragPayload,
   type ResolvedItem,
@@ -51,6 +53,7 @@ function WorkspaceViewInner({ workspaceId, groupId }: { workspaceId: string; gro
   const activeWs = useStore((s) => s.settings.activeWorkspaceId);
   const items = useResolvedItems(workspaceId);
   const navigate = useStore((s) => s.navigate);
+  const lockedItems = useLockedItems(workspaceId, items);
 
   const [drop, setDrop] = useState<DropMark | null>(null);
   const [editTitle, setEditTitle] = useState(false);
@@ -159,7 +162,8 @@ function WorkspaceViewInner({ workspaceId, groupId }: { workspaceId: string; gro
   }
 
   const subGroups = sortedGroups(groups, workspaceId, effGroupId);
-  const fullyEmpty = !effGroupId && groups.filter((g) => g.workspaceId === workspaceId).length === 0 && items.length === 0;
+  const fullyEmpty = !effGroupId && groups.filter((g) => g.workspaceId === workspaceId).length === 0 && items.length === 0 && lockedItems.length === 0;
+  const lockedHere = lockedItems.filter((x) => x.item.groupId === effGroupId);
   const title = group ? group.name : ws.name;
 
   const dArgs = (key: string, workspace: string, g: string | null, extra: Partial<DropArgs> = {}) =>
@@ -361,7 +365,7 @@ function WorkspaceViewInner({ workspaceId, groupId }: { workspaceId: string; gro
             </section>
           )}
 
-          {here.length > 0 && (
+          {(here.length > 0 || lockedHere.length > 0) && (
             <section aria-label="Éléments" className="ws-section">
               <div className="ws-grid anim-stagger" role="listbox" aria-multiselectable="true" aria-label="Éléments">
                 {here.map((r, i) => (
@@ -379,11 +383,14 @@ function WorkspaceViewInner({ workspaceId, groupId }: { workspaceId: string; gro
                     ctx={ctx}
                   />
                 ))}
+                {lockedHere.map((x, i) => (
+                  <LockedItemCard key={x.item.id} item={x.item} wsId={x.wsId} index={here.length + i} />
+                ))}
               </div>
             </section>
           )}
 
-          {!fullyEmpty && here.length === 0 && subGroups.length === 0 && !newGroup && (
+          {!fullyEmpty && here.length === 0 && lockedHere.length === 0 && subGroups.length === 0 && !newGroup && (
             <div className="ws-drop-empty">
               <p>{group ? 'Ce groupe est vide.' : 'Rien à la racine de cet espace.'}</p>
               <span className="muted">Ajoutez des éléments, ou glissez-y un fichier ou un élément de la barre latérale.</span>
@@ -526,6 +533,10 @@ function ItemCard({
 }: CommonProps & { r: ResolvedItem; index: number; sel: MultiSelect; selectMode: boolean; selEntries(): MenuEntry[] }) {
   const { item } = r;
   const book = useStore((s) => (item.kind === 'book' ? s.books.find((b) => b.id === item.refId) : undefined));
+  // Fiche dont le livre est dans un espace chiffré verrouillé : un cadenas à la place du titre du livre.
+  const studyBook = item.kind === 'study' ? r.bookId : null;
+  const studyBookHere = useStore((s) => !studyBook || s.books.some((b) => b.id === studyBook));
+  const bookLocked = useLockedRef('book', studyBook, studyBookHere);
   const selected = sel.has(item.id);
   // Glisser un élément sélectionné emporte toute la sélection.
   const payload = (): DragPayload =>
@@ -591,10 +602,16 @@ function ItemCard({
             )}
           </span>
           <span className="ws-card-title">{r.title}</span>
-          {r.meta && (
-            <span className="ws-card-meta muted" title={r.meta}>
-              {r.meta}
+          {bookLocked ? (
+            <span className="ws-card-meta muted">
+              <LockedRef wsId={bookLocked.wsId} refKind="book" variant="mark" />
             </span>
+          ) : (
+            r.meta && (
+              <span className="ws-card-meta muted" title={r.meta}>
+                {r.meta}
+              </span>
+            )
           )}
         </span>
       </button>
@@ -607,6 +624,34 @@ function ItemCard({
         }}
       >
         <MoreHorizontal size={14} />
+      </button>
+    </div>
+  );
+}
+
+/**
+ * Rangement d'un élément qu'un espace chiffré verrouillé contient : sa nature (dite par le rangement, en
+ * clair), un cadenas, rien d'autre. Ni menu, ni glisser, ni sélection : un clic propose de déverrouiller.
+ */
+function LockedItemCard({ item, wsId, index }: { item: WorkspaceItem; wsId: string | null; index: number }) {
+  const name = useStore((s) => (wsId ? s.workspaces.find((w) => w.id === wsId)?.name : undefined));
+  return (
+    <div className={`ws-card kind-${item.kind} ws-card-locked`} role="option" aria-selected={false} style={{ ['--i' as string]: index }} data-testid="locked-ref" data-ref-kind={item.kind} data-no-lasso>
+      <button className="ws-card-main" title={name ? `${LOCKED_LABEL}. Cliquer pour déverrouiller « ${name} ».` : `${LOCKED_LABEL}. ${LOCKED_HINT}.`} onClick={() => openLocked(wsId)}>
+        <span className="ws-card-preview">
+          <span className="ws-doc ws-doc-locked">
+            <span className="sp-ref-icon">
+              <Lock size={18} strokeWidth={1.8} />
+            </span>
+          </span>
+        </span>
+        <span className="ws-card-body">
+          <span className="ws-card-kind">
+            <ItemIcon kind={item.kind} size={12} /> {KIND_LABEL[item.kind]}
+          </span>
+          <span className="ws-card-title">{LOCKED_LABEL}</span>
+          <span className="ws-card-meta muted">{LOCKED_HINT}</span>
+        </span>
       </button>
     </div>
   );

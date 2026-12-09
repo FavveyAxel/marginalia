@@ -9,6 +9,7 @@ import { useFloating } from '../../components/ui';
 import type { Highlight, NoteKind, ReviewCard } from '../../lib/types';
 import { copyText, norm } from './util';
 import './annotations.css';
+import { LockedConceptChips } from '../spaces/LockedRef';
 
 const W = 360;
 
@@ -320,6 +321,7 @@ function PopBody({ h, onClose, concepts, ready }: { h: Highlight; onClose(): voi
               </button>
             </span>
           ))}
+          <LockedConceptChips ids={h.conceptIds} />
         </div>
         <div className="ann-concept-field">
           <Plus size={13} />

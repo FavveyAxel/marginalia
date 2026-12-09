@@ -180,9 +180,13 @@ const MSG = {
   locked: 'Marginalia est verrouillée sur l’ordinateur de l’hôte.',
   notLocal: 'Cette adresse n’est pas sur le réseau local : Marginalia ne passe jamais par Internet.',
   unreachable: 'L’ordinateur indiqué ne répond pas. Vérifiez l’adresse et que la session est toujours ouverte.',
-  // La session a été trouvée, mais la connexion a été refusée ou coupée (trop de connexions, réseau) : ce
-  // n'est pas « aucune session avec ce code » (et pas de délai de 10 s avant le prochain essai).
+  // La session a été trouvée (son indice correspond au code), mais la connexion de la preuve ou du canal a
+  // été refusée ou coupée (trop de connexions, réseau) : ce n'est pas « aucune session avec ce code » (et pas
+  // de délai de 10 s avant le prochain essai).
   refused: 'La session a été trouvée, mais l’hôte n’a pas pu répondre (trop de connexions en ce moment, ou réseau coupé) : réessayez dans un instant.',
+  // Aucune session confirmée, et un ordinateur n'a pas répondu à l'ouverture (on ne sait pas si c'était le
+  // bon) : rien n'a été trouvé (délai de 10 s comme pour « introuvable »), sans affirmer que le code est faux.
+  notConfirmed: 'Aucune session trouvée avec ce code pour l’instant : un ordinateur du réseau n’a pas répondu. Vérifiez le code, ou réessayez dans un instant.',
   rejected: 'L’hôte a refusé votre demande.',
   noAnswer: 'L’hôte n’a pas répondu à temps : relancez la demande avec le code.',
   ticket: 'Cette demande n’est plus valable : relancez la recherche avec le code.',
@@ -1376,7 +1380,8 @@ function createCollabGuest(o) {
       if (!keyCache.has(k)) keyCache.set(k, H.codeKeys(code, salt, o.scrypt || share.SCRYPT));
       return keyCache.get(k);
     };
-    let dropped = false; // une connexion refusée ou coupée (et non une réponse « inconnu »)
+    let unsure = false; // ouverture sans réponse (connexion refusée ou coupée) : indice inconnu
+    let dropped = false; // preuve sans réponse, auprès d'une session dont l'indice correspond au code
     const opened = await Promise.all(
       offers.map(async (of) => {
         try {
@@ -1390,7 +1395,7 @@ function createCollabGuest(o) {
           return { of, keys, open: r.json };
         } catch (e) {
           diag('collab', 'ouverture', of.address, e && e.message);
-          dropped = true;
+          unsure = true;
           return null;
         }
       }),
@@ -1458,7 +1463,9 @@ function createCollabGuest(o) {
         return { ticket, meta: box.meta ?? {}, people: Number(box.people) || 1, from: { address: of.address, port: of.port, internet: !!of.via, name: H.cleanDevice(box.name), host: cleanName(box.host, 'Hôte') } };
       }
     }
-    throw lastErr || (dropped ? err('refused', MSG.refused) : err('not-found', MSG.notFound));
+    if (lastErr) throw lastErr;
+    if (dropped) throw err('refused', MSG.refused);
+    throw err('not-found', unsure ? MSG.notConfirmed : MSG.notFound);
   }
 
   /** Connexion « Upgrade » vers l'hôte ; résout avec le socket et les octets déjà lus. */
@@ -1614,6 +1621,7 @@ function createCollabGuest(o) {
     leave();
     const c = { address: t.address, port: t.port, via: t.via, code: t.code, viaDead: false, id: t.id, salt: t.salt, mid: null, token: null, link: null, state: 'joining', retryTimer: null, until: 0, blockedUntil: 0, leaving: false, byeReason: null, onHello: null };
     cur = c;
+    const t0 = Date.now();
     return new Promise((resolve, reject) => {
       c.onHello = (h) => {
         c.onHello = null;
@@ -1638,7 +1646,10 @@ function createCollabGuest(o) {
           diag('collab', 'lien refusé', e && (e.code || e.message));
           if (cur === c) cur = null;
           const map = { rejected: ['rejected', MSG.rejected], 'no-answer': ['no-answer', MSG.noAnswer], full: ['full', MSG.full()], ticket: ['ticket', MSG.ticket], locked: ['locked', MSG.locked] };
-          const [code, m] = map[e && e.code] || (e && e.code === 'ECONNREFUSED' ? ['closed', MSG.closed] : e && e.code === 'cancelled' ? ['cancelled', MSG.cancelled] : ['closed', MSG.closed]);
+          // Connexion coupée dès l'ouverture (débit d'ouverture de l'hôte dépassé, trop de connexions) : l'hôte
+          // est là, la session n'est pas fermée.
+          const cutAtOnce = e && e.code === 'ECONNRESET' && Date.now() - t0 < 1000;
+          const [code, m] = map[e && e.code] || (e && e.code === 'ECONNREFUSED' ? ['closed', MSG.closed] : e && e.code === 'cancelled' ? ['cancelled', MSG.cancelled] : cutAtOnce ? ['refused', MSG.refused] : ['closed', MSG.closed]);
           reject(err(code, m));
         });
     });

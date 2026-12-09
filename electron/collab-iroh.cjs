@@ -73,6 +73,9 @@ const PEER_GRACE_MS = 2000;
 // (Accepting n'a que connect et alpn) : c'est la pile QUIC qui la libère (délai d'inactivité). En
 // attendant, ces poignées de main périmées sont plafonnées à MAX_STALE : au-delà, les nouvelles arrivées
 // sont refusées (« plein, réessayez ») ; il n'y en a donc jamais plus de MAX_PEERS + MAX_STALE en cours.
+// Contrepartie acceptée : bloquer les nouveaux venus par Internet en devient moins cher (MAX_STALE poignées
+// de main laissées en plan suffisent, jusqu'au délai de la pile QUIC) ; il faut pour cela le code (rendez-vous
+// du point d'accès), et le réseau local n'est pas touché.
 const PEER_HANDSHAKE_MS = 10000;
 const MAX_STALE = 32;
 

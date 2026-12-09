@@ -166,9 +166,12 @@ const MSG = {
   address: 'Adresse invalide : saisissez par exemple « 192.168.1.20:47802 ».',
   notLocal: 'Cette adresse n’est pas sur le réseau local : Marginalia ne passe jamais par Internet.',
   unreachable: 'L’ordinateur indiqué ne répond pas. Vérifiez l’adresse et que la fenêtre d’envoi est toujours ouverte.',
-  // L'ordinateur a été trouvé, mais la connexion a été refusée ou coupée (trop de connexions, réseau) : ce
-  // n'est pas « aucun envoi avec ce code ».
-  refused: 'L’ordinateur qui envoie a été trouvé, mais il n’a pas pu répondre (trop de connexions en ce moment, ou réseau coupé) : réessayez dans un instant.',
+  // L'envoi a été trouvé (son indice correspond au code), mais la connexion de la preuve a été refusée ou
+  // coupée (trop de connexions, réseau) : ce n'est pas « aucun envoi avec ce code ».
+  refused: 'L’envoi a été trouvé, mais l’ordinateur qui envoie n’a pas pu répondre (trop de connexions en ce moment, ou réseau coupé) : réessayez dans un instant.',
+  // Aucun envoi confirmé, et un ordinateur n'a pas répondu à l'ouverture (on ne sait pas si c'était le bon) :
+  // rien n'a été trouvé, mais on ne peut pas non plus affirmer que le code est faux.
+  notConfirmed: 'Aucun envoi trouvé avec ce code pour l’instant : un ordinateur du réseau n’a pas répondu. Vérifiez le code, ou réessayez dans un instant.',
   rejected: 'L’envoi a été refusé.',
   noAnswer: 'L’expéditeur n’a pas répondu à temps : relancez la recherche avec le code.',
   ticket: 'Cette demande n’est plus valable : relancez la recherche avec le code.',
@@ -1139,7 +1142,8 @@ function createShareReceiver(o = {}) {
       return keyCache.get(k);
     };
     // Ouverture auprès de chaque offre ; l'indice écarte les envois d'autres personnes sans y user d'essai.
-    let dropped = false; // une connexion refusée ou coupée (et non une réponse « inconnu »)
+    let unsure = false; // ouverture sans réponse (connexion refusée ou coupée) : indice inconnu
+    let dropped = false; // preuve sans réponse, auprès d'un envoi dont l'indice correspond au code
     const opened = await Promise.all(
       offers.map(async (of) => {
         try {
@@ -1155,7 +1159,7 @@ function createShareReceiver(o = {}) {
           return { of, keys, open: r.json };
         } catch (e) {
           diag('partage', 'ouverture', of.address, e && e.message);
-          dropped = true;
+          unsure = true;
           return null;
         }
       }),
@@ -1230,7 +1234,9 @@ function createShareReceiver(o = {}) {
         return { id, meta: box.meta ?? {}, size: box.size, from };
       }
     }
-    throw lastErr || (dropped ? shareError('refused', MSG.refused) : shareError('not-found', MSG.notFound));
+    if (lastErr) throw lastErr;
+    if (dropped) throw shareError('refused', MSG.refused);
+    throw shareError('not-found', unsure ? MSG.notConfirmed : MSG.notFound);
   }
 
   /**

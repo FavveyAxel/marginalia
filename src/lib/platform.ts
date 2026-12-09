@@ -204,7 +204,7 @@ export interface ShareSendInfo {
   open: true;
   /** Code de 12 caractères (forme canonique, sans tiret) à donner au destinataire ; affiché « ABCD-EFGH-JKMN ». */
   code: string;
-  /** Fin de validité du code (ms depuis 1970) : 10 minutes après l'ouverture. */
+  /** Fin de validité du code (ms depuis 1970) : 2 minutes après l'ouverture. */
   expiresAt: number;
   port: number;
   /** Découverte UDP active (sinon, seule la saisie d'adresse fonctionne). */
@@ -228,7 +228,7 @@ export type ShareNetEvent =
   | { side: 'send'; type: 'request-closed'; reason: 'no-answer'; at: number }
   /** Le code a expiré pendant une demande : la demande va au bout, personne d'autre ne peut venir. */
   | { side: 'send'; type: 'code-expired'; at: number }
-  | { side: 'send'; type: 'attempt'; ok: false; remaining: number; at: number }
+  | { side: 'send'; type: 'attempt'; ok: false; tries: number; at: number }
   | { side: 'send'; type: 'progress'; done: number; total: number }
   | { side: 'send'; type: 'done'; size: number; device: string; at: number }
   | { side: 'send'; type: 'stopped'; reason: 'closed' | 'locked' | 'quit' | 'expired' | 'tries' | 'sent' }
@@ -295,7 +295,7 @@ export interface CollabHostInfo {
 export type CollabEvent =
   | ({ side: 'host'; type: 'request'; at: number } & CollabRequest)
   | { side: 'host'; type: 'request-closed'; reqId: string; reason: string }
-  | { side: 'host'; type: 'attempt'; ok: false; remaining: number }
+  | { side: 'host'; type: 'attempt'; ok: false; tries: number }
   | { side: 'host'; type: 'code-closed'; reason: 'tries' }
   | { side: 'host'; type: 'code'; reason: 'manual' | 'expired' | 'removed'; code: string | null; codeState: 'open' | 'tries'; internet: boolean; codeExpiresAt: number | null }
   | { side: 'host' | 'guest'; type: 'members'; members: CollabMember[]; max?: number; perm?: { notes: boolean; drafts: boolean; maps: boolean; organize: boolean } }

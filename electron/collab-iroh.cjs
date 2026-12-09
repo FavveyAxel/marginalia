@@ -54,6 +54,14 @@ const epochOf = (t, ms = EPOCH_MS) => Math.floor(t / ms);
 const MAX_STREAMS_PER_PEER = 16;
 /** Pairs connectés en même temps à un point d'accès. */
 const MAX_PEERS = 32;
+// Pairs qui ne s'authentifient pas (preuve du code vérifiée, voir guardConnections.grant → mgGrant) :
+// sans flux au bout de PEER_STREAM_MS, ou sans preuve au bout de PEER_AUTH_MS, la connexion est fermée.
+// Point d'accès plein : le plus ancien pair non authentifié de plus de PEER_GRACE_MS cède sa place au
+// nouveau venu. Des connexions inactives (identités jetables) ne bloquent donc plus les invités ; il
+// faudrait en rouvrir MAX_PEERS toutes les PEER_GRACE_MS, chacune avec une poignée de main QUIC.
+const PEER_STREAM_MS = 3000;
+const PEER_AUTH_MS = 20000;
+const PEER_GRACE_MS = 2000;
 
 let lib;
 let loadError = null;
@@ -113,6 +121,7 @@ class IrohSocket extends Duplex {
     this.encrypted = false;
     this.pumping = false;
     this.wake = null;
+    this.bytesRead = 0; // comme net.Socket (guardConnections : connexion muette ou non)
   }
   _read() {
     if (this.wake) {
@@ -131,6 +140,7 @@ class IrohSocket extends Duplex {
             this.push(null);
             return;
           }
+          this.bytesRead += c.length;
           if (!this.push(Buffer.from(c))) await new Promise((r) => (this.wake = r));
         }
       } catch (e) {
@@ -241,10 +251,22 @@ function createInternet(o = {}) {
             break;
           }
           if (!inc) break;
-          // Fenêtre passée, code expiré ou trop de monde : refusé avant toute poignée de main.
-          if (refusing || !slot.open || slot.conns.size >= MAX_PEERS) {
-            inc.refuse().catch(() => {});
+          // Fenêtre passée ou code expiré : ignoré (pour l'invité : personne). Un refus (refuse) veut dire
+          // « point d'accès plein » : l'invité le dit tel quel au lieu de « vérifiez le code ».
+          if (refusing || !slot.open) {
+            inc.ignore().catch(() => {});
             continue;
+          }
+          // Trop de monde : le plus ancien pair non authentifié (passé PEER_GRACE_MS) cède sa place.
+          if (slot.conns.size >= MAX_PEERS) {
+            const t = now();
+            let victim = null;
+            for (const p of slot.conns.values()) if (!p.authed && t - p.at >= PEER_GRACE_MS && (!victim || p.at < victim.at)) victim = p;
+            if (!victim) {
+              inc.refuse().catch(() => {});
+              continue;
+            }
+            victim.close('place cédée');
           }
           (async () => {
             let conn;
@@ -253,14 +275,36 @@ function createInternet(o = {}) {
             } catch {
               return;
             }
-            slot.conns.add(conn);
             const remote = conn.remoteId().toString();
+            const peer = {
+              at: now(),
+              authed: false,
+              streams: 0,
+              timers: [],
+              close: (why) => {
+                diag(who, 'internet : pair coupé', why, remote.slice(0, 10));
+                try {
+                  conn.close(0n, []);
+                } catch {
+                  /* déjà fermée */
+                }
+              },
+            };
+            slot.conns.set(conn, peer);
             diag(who, 'internet : pair connecté', remote.slice(0, 10));
+            const later = (ms, f) => {
+              const t = setTimeout(f, ms);
+              t.unref?.();
+              peer.timers.push(t);
+            };
+            later(o.peerStreamMs ?? PEER_STREAM_MS, () => !peer.streams && peer.close('aucun flux'));
+            later(o.peerAuthMs ?? PEER_AUTH_MS, () => !peer.authed && peer.close('pas de preuve'));
             const live = new Set();
             conn
               .closed()
               .catch(() => {})
               .finally(() => {
+                for (const t of peer.timers) clearTimeout(t);
                 slot.conns.delete(conn);
                 void sweep();
               });
@@ -272,7 +316,9 @@ function createInternet(o = {}) {
                   bi.recv.stop(0n).catch(() => {});
                   continue;
                 }
+                peer.streams++;
                 const sock = new IrohSocket(bi, remote);
+                sock.mgGrant = () => (peer.authed = true);
                 live.add(sock);
                 sock.once('close', () => live.delete(sock));
                 onSocket(sock);
@@ -287,7 +333,7 @@ function createInternet(o = {}) {
 
     async function open(epoch) {
       if (closed || eps.has(epoch)) return;
-      const slot = { ep: null, conns: new Set(), open: true };
+      const slot = { ep: null, conns: new Map(), open: true }; // conns : connexion → pair
       eps.set(epoch, slot);
       try {
         const secret = await secretFor(code, o.scrypt, kind, epoch);
@@ -448,6 +494,8 @@ function createInternet(o = {}) {
       conn = await withTimeout(guestEp.connect(target, alpnOf(kind)), o.dialMs ?? 12000, 'personne');
     } catch (e) {
       diag('collab', 'internet : introuvable', e && (e.code || e.message));
+      // Le point d'accès existe mais refuse : plein (voir acceptLoop).
+      if (e && /refused to accept/i.test(String(e.message))) throw Object.assign(new Error('point d’accès plein'), { code: 'MG_FULL' });
       return null;
     }
     const remote = conn.remoteId().toString();

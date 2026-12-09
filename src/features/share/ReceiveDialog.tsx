@@ -10,7 +10,7 @@ import { alreadyReceived, findLocalBook, readSharePackage } from './sharePackage
 import { importSharePackage, type ShareImportResult } from './shareMerge';
 import { applyP2p, errorMessage, fmtSize, useP2pOk, type ReceiveSource, type WireMeta } from './shareUi';
 import { Bridge, CodeField, ContentChips, FileArt, Steps, Trouble } from './shareVisuals';
-import { CODE_LEN, OLD_CODE_MESSAGE, oldFormat, type CodeInput } from '../../lib/shareCode';
+import { OLD_CODE_MESSAGE, oldFormat, readCodeInput, type CodeInput } from '../../lib/shareCode';
 import '../inbox/inbox.css';
 import './share.css';
 
@@ -68,7 +68,8 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
   const net = host.shareNet;
   const p2p = useP2pOk();
   const [step, setStep] = useState<Step>(source.file ? { s: 'finding' } : { s: 'code' });
-  const [code, setCodeChars] = useState('');
+  const [input, setInput] = useState<CodeInput>(() => readCodeInput(''));
+  const code = input.chars;
   const [manual, setManual] = useState(false);
   const [address, setAddress] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -128,7 +129,7 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
     if (!net) return;
     // Six chiffres : un ancien code, jamais envoyé ; on dit pourquoi.
     if (oldFormat(c)) return setError(OLD_CODE_MESSAGE);
-    if (c.length !== CODE_LEN) return;
+    if (!readCodeInput(c).ok) return; // jamais un autre code que celui saisi
     setError(null);
     setStep({ s: 'finding' });
     try {
@@ -167,9 +168,9 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
 
   /** Saisie d'un seul tenant : « ABCD-EFGH-JKMN », « abcd efgh jkmn » ou « ABCDEFGHJKMN » ; les tirets se placent tout seuls. */
   const setCode = (v: CodeInput) => {
-    setCodeChars(v.chars);
+    setInput(v);
     setError(v.problem);
-    if (v.complete && !v.problem && !manual) void search(v.chars);
+    if (v.ok && !manual) void search(v.chars);
   };
 
   const fromFace = (name?: string) => (name ? { letter: name.charAt(0).toUpperCase(), color: 'var(--primary)' } : null);
@@ -188,10 +189,10 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
         />
         <CodeField
           inputRef={(el) => (cells.current[0] = el)}
-          value={code}
+          value={input.shown}
           disabled={finding}
           onChange={setCode}
-          onEnter={() => (code.length === CODE_LEN || oldFormat(code)) && void search()}
+          onEnter={() => (input.ok || oldFormat(code)) && void search()}
           testid="receive-code-input"
         />
         {manual && (
@@ -210,7 +211,7 @@ export function ReceiveDialog({ source, onClose }: { source: ReceiveSource; onCl
               </button>
             </Trouble>
             <span className="spacer" />
-            <button className="btn btn-primary" disabled={code.length !== CODE_LEN && !oldFormat(code)} onClick={() => void search()} data-testid="receive-search">
+            <button className="btn btn-primary" disabled={!input.ok && !oldFormat(code)} onClick={() => void search()} data-testid="receive-search">
               Chercher
             </button>
           </div>

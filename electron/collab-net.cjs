@@ -23,11 +23,13 @@
 //  3. POST /open { id, n } (« n » canonique seulement : indice de 4 bits en tout) → { hs, challenge, eph,
 //     hint } ; POST /prove { hs, eph, proof, dev } :
 //     preuve HMAC sur la transcription (préfixée « collab » : séparation des usages), prénom, couleur et
-//     nom d'appareil CHIFFRÉS ; 5 preuves fausses ferment le CODE (la session continue ; l'hôte peut
-//     afficher un nouveau code). Preuve juste → demande en attente : l'hôte ACCEPTE ou refuse.
+//     nom d'appareil CHIFFRÉS. Défi sans état (aucune table : share-net.cjs, handshakeTokens). Preuves
+//     fausses : débit borné avant toute vérification (une par provenance toutes les 10 s, 5 par seconde
+//     en tout : share-net.cjs, rateGate) ; le code n'est plus fermé (n'importe qui pouvait le fermer).
+//     Preuve juste → demande en attente : l'hôte ACCEPTE ou refuse.
 //     Le code est une invitation courte : il vaut 10 minutes, puis il est remplacé automatiquement (et
-//     aussitôt quand l'hôte retire quelqu'un). Les essais faux comptent pour toute la suite des codes
-//     remplacés ainsi : seul « Nouveau code » (l'hôte) les remet à zéro. Les présents ne sont pas
+//     aussitôt quand l'hôte retire quelqu'un). Le débit des essais faux continue d'un code remplacé ainsi
+//     à l'autre : seul « Nouveau code » (l'hôte) le remet à zéro. Les présents ne sont pas
 //     concernés : ils reviennent par leur jeton de reconnexion, sans code (voir plus bas).
 //  4. GET /link (connexion HTTP « Upgrade ») authentifiée par HMAC de la clé de session : elle attend la
 //     décision de l'hôte ; acceptée → la connexion devient un canal chiffré dans les deux sens.
@@ -145,8 +147,10 @@ function typeOf(bytes) {
 
 /** Nombre de places choisi par l'hôte (2 à 6, hôte compris). */
 const clampPeople = (n) => Math.min(MAX_PEOPLE, Math.max(MIN_PEOPLE, Math.round(Number(n)) || MAX_PEOPLE));
-const MAX_TRIES = 5;
 const RETRY_WAIT_MS = 10 * 1000; // après un code faux ou introuvable : 10 s avant d'en essayer un autre
+// Débit des preuves fausses (share-net.cjs, rateGate) : une par provenance toutes les 10 s, 5 par seconde
+// en tout au plus ; le code n'est jamais fermé pour cela (n'importe qui sur le réseau pourrait le fermer).
+const COLLAB_RATE = { perSource: { cap: 1, perSec: 1000 / RETRY_WAIT_MS }, global: share.handshake.PROOF_RATE.global };
 const REQUEST_TTL_MS = 2 * 60 * 1000;
 const CODE_TTL_MS = 10 * 60 * 1000; // un code (invitation) vaut 10 minutes, puis il est remplacé
 const AWAY_GRACE_MS = 10 * 60 * 1000; // un invité coupé garde sa place 10 minutes
@@ -165,7 +169,8 @@ const MSG = {
   oldCode: CODE.CODE_MSG.oldCode,
   badChars: CODE.CODE_MSG.badChars,
   oldPeer: CODE.CODE_MSG.oldPeer,
-  busyOpen: 'L’hôte reçoit trop de demandes en même temps : réessayez dans un instant.',
+  busyProofs: 'L’hôte reçoit trop de codes faux en ce moment : réessayez dans un instant.',
+  netFull: 'La session est trouvée par Internet, mais elle reçoit trop de connexions en ce moment : réessayez dans un instant.',
   notFound: 'Aucune session trouvée avec ce code sur ce réseau. Vérifiez le code et que les deux ordinateurs sont sur le même Wi-Fi ; sinon, saisissez l’adresse affichée par l’hôte.',
   notFoundAnywhere: 'Aucune session trouvée avec ce code, ni sur ce réseau ni par Internet. Vérifiez le code auprès de l’hôte.',
   wait: (s) => `Patientez ${s} s avant d’essayer un autre code.`,
@@ -458,42 +463,34 @@ function createCollabHost(o) {
     if (!n.equals(H.canonicalN(cur.id))) return H.json(res, 400, { error: 'request' });
     const hint = H.hintOf(cur.keys, cur.id, n);
     if (cur.codeState !== 'open') return H.json(res, 200, { state: cur.codeState, hint });
-    const hs = crypto.randomBytes(16);
-    const challenge = crypto.randomBytes(32);
-    const eph = H.x25519();
-    // Défis bornés par provenance et au total ; un défi récent n'est jamais évincé (H.keepHandshake).
-    if (!H.keepHandshake(cur.handshakes, H.b64(hs), { hs, challenge, eph, at: Date.now(), from: sourceOf(req.socket) })) return H.json(res, 429, { error: 'busy', retryIn: 2 });
-    return H.json(res, 200, { state: 'open', hs: H.b64(hs), challenge: H.b64(challenge), eph: H.b64(eph.pub), hint });
+    // Défi sans état (H.handshakeTokens) : rien n'est gardé, une inondation de /open ne gêne personne.
+    const { hs, challenge, eph } = cur.hs.issue(cur.id);
+    return H.json(res, 200, { state: 'open', hs, challenge: H.b64(challenge), eph: H.b64(eph.pub), hint });
   }
 
   async function onProve(cur, req, res) {
     const q = await H.readJson(req);
     if (cur.codeState !== 'open') return H.json(res, 429, { error: 'tries' });
-    // Après un code faux, la même provenance attend 10 s avant d'essayer encore.
     const from = sourceOf(req.socket);
-    const waitUntil = cur.waits.get(from) || 0;
-    if (Date.now() < waitUntil) return H.json(res, 429, { error: 'wait', retryIn: Math.ceil((waitUntil - Date.now()) / 1000) });
-    const h = q && typeof q.hs === 'string' ? cur.handshakes.get(q.hs) : null;
+    const h = q && typeof q.hs === 'string' ? cur.hs.check(cur.id, q.hs) : null;
     const ephR = H.unb64(q && q.eph, 32);
     const proof = H.unb64(q && q.proof, 32);
     if (!h || !ephR || !proof) return H.json(res, 400, { error: 'handshake' });
-    cur.handshakes.delete(q.hs);
+    // Débit des preuves fausses, AVANT la vérification : après un code faux, la même provenance attend
+    // 10 s ; au total, 5 preuves fausses par seconde au plus (H.rateGate). Le code n'est plus jamais fermé.
+    const w = cur.gate.wait(from);
+    if (w) return H.json(res, 429, { error: 'wait', retryIn: w.retryIn, scope: w.scope });
+    cur.hs.consume(h);
     const T = H.transcript(Buffer.from('collab'), cur.id, cur.salt, h.challenge, h.eph.pub, ephR);
     const good = H.hmac(cur.keys.auth, 'proof', T);
     if (!crypto.timingSafeEqual(good, proof)) {
+      cur.gate.charge(from);
       cur.tries++;
-      cur.waits.set(from, Date.now() + (o.waitMs ?? RETRY_WAIT_MS));
-      if (cur.waits.size > 256) cur.waits.delete(cur.waits.keys().next().value);
-      const remaining = MAX_TRIES - cur.tries;
-      diag('collab', 'code faux', remaining);
-      o.emit({ type: 'attempt', ok: false, remaining, at: Date.now() });
-      if (remaining <= 0) {
-        cur.codeState = 'tries';
-        o.emit({ type: 'code-closed', reason: 'tries' });
-        return H.json(res, 429, { error: 'tries' });
-      }
-      return H.json(res, 403, { error: 'bad-code', remaining });
+      diag('collab', 'code faux', cur.tries);
+      o.emit({ type: 'attempt', ok: false, tries: cur.tries, at: Date.now() });
+      return H.json(res, 403, { error: 'bad-code' });
     }
+    cur.sockets.grant(req.socket); // a le code : sort des places d'avant l'accès (réseau local, Internet)
     let k, dev;
     try {
       k = H.sessionKeys(cur.keys, H.x25519Shared(h.eph.privateKey, ephR), T);
@@ -845,13 +842,13 @@ function createCollabHost(o) {
       udp: null,
       udpWindow: 0,
       udpCount: 0,
-      handshakes: new Map(),
+      hs: H.handshakeTokens(),
+      gate: H.rateGate(H.proofRate(o, COLLAB_RATE)),
       requests: new Map(),
       members: new Map(),
       removed: new Map(), // id retiré par l'hôte → clés de son jeton : la reconnexion lui est refusée
       removedWho: new Set(), // « adresse|appareil » retirés : une nouvelle demande est signalée
       removedSrc: new Set(), // provenances (adresse IP) retirées : idem, sans dépendre du nom choisi par l'invité
-      waits: new Map(), // provenance → fin de l'attente après un code faux
       // Points d'accès Internet, un par code : { rv }. Celui du code en cours (rvCur) accepte tout ; ceux des
       // codes remplacés ne servent qu'aux reconnexions des personnes venues par eux, et sont fermés dès qu'il
       // n'en reste plus (pruneRv).
@@ -948,9 +945,8 @@ function createCollabHost(o) {
 
   /**
    * Remplace le code ; les personnes présentes restent, les demandes déjà prouvées aussi. `why` :
-   * 'manual' (l'hôte : essais remis à zéro, code rouvert après « Trop d'essais »), 'expired' (échéance) ou
-   * 'removed' (quelqu'un a été retiré) : ces deux-là ne rouvrent pas un code fermé et gardent le compte des
-   * essais faux (sinon, 10 minutes d'attente rendraient 5 essais de plus). Un remplacement à la fois.
+   * 'manual' (l'hôte : débit des essais faux remis à zéro), 'expired' (échéance) ou 'removed' (quelqu'un a
+   * été retiré) : ces deux-là gardent le débit des essais faux en cours. Un remplacement à la fois.
    */
   function renew(cur, why) {
     const run = async () => {
@@ -964,10 +960,10 @@ function createCollabHost(o) {
       cur.id = crypto.randomBytes(12);
       if (why === 'manual') {
         cur.tries = 0;
-        cur.waits.clear();
+        cur.gate.reset();
       }
       cur.codeState = 'open';
-      cur.handshakes.clear();
+      cur.hs.reset();
       cur.internet = false;
       cur.rvCur = null; // l'ancien point d'accès ne prend plus de nouvelle demande dès maintenant
       armCode(cur);
@@ -1101,7 +1097,7 @@ function createCollabHost(o) {
       if (m.link) m.link.end({ t: 'bye', reason: reason || 'closed' });
     }
     cur.members.clear();
-    cur.handshakes.clear();
+    cur.hs.reset();
     try {
       cur.server.close();
     } catch {
@@ -1305,7 +1301,7 @@ function createCollabGuest(o) {
       via = await net.dial(code);
     } catch (e) {
       diag('collab', 'internet', e && e.message);
-      return null;
+      return e && e.code === 'MG_FULL' ? { error: err('busy', MSG.netFull) } : null;
     }
     if (!via) return null;
     try {
@@ -1380,13 +1376,7 @@ function createCollabGuest(o) {
         try {
           const keys = await keysFor(of.salt);
           const n = H.canonicalN(of.id); // « n » canonique : l'indice ne livre que 4 bits par code
-          let r = await call('POST', of, 'open', { body: { id: H.b64(of.id), n: H.b64(n) } });
-          // Trop de défis récents chez l'hôte (afflux, ou inondation) : quelques nouvelles tentatives.
-          for (let i = 0; i < H.OPEN_RETRIES && r.status === 429 && r.json && r.json.error === 'busy' && gen === generation; i++) {
-            await new Promise((ok) => setTimeout(ok, Math.min(5, Number(r.json.retryIn) || 2) * (o.busyWaitMs ?? 1000)));
-            r = await call('POST', of, 'open', { body: { id: H.b64(of.id), n: H.b64(n) } });
-          }
-          if (r.status === 429 && r.json && r.json.error === 'busy') return { of, error: err('busy', MSG.busyOpen) };
+          const r = await call('POST', of, 'open', { body: { id: H.b64(of.id), n: H.b64(n) } });
           if (r.status === 423) return { of, error: err('locked', MSG.locked) };
           if (r.status !== 200 || !r.json) return null;
           if (r.json.hint !== H.hintOf(keys, of.id, n)) return manualAddress ? { of, error: err('bad-code', MSG.badCode(0)) } : null;
@@ -1427,13 +1417,20 @@ function createCollabGuest(o) {
       const dev = { device: H.cleanDevice(o.deviceName ? o.deviceName() : H.hostName()), name: cleanName(profile && profile.name, 'Invité'), color: cleanColor(profile && profile.color) };
       let r;
       try {
-        r = await call('POST', of, 'prove', { body: { hs, eph: H.b64(eph.pub), proof: H.b64(proof), dev: H.seal(k.r2s, 'DEVN', dev) } });
+        const body = { hs, eph: H.b64(eph.pub), proof: H.b64(proof), dev: H.seal(k.r2s, 'DEVN', dev) };
+        r = await call('POST', of, 'prove', { body });
+        // Jetons épuisés pour tout le monde (inondation de codes faux) : on réessaie au rythme indiqué.
+        for (let i = 0; i < H.PROVE_RETRIES && r.status === 429 && r.json && r.json.error === 'wait' && r.json.scope === 'all' && gen === generation; i++) {
+          await new Promise((ok) => setTimeout(ok, Math.min(10, Math.max(1, Number(r.json.retryIn) || 1)) * 1000));
+          r = await call('POST', of, 'prove', { body });
+        }
       } catch (e) {
         diag('collab', 'preuve', e && e.message);
         continue;
       }
       const e2 = r.json && r.json.error;
-      if (r.status === 403 && e2 === 'bad-code') keep(err('bad-code', MSG.badCode(Number(r.json.remaining) || 0)));
+      if (r.status === 403 && e2 === 'bad-code') keep(err('bad-code', MSG.badCode(0)));
+      else if (r.status === 429 && e2 === 'wait' && r.json.scope === 'all') keep(err('busy', MSG.busyProofs));
       else if (r.status === 429 && e2 === 'wait') keep(Object.assign(err('wait', MSG.wait(Number(r.json.retryIn) || 10)), { retryIn: Number(r.json.retryIn) || 10 }));
       else if (r.status === 429) keep(err('tries', MSG.tries));
       else if (r.status === 409 && e2 === 'full') keep(err('full', MSG.full(Number(r.json.max) || MAX_PEOPLE)));

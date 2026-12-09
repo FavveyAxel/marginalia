@@ -45,12 +45,13 @@
 //     consommerait les essais d'un voisin). Seul le « n » canonique de l'envoi (canonicalN) est accepté :
 //     l'indice est fixe et ne livre que 4 bits en tout sur le code (il en reste ≈ 55,4 à chercher, à un
 //     scrypt par essai). Tout autre « n » est refusé (400), sans indice.
-//     Poignées de main en attente : bornées par provenance et au total (keepHandshake) ; un défi récent
-//     n'est jamais évincé : une inondation n'efface pas celui d'un autre destinataire.
+//     Ouverture sans état : « hs » est un jeton authentifié (HMAC sous une clé de session) d'où se
+//     recalculent défi et clé éphémère ; aucune table à remplir, une inondation ne gêne personne.
 //     Les requêtes dont l'en-tête Host n'est pas une adresse IP sont refusées (DNS rebinding).
 //  4. Preuve. POST /prove { hs, eph, proof, dev } : clé X25519 éphémère du destinataire,
 //     proof = HMAC(clé de preuve, transcription : id, sel, défi, deux clés publiques), nom d'appareil
-//     chiffré. Comparaison à temps constant ; 5 preuves fausses ferment la session. Preuve juste : la
+//     chiffré. Comparaison à temps constant ; débit des preuves fausses borné par provenance et au
+//     total (rateGate : 5 par seconde en tout au plus), la session reste ouverte. Preuve juste : la
 //     session passe en « demande en attente » (une seule à la fois), l'émetteur voit l'appareil et
 //     l'adresse ; la réponse contient les métadonnées (titre, compteurs, taille) CHIFFRÉES.
 //  5. Accord. Le paquet ne part qu'après accept() de l'émetteur ; un refus ou 2 minutes sans réponse
@@ -72,7 +73,7 @@
 // le contenu du paquet. Il ne peut pas non plus le déchiffrer plus tard (clés éphémères).
 //
 // Limites, honnêtement :
-//  - en ligne, 5 essais par session ; hors ligne (poignée de main captée, ou faux émetteur actif qui
+//  - en ligne, 5 essais par seconde au plus (≤ 2^-36,7 de réussite par jour) ; hors ligne (poignée de main captée, ou faux émetteur actif qui
 //    répond à la découverte et obtient une preuve), ≈ 2^59 scrypt : hors de portée. Un PAKE n'est plus
 //    nécessaire pour cela ; il le redeviendrait si le code était raccourci (chaque signe retiré divise
 //    la recherche par 31) ;
@@ -93,8 +94,7 @@ const HTTP_PORT = 47802;
 const UDP_PORT = 47803;
 const CODE_TTL_MS = 2 * 60 * 1000; // deux minutes (marge pour un réseau lent) : une demande déjà faite va au bout (accord, transfert)
 const REQUEST_TTL_MS = 2 * 60 * 1000; // l'émetteur a 2 minutes pour accepter une demande
-const TOMB_MS = 2 * 60 * 1000; // après expiration ou trop d'essais : on répond encore « expiré » 2 minutes
-const MAX_TRIES = 5;
+const TOMB_MS = 2 * 60 * 1000; // après expiration : on répond encore « expiré » 2 minutes
 const MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 Go
 const CHUNK = 1024 * 1024;
 const PAD = 64 * 1024; // la dernière trame est complétée à 64 Ko : la taille exacte ne se lit pas au volume
@@ -132,10 +132,11 @@ const groupCode = (c) => (String(c).match(/.{1,4}/g) || []).join('-');
  * 'old' (6 chiffres : ancien format, jamais accepté), 'chars' (0, 1, O, I ou L), 'format' (autre).
  */
 function parseCode(input) {
-  const raw = String(input ?? '')
-    .toUpperCase()
-    .replace(/[\s\-_.·–—]/g, '');
+  const text = String(input ?? '');
+  const raw = text.toUpperCase().replace(/[\s\-_.·–—]/g, '');
   if (/^\d{6}$/.test(raw)) return { error: 'old' };
+  // Pleine chasse : refusé comme le champ de saisie (src/lib/shareCode.ts), même si toUpperCase le laisse.
+  if (/[\uFF01-\uFF5E\u3000]/.test(text)) return { error: 'format' };
   if (raw.length === CODE_LEN && /^[0-9A-Z]+$/.test(raw) && /[01OIL]/.test(raw)) return { error: 'chars' };
   if (raw.length !== CODE_LEN || ![...raw].every((ch) => CODE_ALPHABET.includes(ch))) return { error: 'format' };
   return { code: raw };
@@ -147,7 +148,9 @@ const MSG = {
   oldCode: CODE_MSG.oldCode,
   badChars: CODE_MSG.badChars,
   oldPeer: CODE_MSG.oldPeer,
-  busyOpen: 'L’ordinateur qui envoie reçoit trop de demandes en même temps : réessayez dans un instant.',
+  busyProofs: 'L’ordinateur qui envoie reçoit trop de codes faux en ce moment : réessayez dans un instant.',
+  netFull: 'L’envoi est trouvé par Internet, mais il reçoit trop de connexions en ce moment : réessayez dans un instant.',
+  wait: (n) => `Trop de codes faux depuis cet ordinateur : patientez ${n} s avant de réessayer.`,
   notFound: 'Aucun envoi trouvé avec ce code sur ce réseau. Vérifiez le code et que les deux ordinateurs sont sur le même Wi-Fi ; sinon, saisissez l’adresse affichée par l’expéditeur.',
   notFoundAnywhere: 'Aucun envoi trouvé avec ce code, ni sur ce réseau ni par Internet. Vérifiez le code (il n’est valable que deux minutes).',
   badCode: (n) => `Code incorrect${n > 0 ? ` (encore ${n} essai${n > 1 ? 's' : ''})` : ''}.`,
@@ -217,50 +220,118 @@ const hintOf = (keys, id, n) => hmac(keys.hint, 'hint', id, n)[0] & 0x0f;
 // Valeur « n » canonique de l'envoi : l'indice est toujours le même pour un envoi et ne livre que 4 bits
 // en tout sur le code. Protocole v2 : aucun autre « n » n'est accepté (chacun livrerait 4 bits de plus).
 const canonicalN = (id) => crypto.createHash('sha256').update('mg-share v2 n').update(id).digest().subarray(0, 16);
-// Poignées de main en attente (défis de /open) : 60 s chacune au plus. Bornes : HS_PER_SOURCE par
-// provenance (adresse IP, ou identifiant iroh) et HS_TOTAL en tout. Un défi de moins de HS_KEEP_MS n'est
-// JAMAIS évincé : un destinataire légitime prouve dans la foulée (millisecondes sur le réseau local,
-// quelques secondes par Internet) ; quelqu'un qui partage son adresse (même box, même ordinateur) ou qui
-// inonde de /open ne peut donc pas effacer sa poignée de main en cours. Provenance pleine : son défi le plus
-// ancien, s'il a passé HS_KEEP_MS, cède sa place ; sinon le nouveau est refusé (« busy » : réessayer).
-// Total plein : la provenance qui en a le plus (strictement plus que le demandeur) cède son plus ancien défi
-// passé HS_KEEP_MS ; sinon refusé. Une inondation depuis quelques adresses ne prend que ses propres places ;
-// plusieurs appareils derrière une même adresse (HS_PER_SOURCE = 8) sont servis.
-// Limite qui demeure : deux appareils derrière la même adresse ne se distinguent pas ; l'un peut occuper
-// les 8 places de l'adresse (sans effacer le défi déjà donné à l'autre).
+// Défis de /open SANS ÉTAT (protocole v2). Rien n'est gardé à l'ouverture : « hs » est un jeton
+// authentifié — nonce aléatoire (16 octets), heure d'émission (8), étiquette HMAC (16) sous une clé tirée
+// au hasard pour la session (jamais transmise) et liée à l'identifiant de session. Le défi et la clé X25519
+// éphémère de l'émetteur se recalculent du nonce (HMAC sous la même clé) au moment de la preuve. Il n'y a
+// donc aucune table à remplir : une inondation de /open ne coûte qu'un HMAC et une clé X25519 par requête
+// et ne gêne aucun autre destinataire. Expiration : HS_TTL_MS. Rejeu : un jeton ne sert qu'à UNE preuve
+// vérifiée (nonces consommés gardés jusqu'à leur expiration ; une preuve n'est vérifiée qu'après le
+// contrôle de débit (rateGate), donc au plus PROOF_RATE.global.cap + PROOF_RATE.global.perSec × 60 nonces
+// faux, plus les preuves justes, qui demandent le code). reset() change la clé : tous les jetons
+// tombent (nouveau code, fin de session).
 const HS_TTL_MS = 60000;
-const HS_KEEP_MS = 15000;
-const HS_PER_SOURCE = 8;
-const HS_TOTAL = 128;
-/** Garde le défi `h` ({ at, from, … }) ; false s'il est refusé (trop de défis récents : réessayer plus tard). */
-function keepHandshake(map, key, h, now = Date.now()) {
-  for (const [k, x] of map) if (now - x.at > HS_TTL_MS) map.delete(k);
-  const count = new Map();
-  for (const x of map.values()) count.set(x.from, (count.get(x.from) || 0) + 1);
-  /** Défi le plus ancien de la provenance, s'il peut céder sa place (passé HS_KEEP_MS). */
-  const oldestOf = (from) => {
-    let best = null;
-    for (const [k, x] of map) if (x.from === from && now - x.at >= HS_KEEP_MS && (!best || x.at < best.x.at)) best = { k, x };
-    return best;
+const X25519_PKCS8 = Buffer.from('302e020100300506032b656e04220420', 'hex');
+function handshakeTokens() {
+  let key = crypto.randomBytes(32);
+  const used = new Map(); // nonce (base64url) → heure d'émission
+  const derive = (id, nonce) => {
+    const challenge = hmac(key, 'mg-share v2 hs challenge', id, nonce);
+    const privateKey = crypto.createPrivateKey({ key: Buffer.concat([X25519_PKCS8, hmac(key, 'mg-share v2 hs eph', id, nonce)]), format: 'der', type: 'pkcs8' });
+    return { challenge, eph: { privateKey, pub: crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' }).subarray(-32) } };
   };
-  const mine = count.get(h.from) || 0;
-  let victim = null;
-  if (mine >= HS_PER_SOURCE) {
-    victim = oldestOf(h.from);
-    if (!victim) return false;
-  } else if (map.size >= HS_TOTAL) {
-    const hogs = [...count].filter(([, c]) => c > mine).sort((p, q) => q[1] - p[1]);
-    for (const [f] of hogs) if ((victim = oldestOf(f))) break;
-    if (!victim) return false;
-  }
-  if (victim) map.delete(victim.k);
-  map.set(key, h);
-  return true;
+  const tagOf = (id, nonce, at) => hmac(key, 'mg-share v2 hs', id, nonce, at).subarray(0, 16);
+  return {
+    /** Nouveau défi : { hs, challenge, eph }. */
+    issue(id, now = Date.now()) {
+      const nonce = crypto.randomBytes(16);
+      const at = u64(now);
+      return { hs: b64(Buffer.concat([nonce, at, tagOf(id, nonce, at)])), ...derive(id, nonce) };
+    },
+    /** Jeton authentique, en cours de validité et pas encore consommé : { nonce, challenge, eph } ; sinon null. */
+    check(id, hs, now = Date.now()) {
+      const raw = unb64(hs, 40);
+      if (!raw) return null;
+      const nonce = raw.subarray(0, 16);
+      const at = raw.subarray(16, 24);
+      if (!crypto.timingSafeEqual(raw.subarray(24), tagOf(id, nonce, at))) return null;
+      const t = Number(at.readBigUInt64BE());
+      if (t > now + 5000 || now - t > HS_TTL_MS) return null;
+      if (used.has(b64(nonce))) return null;
+      return { nonce, at: t, ...derive(id, nonce) };
+    },
+    /** Le jeton a servi à une preuve vérifiée : plus jamais accepté. */
+    consume(h, now = Date.now()) {
+      for (const [k, t] of used) if (now - t > HS_TTL_MS) used.delete(k);
+      used.set(b64(h.nonce), h.at);
+    },
+    reset() {
+      key = crypto.randomBytes(32);
+      used.clear();
+    },
+    /** Tests : nonces consommés gardés. */
+    size: () => used.size,
+  };
+}
+// Preuves fausses : plus de fermeture après N essais (elle ne servait plus qu'à fermer l'envoi ou le code
+// à n'importe qui sur le réseau, sans le code). À la place, un débit borné AVANT toute vérification :
+// par provenance (adresse IP, ou identifiant iroh) et au total, en seaux à jetons ; seule une preuve
+// fausse consomme un jeton. Borne (valeurs par défaut) : 5 preuves vérifiées par seconde en tout au plus
+// (rafale de 50) ⇒ ≤ 432 050 essais par jour et par envoi ou session ; chacun teste UN code parmi les
+// 31^12 / 16 ≈ 2^55,45 compatibles avec l'indice ⇒ probabilité de réussite ≤ 2^-36,7 ≈ 10^-11 par jour
+// (≤ 4·10^-9 par an), et les codes sont remplacés bien avant (2 min pour un envoi, 10 min en séance).
+const PROOF_RATE = { perSource: { cap: 3, perSec: 0.1 }, global: { cap: 50, perSec: 5 } };
+/**
+ * Seaux à jetons des preuves fausses. wait(src) : 0 si une preuve peut être vérifiée maintenant, sinon
+ * { retryIn (s), scope: 'source' | 'all' } ; charge(src) après une preuve fausse.
+ * `perSource: null` : pas de limite par provenance (tests).
+ */
+function rateGate({ perSource = PROOF_RATE.perSource, global = PROOF_RATE.global } = {}) {
+  const buckets = new Map(); // provenance → { t, at }
+  const all = { t: global.cap, at: Date.now() };
+  const fill = (b, spec, now) => {
+    b.t = Math.min(spec.cap, b.t + ((now - b.at) / 1000) * spec.perSec);
+    b.at = now;
+  };
+  const left = (b, spec) => Math.max(1, Math.ceil((1 - b.t) / spec.perSec));
+  return {
+    wait(src, now = Date.now()) {
+      fill(all, global, now);
+      const b = perSource && buckets.get(src);
+      if (b) fill(b, perSource, now);
+      if (b && b.t < 1) return { retryIn: left(b, perSource), scope: 'source' };
+      if (all.t < 1) return { retryIn: left(all, global), scope: 'all' };
+      return 0;
+    },
+    charge(src, now = Date.now()) {
+      fill(all, global, now);
+      all.t -= 1;
+      if (!perSource) return;
+      let b = buckets.get(src);
+      if (!b) buckets.set(src, (b = { t: perSource.cap, at: now }));
+      fill(b, perSource, now);
+      b.t -= 1;
+      // Seaux redevenus pleins : oubliés (au plus quelques centaines vivants, débit global oblige).
+      if (buckets.size > 512) for (const [k, x] of buckets) if ((fill(x, perSource, now), x.t >= perSource.cap)) buckets.delete(k);
+    },
+    reset() {
+      buckets.clear();
+      all.t = global.cap;
+      all.at = Date.now();
+    },
+  };
+}
+/** Débit des preuves d'après les options : o.rate ({ perSource, global }) ; o.waitMs (attente après un code faux, 0 = aucune). */
+function proofRate(o, base = PROOF_RATE) {
+  const r = { perSource: base.perSource, global: base.global, ...(o.rate || {}) };
+  if (o.waitMs != null && !(o.rate && 'perSource' in o.rate)) r.perSource = o.waitMs > 0 ? { cap: 1, perSec: 1000 / o.waitMs } : null;
+  return r;
 }
 // Offres de découverte retenues (chacune coûte un scrypt de 128 Mo au destinataire).
 const MAX_OFFERS = 8;
-// Ouverture refusée faute de place (« busy », voir keepHandshake) : nouvelles tentatives du destinataire.
-const OPEN_RETRIES = 3;
+// Preuve refusée faute de jetons pour tout le monde (« wait », scope « all », sous inondation) : nouvelles
+// tentatives du destinataire, au rythme indiqué par l'émetteur (10 s au plus chacune).
+const PROVE_RETRIES = 3;
 
 function x25519() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
@@ -416,7 +487,7 @@ function createShareSender(o) {
     cur.bytes = null;
     clearTimeout(cur.expireTimer);
     closeRequest(cur, reason);
-    cur.handshakes.clear();
+    cur.hs.reset();
     diag('partage', 'envoi fermé', reason);
     o.emit({ type: 'stopped', reason });
     cur.tombTimer = setTimeout(() => close(cur), TOMB_MS);
@@ -429,7 +500,7 @@ function createShareSender(o) {
     clearTimeout(cur.tombTimer);
     closeRequest(cur, 'closed');
     cur.bytes = null;
-    cur.handshakes.clear();
+    cur.hs.reset();
     try {
       cur.server.close();
     } catch {
@@ -494,35 +565,33 @@ function createShareSender(o) {
     const open = cur.state === 'open' && !cur.expiredPending;
     const hint = hintOf(cur.keys, cur.id, n);
     if (!open) return json(res, 200, { state: cur.state !== 'open' ? cur.state : 'expired', hint });
-    const hs = crypto.randomBytes(16);
-    const challenge = crypto.randomBytes(32);
-    const eph = x25519();
-    if (!keepHandshake(cur.handshakes, b64(hs), { hs, challenge, eph, at: Date.now(), from: sourceOf(req.socket) })) return json(res, 429, { error: 'busy', retryIn: 2 });
-    return json(res, 200, { state: 'open', hs: b64(hs), challenge: b64(challenge), eph: b64(eph.pub), hint });
+    const { hs, challenge, eph } = cur.hs.issue(cur.id); // sans état : rien n'est gardé
+    return json(res, 200, { state: 'open', hs, challenge: b64(challenge), eph: b64(eph.pub), hint });
   }
 
   async function onProve(cur, req, res) {
     const q = await readJson(req);
     if (cur.state === 'expired' || cur.expiredPending) return json(res, 410, { error: 'expired' });
     if (cur.state !== 'open') return json(res, 429, { error: 'tries' });
-    const h = q && typeof q.hs === 'string' ? cur.handshakes.get(q.hs) : null;
+    const h = q && typeof q.hs === 'string' ? cur.hs.check(cur.id, q.hs) : null;
     const ephR = unb64(q && q.eph, 32);
     const proof = unb64(q && q.proof, 32);
     if (!h || !ephR || !proof) return json(res, 400, { error: 'handshake' });
-    cur.handshakes.delete(q.hs); // un défi ne sert qu'une fois
+    // Débit des preuves fausses, AVANT la vérification (rien n'est appris d'une preuve refusée ici).
+    const from = sourceOf(req.socket);
+    const w = cur.gate.wait(from);
+    if (w) return json(res, 429, { error: 'wait', retryIn: w.retryIn, scope: w.scope });
+    cur.hs.consume(h); // un défi ne sert qu'à une preuve vérifiée
     const T = transcript(cur.id, cur.salt, h.challenge, h.eph.pub, ephR);
     const good = hmac(cur.keys.auth, 'proof', T);
     if (!crypto.timingSafeEqual(good, proof)) {
+      cur.gate.charge(from);
       cur.tries++;
-      const remaining = MAX_TRIES - cur.tries;
-      diag('partage', 'code faux', remaining);
-      o.emit({ type: 'attempt', ok: false, remaining, at: Date.now() });
-      if (remaining <= 0) {
-        json(res, 429, { error: 'tries' });
-        return end(cur, 'tries');
-      }
-      return json(res, 403, { error: 'bad-code', remaining });
+      diag('partage', 'code faux', cur.tries);
+      o.emit({ type: 'attempt', ok: false, tries: cur.tries, at: Date.now() });
+      return json(res, 403, { error: 'bad-code' });
     }
+    cur.sockets.grant(req.socket); // a le code : sort des places d'avant l'accès (réseau local, Internet)
     if (cur.request) return json(res, 409, { error: 'busy' }); // une seule demande à la fois
     let k, device;
     try {
@@ -731,7 +800,8 @@ function createShareSender(o) {
       udp: null,
       udpWindow: 0,
       udpCount: 0,
-      handshakes: new Map(),
+      hs: handshakeTokens(),
+      gate: rateGate(proofRate(o)),
       request: null,
       closed: new Map(),
       lastProgress: 0,
@@ -761,7 +831,7 @@ function createShareSender(o) {
     cur.expireTimer = setTimeout(() => {
       if (cur.request) {
         cur.expiredPending = true;
-        cur.handshakes.clear();
+        cur.hs.reset();
         cur.rv?.refuseNew();
         o.emit({ type: 'code-expired', at: Date.now() });
       } else end(cur, 'expired');
@@ -1049,13 +1119,7 @@ function createShareReceiver(o = {}) {
         try {
           const keys = await keysFor(of.salt);
           const n = canonicalN(of.id);
-          let r = await call('POST', of, 'open', { body: { id: b64(of.id), n: b64(n) } });
-          // Trop de défis récents chez l'émetteur (afflux, ou inondation) : quelques nouvelles tentatives.
-          for (let i = 0; i < OPEN_RETRIES && r.status === 429 && r.json && r.json.error === 'busy' && gen === generation; i++) {
-            await new Promise((ok) => setTimeout(ok, Math.min(5, Number(r.json.retryIn) || 2) * (o.busyWaitMs ?? 1000)));
-            r = await call('POST', of, 'open', { body: { id: b64(of.id), n: b64(n) } });
-          }
-          if (r.status === 429 && r.json && r.json.error === 'busy') return { of, error: shareError('busy', MSG.busyOpen) };
+          const r = await call('POST', of, 'open', { body: { id: b64(of.id), n: b64(n) } });
           if (r.status === 423) return { of, error: shareError('locked', MSG.locked) };
           if (r.status !== 200 || !r.json) return null;
           // Indice différent : un autre envoi, ou un code faux (adresse saisie : on le dit tout de suite).
@@ -1070,7 +1134,7 @@ function createShareReceiver(o = {}) {
       }),
     );
     let lastErr = null;
-    const rank = { impostor: 1, busy: 2, locked: 3, 'bad-code': 4, tries: 5, expired: 6 };
+    const rank = { impostor: 1, busy: 2, locked: 3, 'bad-code': 4, wait: 4, tries: 5, expired: 6 };
     const keep = (e) => {
       if (!lastErr || (rank[e.code] || 0) >= (rank[lastErr.code] || 0)) lastErr = e;
     };
@@ -1098,13 +1162,21 @@ function createShareReceiver(o = {}) {
       const deviceName = cleanDevice(o.deviceName ? o.deviceName() : hostName());
       let r;
       try {
-        r = await call('POST', of, 'prove', { body: { hs, eph: b64(eph.pub), proof: b64(proof), dev: seal(k.r2s, 'DEVN', deviceName) } });
+        const body = { hs, eph: b64(eph.pub), proof: b64(proof), dev: seal(k.r2s, 'DEVN', deviceName) };
+        r = await call('POST', of, 'prove', { body });
+        // Jetons épuisés pour tout le monde (inondation de codes faux) : on réessaie au rythme indiqué.
+        for (let i = 0; i < PROVE_RETRIES && r.status === 429 && r.json && r.json.error === 'wait' && r.json.scope === 'all' && gen === generation; i++) {
+          await new Promise((ok) => setTimeout(ok, Math.min(10, Math.max(1, Number(r.json.retryIn) || 1)) * 1000));
+          r = await call('POST', of, 'prove', { body });
+        }
       } catch (e) {
         diag('partage', 'preuve', e && e.message);
         continue;
       }
       const err = r.json && r.json.error;
-      if (r.status === 403 && err === 'bad-code') keep(shareError('bad-code', MSG.badCode(Number(r.json.remaining) || 0), { remaining: Number(r.json.remaining) || 0 }));
+      if (r.status === 403 && err === 'bad-code') keep(shareError('bad-code', MSG.badCode(0)));
+      else if (r.status === 429 && err === 'wait' && r.json.scope === 'all') keep(shareError('busy', MSG.busyProofs));
+      else if (r.status === 429 && err === 'wait') keep(Object.assign(shareError('wait', MSG.wait(Number(r.json.retryIn) || 10)), { retryIn: Number(r.json.retryIn) || 10 }));
       else if (r.status === 429) keep(shareError('tries', MSG.tries));
       else if (r.status === 410) keep(shareError('expired', MSG.expired));
       else if (r.status === 409) keep(shareError('busy', MSG.busy));
@@ -1281,7 +1353,7 @@ function createShareReceiver(o = {}) {
       via = await o.internet.dial(code, 'share');
     } catch (e) {
       diag('partage', 'internet', e && e.message);
-      return null;
+      return e && e.code === 'MG_FULL' ? { error: shareError('busy', MSG.netFull) } : null;
     }
     if (!via) return null;
     try {
@@ -1330,5 +1402,5 @@ module.exports = {
   PROTO,
   // Code de 12 caractères, commun aux deux usages.
   code: { CODE_ALPHABET, CODE_LEN, CODE_BITS, CODE_MSG, newCode, groupCode, parseCode },
-  handshake: { b64, unb64, hkdf, hmac, u32, u64, transcript, codeKeys, hintOf, canonicalN, keepHandshake, HS_KEEP_MS, HS_PER_SOURCE, HS_TOTAL, OPEN_RETRIES, x25519, x25519Shared, sessionKeys, seal, unseal, cleanDevice, hostName, json, readJson },
+  handshake: { b64, unb64, hkdf, hmac, u32, u64, transcript, codeKeys, hintOf, canonicalN, handshakeTokens, HS_TTL_MS, rateGate, proofRate, PROOF_RATE, PROVE_RETRIES, x25519, x25519Shared, sessionKeys, seal, unseal, cleanDevice, hostName, json, readJson },
 };

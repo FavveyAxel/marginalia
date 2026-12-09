@@ -100,7 +100,7 @@ export function ShareDialog({ selection, onClose }: { selection: ShareSelection;
         if (e.type === 'code-expired' && w.step === 'request') return { ...w, codeClosed: true };
         if (e.type === 'old-peer' && w.step === 'waiting') return { ...w, note: OLD_PEER_HOST_MESSAGE };
         if (e.type === 'request-closed' && w.step === 'request') return { step: 'waiting', code: w.code, expiresAt: w.expiresAt, addresses: w.addresses, discovery: true, note: 'La demande est restée sans réponse et s’est fermée. Le code reste valable : le destinataire peut le saisir de nouveau.' };
-        if (e.type === 'attempt' && w.step === 'waiting') return { ...w, note: `Quelqu’un a essayé un mauvais code${e.remaining > 0 ? ` (encore ${e.remaining} essai${e.remaining > 1 ? 's' : ''} avant la fermeture)` : ''}.` };
+        if (e.type === 'attempt' && w.step === 'waiting') return { ...w, note: 'Quelqu’un a essayé un mauvais code. Le code reste valable ; les essais sont ralentis.' };
         if (e.type === 'progress' && (w.step === 'sending' || w.step === 'request')) return { step: 'sending', device: w.device, done: e.done, total: e.total };
         if (e.type === 'done') return { step: 'done', device: e.device, size: e.size };
         if (e.type === 'stopped') {

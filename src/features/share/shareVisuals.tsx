@@ -163,8 +163,8 @@ export function CodeField({
       autoCapitalize="characters"
       autoCorrect="off"
       placeholder={CODE_PLACEHOLDER}
-      maxLength={24}
-      value={groupCode(value)}
+      maxLength={64}
+      value={value}
       aria-label="Code de 12 caractères"
       disabled={disabled}
       onChange={(e) => onChange(readCodeInput(e.target.value))}

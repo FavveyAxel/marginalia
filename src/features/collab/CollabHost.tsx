@@ -11,7 +11,7 @@ import { host, type CollabMember, type CollabRequest } from '../../lib/platform'
 import { useStore } from '../../lib/store';
 import { errorMessage } from '../share/shareUi';
 import { BigCode, Bridge, CodeField, Steps, Trouble } from '../share/shareVisuals';
-import { CODE_LEN, groupCode, OLD_CODE_MESSAGE, OLD_PEER_HOST_MESSAGE, oldFormat, type CodeInput } from '../../lib/shareCode';
+import { groupCode, OLD_CODE_MESSAGE, OLD_PEER_HOST_MESSAGE, oldFormat, readCodeInput, type CodeInput } from '../../lib/shareCode';
 import type { Choice } from './docxMerge';
 import { COLLAB_COLORS, isLiveIn, ALL_PERMS, PERM_ITEMS, permText, readProfile, stopCollab, useCollab, writeProfile, type CollabPerm, type CollabProfile } from './collabState';
 import '../inbox/inbox.css';
@@ -552,7 +552,8 @@ type JoinStep = { s: 'form' } | { s: 'finding' } | { s: 'asking'; title: string;
 function JoinDialog({ onClose }: { onClose: () => void }) {
   const c = useCollab();
   const [profile, setProfile] = useState<CollabProfile>(() => readProfile() ?? { name: '', color: COLLAB_COLORS[1] });
-  const [code, setCode] = useState('');
+  const [input, setInput] = useState<CodeInput>(() => readCodeInput(''));
+  const code = input.chars;
   const [manual, setManual] = useState(false);
   const [address, setAddress] = useState('');
   const [step, setStep] = useState<JoinStep>({ s: 'form' });
@@ -583,7 +584,7 @@ function JoinDialog({ onClose }: { onClose: () => void }) {
     const p = { name: profile.name.trim(), color: profile.color };
     if (!p.name) return setError('Indiquez votre prénom : il s’affiche à côté de votre curseur.');
     if (oldFormat(digits)) return setError(OLD_CODE_MESSAGE); // ancien code : jamais envoyé
-    if (digits.length !== CODE_LEN || waitUntil > Date.now()) return;
+    if (!readCodeInput(digits).ok || waitUntil > Date.now()) return; // jamais un autre code que celui saisi
     writeProfile(p);
     setError(null);
     setStep({ s: 'finding' });
@@ -608,7 +609,7 @@ function JoinDialog({ onClose }: { onClose: () => void }) {
     }
   };
   const onCode = (v: CodeInput) => {
-    setCode(v.chars);
+    setInput(v);
     setError(v.problem);
   };
 
@@ -625,7 +626,7 @@ function JoinDialog({ onClose }: { onClose: () => void }) {
             { icon: <span className="br-step-code">ABCD</span>, label: 'Le code s’affiche' },
           ]}
         />
-        <CodeField value={code} disabled={finding} onChange={onCode} onEnter={() => (code.length === CODE_LEN || oldFormat(code)) && !waitLeft && void go()} testid="join-code" />
+        <CodeField value={input.shown} disabled={finding} onChange={onCode} onEnter={() => (input.ok || oldFormat(code)) && !waitLeft && void go()} testid="join-code" />
         {manual && (
           <label className="sh-addr">
             <span>Adresse affichée par l’hôte</span>
@@ -640,7 +641,7 @@ function JoinDialog({ onClose }: { onClose: () => void }) {
               <button className="sh-link" onClick={() => setManual((m) => !m)}>{manual ? 'Chercher sur le réseau' : 'Saisir une adresse'}</button>
             </Trouble>
             <span className="spacer" />
-            <button className="btn btn-primary" disabled={(code.length !== CODE_LEN && !oldFormat(code)) || waitLeft > 0} onClick={() => void go()} data-testid="join-go">
+            <button className="btn btn-primary" disabled={(!input.ok && !oldFormat(code)) || waitLeft > 0} onClick={() => void go()} data-testid="join-go">
               {waitLeft > 0 ? `Rejoindre (${waitLeft} s)` : 'Rejoindre'}
             </button>
           </div>

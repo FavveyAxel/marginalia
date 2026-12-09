@@ -101,22 +101,22 @@ function trackConnections(server, { perAddress = 24, total = 96 } = {}) {
  * travail à plusieurs : share-net.cjs, collab-net.cjs).
  *  - Connexions « avant l'accès » (bonjour, ouverture, preuve, en-têtes d'une demande de canal) :
  *    `perAddress` par provenance (adresse IP, ou identifiant iroh) et `preTotal` en tout.
- *  - Connexions authentifiées (canal de travail à plusieurs, transfert d'une copie : l'appelant les
- *    déclare par sockets.grant(sock) une fois la preuve vérifiée) : hors de ces bornes, jamais évincées.
+ *  - Connexions authentifiées (canal de travail à plusieurs, transfert d'une copie, preuve juste :
+ *    l'appelant les déclare par sockets.grant(sock)) : hors de ces bornes, jamais évincées.
  *  - `total` : plafond de toutes les connexions (descripteurs de fichiers).
- * Une connexion de moins de `keepMs` n'est jamais évincée : une requête légitime aboutit en quelques
- * millisecondes (quelques secondes par Internet). Provenance pleine : la nouvelle connexion prend la place
- * de la plus ancienne de la même provenance si elle a passé `keepMs`, sinon elle est refusée. Places
- * d'avant l'accès toutes prises : la nouvelle connexion prend la place de la plus ancienne (passé `keepMs`)
- * de la provenance qui en a le plus, si celle-ci en a strictement plus qu'elle ; sinon elle est refusée.
- * Une inondation (connexions muettes renouvelées toutes les 20 s, par vagues) depuis quelques adresses ne
- * prend donc que ses propres places : un nouvel appareil passe toujours. Plusieurs appareils derrière une
- * même adresse (box, NAT) ont `perAddress` places à eux tous.
+ * Une connexion muette (aucun octet reçu) est coupée au bout de `silentMs` : un vrai client envoie sa
+ * requête aussitôt connecté. Quand il faut une place, la victime est choisie dans la provenance du
+ * demandeur si elle est pleine, sinon dans la provenance qui en a le plus (strictement plus que lui) :
+ * d'abord la plus ancienne connexion MUETTE de plus de `quietMs`, sinon la plus ancienne qui a parlé
+ * depuis plus de `keepMs` (une requête en cours, plus courte que cela, n'est jamais coupée). Pour garder
+ * toutes les places, une inondation de connexions muettes doit donc les renouveler plus vite que toutes
+ * les `quietMs` (et chaque adresse n'en a que `perAddress`) : un nouvel appareil passe. Plusieurs appareils
+ * derrière une même adresse (box, NAT) ont `perAddress` places à eux tous.
  * Renvoie l'ensemble des connexions ouvertes, avec grant(sock) et stats().
  */
-function guardConnections(server, { perAddress = 16, preTotal = 64, total = 256, keepMs = 3000 } = {}) {
+function guardConnections(server, { perAddress = 16, preTotal = 256, total = 1024, quietMs = 250, keepMs = 3000, silentMs = 2000 } = {}) {
   const sockets = new Set();
-  const info = new Map(); // connexion → { a, at, granted }
+  const info = new Map(); // connexion → { a, at, granted, timer }
   const pre = new Map(); // provenance → connexions d'avant l'accès
   let preCount = 0;
   const unPre = (sock, i) => {
@@ -129,18 +129,23 @@ function guardConnections(server, { perAddress = 16, preTotal = 64, total = 256,
   const drop = (sock) => {
     const i = info.get(sock);
     if (!i) return;
+    clearTimeout(i.timer);
     info.delete(sock);
     sockets.delete(sock);
     if (!i.granted) unPre(sock, i);
   };
-  /** Connexion d'avant l'accès la plus ancienne de la provenance, si elle peut céder sa place. */
-  const oldestOf = (a, now) => {
-    let best = null;
+  const heard = (s) => (s.bytesRead ?? 1) > 0;
+  /** Connexion d'avant l'accès de la provenance qui peut céder sa place (muette d'abord), ou null. */
+  const victimOf = (a, now) => {
+    let quiet = null;
+    let spoke = null;
     for (const s of pre.get(a) || []) {
       const at = info.get(s).at;
-      if (now - at >= keepMs && (!best || at < info.get(best).at)) best = s;
+      if (!heard(s)) {
+        if (now - at >= quietMs && (!quiet || at < info.get(quiet).at)) quiet = s;
+      } else if (now - at >= keepMs && (!spoke || at < info.get(spoke).at)) spoke = s;
     }
-    return best;
+    return quiet || spoke;
   };
   server.on('connection', (sock) => {
     // Flux iroh (Internet, pair à pair) : compté par pair distant, il n'a pas d'adresse IP.
@@ -148,19 +153,24 @@ function guardConnections(server, { perAddress = 16, preTotal = 64, total = 256,
     const now = Date.now();
     const mine = pre.get(a)?.size || 0;
     let victim = null;
-    if (mine >= perAddress) victim = oldestOf(a, now);
-    else if (preCount >= preTotal) {
+    if (mine >= perAddress) victim = victimOf(a, now);
+    else if (preCount >= preTotal || sockets.size >= total) {
       const hogs = [...pre].filter(([, set]) => set.size > mine).sort((p, q) => q[1].size - p[1].size);
-      for (const [h] of hogs) if ((victim = oldestOf(h, now))) break;
+      for (const [h] of hogs) if ((victim = victimOf(h, now))) break;
     }
-    if ((mine >= perAddress || preCount >= preTotal) && !victim) return void sock.destroy();
-    if (!victim && sockets.size >= total) return void sock.destroy();
+    if ((mine >= perAddress || preCount >= preTotal || sockets.size >= total) && !victim) return void sock.destroy();
     if (victim) {
       drop(victim);
       victim.destroy();
     }
+    const i = { a, at: now, granted: false, timer: null };
+    // Délai du premier octet : une connexion qui ne dit rien ne garde pas sa place.
+    i.timer = setTimeout(() => {
+      if (!i.granted && !heard(sock)) sock.destroy();
+    }, silentMs);
+    i.timer.unref?.();
     sockets.add(sock);
-    info.set(sock, { a, at: now, granted: false });
+    info.set(sock, i);
     if (!pre.has(a)) pre.set(a, new Set());
     pre.get(a).add(sock);
     preCount++;
@@ -171,7 +181,9 @@ function guardConnections(server, { perAddress = 16, preTotal = 64, total = 256,
     const i = info.get(sock);
     if (!i || i.granted) return;
     i.granted = true;
+    clearTimeout(i.timer);
     unPre(sock, i);
+    sock.mgGrant?.(); // flux iroh : le pair est authentifié (collab-iroh.cjs ne le coupe plus)
   };
   sockets.stats = () => ({ total: sockets.size, pre: preCount, sources: pre.size });
   return sockets;

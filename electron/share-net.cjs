@@ -46,12 +46,13 @@
 //     l'indice est fixe et ne livre que 4 bits en tout sur le code (il en reste ≈ 55,4 à chercher, à un
 //     scrypt par essai). Tout autre « n » est refusé (400), sans indice.
 //     Ouverture sans état : « hs » est un jeton authentifié (HMAC sous une clé de session) d'où se
-//     recalculent défi et clé éphémère ; aucune table à remplir, une inondation ne gêne personne.
+//     recalculent défi et clé éphémère ; aucune table à remplir : une inondation de /open ne prive
+//     personne de défi (elle coûte un HMAC et une clé X25519 par requête).
 //     Les requêtes dont l'en-tête Host n'est pas une adresse IP sont refusées (DNS rebinding).
 //  4. Preuve. POST /prove { hs, eph, proof, dev } : clé X25519 éphémère du destinataire,
 //     proof = HMAC(clé de preuve, transcription : id, sel, défi, deux clés publiques), nom d'appareil
 //     chiffré. Comparaison à temps constant ; débit des preuves fausses borné par provenance et au
-//     total (rateGate : 5 par seconde en tout au plus), la session reste ouverte. Preuve juste : la
+//     total (rateGate : 100 par seconde en tout au plus), la session reste ouverte. Preuve juste : la
 //     session passe en « demande en attente » (une seule à la fois), l'émetteur voit l'appareil et
 //     l'adresse ; la réponse contient les métadonnées (titre, compteurs, taille) CHIFFRÉES.
 //  5. Accord. Le paquet ne part qu'après accept() de l'émetteur ; un refus ou 2 minutes sans réponse
@@ -132,11 +133,14 @@ const groupCode = (c) => (String(c).match(/.{1,4}/g) || []).join('-');
  * 'old' (6 chiffres : ancien format, jamais accepté), 'chars' (0, 1, O, I ou L), 'format' (autre).
  */
 function parseCode(input) {
-  const text = String(input ?? '');
-  const raw = text.toUpperCase().replace(/[\s\-_.·–—]/g, '');
+  // Invisibles d'un copier-coller retirés, séparateurs ignorés ; tout autre caractère hors ASCII refusé
+  // AVANT la mise en majuscules (« ſ » → « S », « ﬀ » → « FF ») : comme le champ (src/lib/shareCode.ts).
+  const text = String(input ?? '').replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, '');
+  const bare = text.replace(/[\s\-_.·–—]/g, '');
+  const raw = bare.toUpperCase();
   if (/^\d{6}$/.test(raw)) return { error: 'old' };
-  // Pleine chasse : refusé comme le champ de saisie (src/lib/shareCode.ts), même si toUpperCase le laisse.
-  if (/[\uFF01-\uFF5E\u3000]/.test(text)) return { error: 'format' };
+  // Pleine chasse (espace idéographique compris) : refusé comme le champ de saisie.
+  if (/[\uFF01-\uFF5E\u3000]/.test(text) || /[^0-9A-Za-z]/.test(bare)) return { error: 'format' };
   if (raw.length === CODE_LEN && /^[0-9A-Z]+$/.test(raw) && /[01OIL]/.test(raw)) return { error: 'chars' };
   if (raw.length !== CODE_LEN || ![...raw].every((ch) => CODE_ALPHABET.includes(ch))) return { error: 'format' };
   return { code: raw };
@@ -225,12 +229,20 @@ const canonicalN = (id) => crypto.createHash('sha256').update('mg-share v2 n').u
 // au hasard pour la session (jamais transmise) et liée à l'identifiant de session. Le défi et la clé X25519
 // éphémère de l'émetteur se recalculent du nonce (HMAC sous la même clé) au moment de la preuve. Il n'y a
 // donc aucune table à remplir : une inondation de /open ne coûte qu'un HMAC et une clé X25519 par requête
-// et ne gêne aucun autre destinataire. Expiration : HS_TTL_MS. Rejeu : un jeton ne sert qu'à UNE preuve
+// et ne prive aucun autre destinataire de défi. Expiration : HS_TTL_MS, à l'horloge monotone du processus
+// (un changement d'heure du système ne prolonge ni n'abrège un jeton ; la clé ne vit qu'en mémoire, un
+// jeton ne survit donc jamais au processus). Rejeu : un jeton ne sert qu'à UNE preuve
 // vérifiée (nonces consommés gardés jusqu'à leur expiration ; une preuve n'est vérifiée qu'après le
 // contrôle de débit (rateGate), donc au plus PROOF_RATE.global.cap + PROOF_RATE.global.perSec × 60 nonces
 // faux, plus les preuves justes, qui demandent le code). reset() change la clé : tous les jetons
 // tombent (nouveau code, fin de session).
+// Compromis accepté : la clé éphémère de l'émetteur se déduit de la clé de session et du nonce, sans
+// table. Qui lirait la mémoire du processus pendant la session pourrait donc recalculer les clés
+// éphémères des échanges de cette session (pas de confidentialité persistante À L'INTÉRIEUR d'une
+// session) ; la clé change à chaque nouveau code et disparaît avec la session.
 const HS_TTL_MS = 60000;
+/** Horloge monotone (ms) des jetons de défi. */
+const hsNow = () => Math.floor(performance.now());
 const X25519_PKCS8 = Buffer.from('302e020100300506032b656e04220420', 'hex');
 function handshakeTokens() {
   let key = crypto.randomBytes(32);
@@ -243,25 +255,25 @@ function handshakeTokens() {
   const tagOf = (id, nonce, at) => hmac(key, 'mg-share v2 hs', id, nonce, at).subarray(0, 16);
   return {
     /** Nouveau défi : { hs, challenge, eph }. */
-    issue(id, now = Date.now()) {
+    issue(id, now = hsNow()) {
       const nonce = crypto.randomBytes(16);
       const at = u64(now);
       return { hs: b64(Buffer.concat([nonce, at, tagOf(id, nonce, at)])), ...derive(id, nonce) };
     },
     /** Jeton authentique, en cours de validité et pas encore consommé : { nonce, challenge, eph } ; sinon null. */
-    check(id, hs, now = Date.now()) {
+    check(id, hs, now = hsNow()) {
       const raw = unb64(hs, 40);
       if (!raw) return null;
       const nonce = raw.subarray(0, 16);
       const at = raw.subarray(16, 24);
       if (!crypto.timingSafeEqual(raw.subarray(24), tagOf(id, nonce, at))) return null;
       const t = Number(at.readBigUInt64BE());
-      if (t > now + 5000 || now - t > HS_TTL_MS) return null;
+      if (t > now || now - t > HS_TTL_MS) return null;
       if (used.has(b64(nonce))) return null;
       return { nonce, at: t, ...derive(id, nonce) };
     },
     /** Le jeton a servi à une preuve vérifiée : plus jamais accepté. */
-    consume(h, now = Date.now()) {
+    consume(h, now = hsNow()) {
       for (const [k, t] of used) if (now - t > HS_TTL_MS) used.delete(k);
       used.set(b64(h.nonce), h.at);
     },
@@ -276,11 +288,16 @@ function handshakeTokens() {
 // Preuves fausses : plus de fermeture après N essais (elle ne servait plus qu'à fermer l'envoi ou le code
 // à n'importe qui sur le réseau, sans le code). À la place, un débit borné AVANT toute vérification :
 // par provenance (adresse IP, ou identifiant iroh) et au total, en seaux à jetons ; seule une preuve
-// fausse consomme un jeton. Borne (valeurs par défaut) : 5 preuves vérifiées par seconde en tout au plus
-// (rafale de 50) ⇒ ≤ 432 050 essais par jour et par envoi ou session ; chacun teste UN code parmi les
-// 31^12 / 16 ≈ 2^55,45 compatibles avec l'indice ⇒ probabilité de réussite ≤ 2^-36,7 ≈ 10^-11 par jour
-// (≤ 4·10^-9 par an), et les codes sont remplacés bien avant (2 min pour un envoi, 10 min en séance).
-const PROOF_RATE = { perSource: { cap: 3, perSec: 0.1 }, global: { cap: 50, perSec: 5 } };
+// fausse consomme un jeton. Borne (valeurs par défaut) : 100 preuves vérifiées par seconde en tout au
+// plus (rafale de 200) ⇒ ≤ 8 640 200 essais par jour et par envoi ou session ; chacun teste UN code parmi
+// les 31^12 / 16 ≈ 2^55,45 compatibles avec l'indice ⇒ probabilité de réussite ≤ 2^-32,4 ≈ 2·10^-10 par
+// jour (≤ 7·10^-8 par an), et chaque code est remplacé bien avant (2 min pour un envoi : ≤ 12 200 essais,
+// 2^-41,9 ; 10 min en séance : ≤ 60 200 essais, 2^-39,6).
+// Risque résiduel : le seau global est vérifié AVANT la preuve, pour tout le monde. Qui le vide bloque
+// aussi les codes justes (« busy », le destinataire réessaie) tant qu'il continue : il faut pour cela
+// 100 preuves fausses par seconde, soit environ 1 000 adresses du réseau local (0,1 par seconde chacune
+// après la rafale de 3), ou des pairs Internet qui connaissent déjà le code. Le code ne se ferme jamais.
+const PROOF_RATE = { perSource: { cap: 3, perSec: 0.1 }, global: { cap: 200, perSec: 100 } };
 /**
  * Seaux à jetons des preuves fausses. wait(src) : 0 si une preuve peut être vérifiée maintenant, sinon
  * { retryIn (s), scope: 'source' | 'all' } ; charge(src) après une preuve fausse.
@@ -1402,5 +1419,5 @@ module.exports = {
   PROTO,
   // Code de 12 caractères, commun aux deux usages.
   code: { CODE_ALPHABET, CODE_LEN, CODE_BITS, CODE_MSG, newCode, groupCode, parseCode },
-  handshake: { b64, unb64, hkdf, hmac, u32, u64, transcript, codeKeys, hintOf, canonicalN, handshakeTokens, HS_TTL_MS, rateGate, proofRate, PROOF_RATE, PROVE_RETRIES, x25519, x25519Shared, sessionKeys, seal, unseal, cleanDevice, hostName, json, readJson },
+  handshake: { b64, unb64, hkdf, hmac, u32, u64, transcript, codeKeys, hintOf, canonicalN, handshakeTokens, HS_TTL_MS, hsNow, rateGate, proofRate, PROOF_RATE, PROVE_RETRIES, x25519, x25519Shared, sessionKeys, seal, unseal, cleanDevice, hostName, json, readJson },
 };

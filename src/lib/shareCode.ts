@@ -32,16 +32,21 @@ export const OTHER_CHARS_MESSAGE = 'Le code ne contient que des chiffres et des 
 export const tooLongMessage = (n: number): string => `Le code compte 12 caractères : la saisie en contient ${n}. Retirez tout ce qui n’en fait pas partie.`;
 /** Séparateurs ignorés (espaces, tirets, points) : les mêmes que parseCode (electron/share-net.cjs). */
 const SEPARATORS = /[\s\-_.·–—]/g;
+/** Caractères invisibles d'un copier-coller (espace sans chasse, trait d'union conditionnel, liants) :
+ *  retirés sans rien dire, l'utilisateur ne pourrait pas les voir pour les effacer. Mêmes que parseCode. */
+const INVISIBLE = /[\u00AD\u200B-\u200D\u2060\uFEFF]/g;
 
 /**
  * Saisie (frappe ou collage) → état du champ. Sans tenir compte de la casse ; espaces, tirets et points
  * ignorés ; un code collé tel qu'affiché (« ABCD-EFGH-JKMN ») ou d'un bloc passe pareil.
  */
 export function readCodeInput(raw: string): CodeInput {
-  const text = String(raw ?? '');
-  // Rien n'est retiré en silence (hors séparateurs) ni tronqué : ce qui n'est pas un code est signalé, et
-  // l'on ne cherche jamais un autre code que celui qui a été saisi.
-  const chars = text.toUpperCase().replace(SEPARATORS, '');
+  const text = String(raw ?? '').replace(INVISIBLE, '');
+  // Rien n'est retiré en silence (hors séparateurs et invisibles) ni tronqué : ce qui n'est pas un code est
+  // signalé, et l'on ne cherche jamais un autre code que celui qui a été saisi. Lettres hors ASCII
+  // signalées AVANT la mise en majuscules (« ſ » deviendrait « S », « ﬀ » « FF »).
+  const bare = text.replace(SEPARATORS, '');
+  const chars = bare.toUpperCase();
   const complete = chars.length === CODE_LEN && [...chars].every((ch) => CODE_ALPHABET.includes(ch));
   // Ancien code à 6 chiffres : collé tel qu'il s'affichait (« 735-700 »), ou des chiffres avec un 0 ou un 1
   // (impossibles dans un nouveau code). Dit clairement, jamais envoyé. Six chiffres tapés d'affilée sans
@@ -51,7 +56,7 @@ export function readCodeInput(raw: string): CodeInput {
     ? OLD_CODE_MESSAGE
     : /[\uFF01-\uFF5E\u3000]/.test(text)
       ? WIDE_CHARS_MESSAGE
-      : /[^0-9A-Z]/.test(chars)
+      : /[^0-9A-Za-z]/.test(bare)
         ? OTHER_CHARS_MESSAGE
         : chars.length > CODE_LEN
           ? tooLongMessage(chars.length)

@@ -24,7 +24,7 @@
 //     hint } ; POST /prove { hs, eph, proof, dev } :
 //     preuve HMAC sur la transcription (préfixée « collab » : séparation des usages), prénom, couleur et
 //     nom d'appareil CHIFFRÉS. Défi sans état (aucune table : share-net.cjs, handshakeTokens). Preuves
-//     fausses : débit borné avant toute vérification (une par provenance toutes les 10 s, 5 par seconde
+//     fausses : débit borné avant toute vérification (une par provenance toutes les 10 s, 100 par seconde
 //     en tout : share-net.cjs, rateGate) ; le code n'est plus fermé (n'importe qui pouvait le fermer).
 //     Preuve juste → demande en attente : l'hôte ACCEPTE ou refuse.
 //     Le code est une invitation courte : il vaut 10 minutes, puis il est remplacé automatiquement (et
@@ -148,7 +148,7 @@ function typeOf(bytes) {
 /** Nombre de places choisi par l'hôte (2 à 6, hôte compris). */
 const clampPeople = (n) => Math.min(MAX_PEOPLE, Math.max(MIN_PEOPLE, Math.round(Number(n)) || MAX_PEOPLE));
 const RETRY_WAIT_MS = 10 * 1000; // après un code faux ou introuvable : 10 s avant d'en essayer un autre
-// Débit des preuves fausses (share-net.cjs, rateGate) : une par provenance toutes les 10 s, 5 par seconde
+// Débit des preuves fausses (share-net.cjs, rateGate) : une par provenance toutes les 10 s, 100 par seconde
 // en tout au plus ; le code n'est jamais fermé pour cela (n'importe qui sur le réseau pourrait le fermer).
 const COLLAB_RATE = { perSource: { cap: 1, perSec: 1000 / RETRY_WAIT_MS }, global: share.handshake.PROOF_RATE.global };
 const REQUEST_TTL_MS = 2 * 60 * 1000;
@@ -463,7 +463,7 @@ function createCollabHost(o) {
     if (!n.equals(H.canonicalN(cur.id))) return H.json(res, 400, { error: 'request' });
     const hint = H.hintOf(cur.keys, cur.id, n);
     if (cur.codeState !== 'open') return H.json(res, 200, { state: cur.codeState, hint });
-    // Défi sans état (H.handshakeTokens) : rien n'est gardé, une inondation de /open ne gêne personne.
+    // Défi sans état (H.handshakeTokens) : rien n'est gardé, une inondation de /open ne prive personne de défi.
     const { hs, challenge, eph } = cur.hs.issue(cur.id);
     return H.json(res, 200, { state: 'open', hs, challenge: H.b64(challenge), eph: H.b64(eph.pub), hint });
   }
@@ -477,7 +477,9 @@ function createCollabHost(o) {
     const proof = H.unb64(q && q.proof, 32);
     if (!h || !ephR || !proof) return H.json(res, 400, { error: 'handshake' });
     // Débit des preuves fausses, AVANT la vérification : après un code faux, la même provenance attend
-    // 10 s ; au total, 5 preuves fausses par seconde au plus (H.rateGate). Le code n'est plus jamais fermé.
+    // 10 s ; au total, 100 preuves fausses par seconde au plus (H.rateGate). Le code n'est plus jamais
+    // fermé. Risque résiduel (share-net.cjs, PROOF_RATE) : environ 1 000 adresses qui vident le seau global
+    // retardent aussi les codes justes tant qu'elles continuent.
     const w = cur.gate.wait(from);
     if (w) return H.json(res, 429, { error: 'wait', retryIn: w.retryIn, scope: w.scope });
     cur.hs.consume(h);

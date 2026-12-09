@@ -58,8 +58,11 @@ const MAX_PEERS = 32;
 // sans flux au bout de PEER_STREAM_MS, ou sans preuve au bout de PEER_AUTH_MS, la connexion est fermée.
 // Point d'accès plein : le plus ancien pair non authentifié de plus de PEER_GRACE_MS cède sa place au
 // nouveau venu. Des connexions inactives (identités jetables) ne bloquent donc plus les invités ; il
-// faudrait en rouvrir MAX_PEERS toutes les PEER_GRACE_MS, chacune avec une poignée de main QUIC.
-const PEER_STREAM_MS = 3000;
+// faudrait en rouvrir MAX_PEERS toutes les PEER_GRACE_MS, chacune avec une poignée de main QUIC. Les
+// poignées de main en cours comptent dans MAX_PEERS (des arrivées simultanées ne le dépassent pas).
+// Risque résiduel (accepté) : qui connaît le code peut s'authentifier et garder des places ; l'hôte voit
+// ses demandes et change de code. PEER_STREAM_MS laisse le temps d'un relais lent (premier flux).
+const PEER_STREAM_MS = 5000;
 const PEER_AUTH_MS = 20000;
 const PEER_GRACE_MS = 2000;
 
@@ -257,23 +260,29 @@ function createInternet(o = {}) {
             inc.ignore().catch(() => {});
             continue;
           }
-          // Trop de monde : le plus ancien pair non authentifié (passé PEER_GRACE_MS) cède sa place.
-          if (slot.conns.size >= MAX_PEERS) {
+          // Trop de monde (pairs encore ouverts et poignées de main en cours) : le plus ancien pair non
+          // authentifié (passé PEER_GRACE_MS) cède sa place.
+          let busy = slot.pending;
+          for (const p of slot.conns.values()) if (!p.gone) busy++;
+          if (busy >= (o.maxPeers ?? MAX_PEERS)) {
             const t = now();
             let victim = null;
-            for (const p of slot.conns.values()) if (!p.authed && t - p.at >= PEER_GRACE_MS && (!victim || p.at < victim.at)) victim = p;
+            for (const p of slot.conns.values()) if (!p.gone && !p.authed && t - p.at >= (o.peerGraceMs ?? PEER_GRACE_MS) && (!victim || p.at < victim.at)) victim = p;
             if (!victim) {
               inc.refuse().catch(() => {});
               continue;
             }
             victim.close('place cédée');
           }
+          slot.pending++;
           (async () => {
             let conn;
             try {
               conn = await (await inc.accept()).connect();
             } catch {
               return;
+            } finally {
+              slot.pending--;
             }
             const remote = conn.remoteId().toString();
             const peer = {
@@ -281,7 +290,9 @@ function createInternet(o = {}) {
               authed: false,
               streams: 0,
               timers: [],
+              gone: false,
               close: (why) => {
+                peer.gone = true;
                 diag(who, 'internet : pair coupé', why, remote.slice(0, 10));
                 try {
                   conn.close(0n, []);
@@ -333,7 +344,7 @@ function createInternet(o = {}) {
 
     async function open(epoch) {
       if (closed || eps.has(epoch)) return;
-      const slot = { ep: null, conns: new Map(), open: true }; // conns : connexion → pair
+      const slot = { ep: null, conns: new Map(), pending: 0, open: true }; // conns : connexion → pair
       eps.set(epoch, slot);
       try {
         const secret = await secretFor(code, o.scrypt, kind, epoch);
@@ -552,4 +563,4 @@ function createInternet(o = {}) {
   };
 }
 
-module.exports = { createInternet, secretFor, IrohSocket, ALPN, EPOCH_MS, epochOf, alpnOf, saltOf };
+module.exports = { createInternet, secretFor, IrohSocket, ALPN, EPOCH_MS, epochOf, alpnOf, saltOf, MAX_PEERS, PEER_STREAM_MS, PEER_AUTH_MS, PEER_GRACE_MS };

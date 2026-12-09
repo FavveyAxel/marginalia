@@ -4,7 +4,7 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Bookmark as BookmarkIcon, Check, ChevronLeft, Copy, ExternalLink, FileText, Highlighter, ListTree, Maximize2, RefreshCw, RotateCcw, Search, Trash2 } from 'lucide-react';
-import { useStore } from '../../lib/store';
+import { useStore, flushPositionSave } from '../../lib/store';
 import type { Book, Bookmark, CategoryId, Highlight } from '../../lib/types';
 import { CATEGORIES, CATEGORY_BY_ID } from '../../lib/categories';
 import { formatCitation } from '../../lib/citation';
@@ -589,6 +589,7 @@ export function VideoBookView({ bookId }: { bookId: string }) {
   useEffect(
     () => () => {
       if (last.current.t > 0) saveVideoPosition(bookId, last.current.t, last.current.d);
+      flushPositionSave();
     },
     [bookId],
   );

@@ -1492,7 +1492,8 @@ function logExport(message: string) {
 
 // ── Persistance (écriture différée) ──────────────────────────
 // Seuls les changements de données relancent l'attente (pas les toasts ni la navigation),
-// et l'écriture n'attend jamais plus de 2 s : une suite de changements ne peut plus la repousser indéfiniment.
+// et l'écriture n'attend jamais plus de 2 s : une suite de changements ne peut plus la repousser indéfiniment
+// (sauf la position de lecture seule, écrite moins souvent : voir SAVE_POSITION_MS).
 const PERSISTED: (keyof Database)[] = ['books', 'highlights', 'concepts', 'maps', 'arguments', 'studies', 'plans', 'drafts', 'cards', 'workspaces', 'groups', 'wsItems', 'bookmarks', 'settings', 'trash', 'activity', 'mapVersions'];
 // Une écriture échouée est retentée (5 s) ; l'utilisateur est prévenu au plus une fois par minute.
 // La fermeture de la fenêtre, l'export et la restauration d'une sauvegarde demandent d'abord une
@@ -1799,17 +1800,75 @@ export async function spaceUnsealed(wsId: string): Promise<boolean> {
 }
 export { saveNow as saveDbNow };
 
-function scheduleSave() {
+// Position de lecture seule (défilement, lecture d'une vidéo) : chaque écriture réécrit toute la base
+// (plusieurs Mo avec des couvertures), on l'espace donc à SAVE_POSITION_MS au plus, comptés depuis le
+// premier changement (jamais repoussé). Tout autre changement remet l'attente normale (≤ 2 s) et emporte
+// la position avec lui ; la position en attente est aussi écrite tout de suite quand on quitte le livre,
+// change de vue, cache la fenêtre ou la quitte des yeux (flushPositionSave), et par flushPendingSave
+// (fermeture, verrouillage, sauvegarde, export, restauration). Un plantage perd au plus cette position.
+const SAVE_POSITION_MS = 20_000;
+const POSITION_KEYS = new Set(['position', 'progress', 'lastOpenedAt']);
+/** L'écriture en attente ne porte que sur des positions de lecture (attente longue). */
+let savePositionOnly = false;
+function onlyPositionKeys(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (a[k] === b[k] || POSITION_KEYS.has(k)) continue;
+    const va = a[k];
+    const vb = b[k];
+    // Vidéo : seule sa position (secondes) compte comme position de lecture.
+    if (k !== 'video' || !va || !vb || typeof va !== 'object' || typeof vb !== 'object') return false;
+    const ra = va as Record<string, unknown>;
+    const rb = vb as Record<string, unknown>;
+    for (const j of new Set([...Object.keys(ra), ...Object.keys(rb)])) if (j !== 'position' && ra[j] !== rb[j]) return false;
+  }
+  return true;
+}
+/** Seules des positions de lecture ont changé entre `prev` et `s` (mêmes livres, rien d'autre). */
+function positionOnlyChange(s: State, prev: State): boolean {
+  if (PERSISTED.some((k) => k !== 'books' && s[k] !== prev[k])) return false;
+  if (s.books.length !== prev.books.length) return false;
+  for (let i = 0; i < s.books.length; i++) {
+    const a = s.books[i];
+    const b = prev.books[i];
+    if (a === b) continue;
+    if (a.id !== b.id || !onlyPositionKeys(a as unknown as Record<string, unknown>, b as unknown as Record<string, unknown>)) return false;
+  }
+  return true;
+}
+function runSave() {
+  saveTimer = null;
+  savePositionOnly = false;
+  void saveIfChanged().then((ok) => {
+    if (!ok && !persistBlocked) setTimeout(() => !saveTimer && scheduleSave(), SAVE_RETRY_MS);
+  });
+}
+function scheduleSave(positionOnly = false) {
   const now = performance.now();
+  if (positionOnly) {
+    // Une écriture est déjà prévue : elle emportera la position (l'attente normale reste prompte, la
+    // longue n'est pas repoussée).
+    if (saveTimer) return;
+    savePositionOnly = true;
+    savePendingSince = now;
+    saveTimer = setTimeout(runSave, SAVE_POSITION_MS);
+    return;
+  }
   if (saveTimer) clearTimeout(saveTimer);
-  else savePendingSince = now;
+  if (!saveTimer || savePositionOnly) savePendingSince = now;
+  savePositionOnly = false;
   const wait = Math.max(0, Math.min(SAVE_DEBOUNCE_MS, savePendingSince + SAVE_MAX_WAIT_MS - now));
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    void saveIfChanged().then((ok) => {
-      if (!ok && !persistBlocked) setTimeout(() => !saveTimer && scheduleSave(), SAVE_RETRY_MS);
-    });
-  }, wait);
+  saveTimer = setTimeout(runSave, wait);
+}
+/** Écrit tout de suite une position de lecture en attente (livre quitté, vue changée, fenêtre cachée). */
+export function flushPositionSave(): void {
+  if (!saveTimer || !savePositionOnly) return;
+  clearTimeout(saveTimer);
+  runSave();
+}
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  window.addEventListener('blur', flushPositionSave);
+  window.addEventListener('pagehide', flushPositionSave);
+  document.addEventListener('visibilitychange', () => document.hidden && flushPositionSave());
 }
 
 /** Écrit immédiatement tout ce qui attend (modules inscrits, puis la base). */
@@ -1824,14 +1883,15 @@ export async function flushPendingSave(): Promise<void> {
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
+    savePositionOnly = false;
   }
   if (useStore.getState().ready) await saveIfChanged();
 }
 
 useStore.subscribe((s, prev) => {
   if (!s.ready) return;
-  if (prev.ready && PERSISTED.every((k) => s[k] === prev[k])) return;
-  scheduleSave();
+  if (!prev.ready || PERSISTED.some((k) => s[k] !== prev[k])) scheduleSave(prev.ready && positionOnlyChange(s, prev));
+  if (s.route !== prev.route) flushPositionSave();
 });
 
 // ── Sélecteurs utilitaires ───────────────────────────────────

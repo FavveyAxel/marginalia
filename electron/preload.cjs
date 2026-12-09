@@ -226,6 +226,8 @@ const spaceOp = (op, args) => ipcRenderer.invoke('marginalia:spaces', op, args |
 // Les secrets ne vont pas au processus principal : déposés dans le processus des secrets (voir plus haut).
 api.spaces = {
   status: () => spaceOp('status'),
+  /** Livres et écrits cités mais absents : espace chiffré verrouillé auquel la base les attribue (indice d'affichage). */
+  heldBy: (ids) => spaceOp('heldBy', { ids: Array.isArray(ids) ? ids.map(String) : [] }),
   setup: async (password) => withRecovery(await spaceOp('setup', { password: await deposit(String(password)) })),
   unlock: async (wsId, secret) => withCapsule(await spaceOp('unlock', { wsId, secret: await deposit(String(secret)) })),
   unlockTouchId: async (wsId) => withCapsule(await spaceOp('unlock', { wsId, touchId: true })),

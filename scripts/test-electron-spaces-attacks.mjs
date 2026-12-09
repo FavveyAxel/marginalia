@@ -84,11 +84,13 @@ const seedTwo = (h) =>
       if (!s().wsItems.some((i) => i.workspaceId === ws && i.refId === d.id)) s().addToWorkspace(ws, null, 'draft', d.id);
       return d.id;
     };
-    const shared = await imp(lo, 'Shared.md', '# TITRE-SHARED-ZZ1\n\nCONTENU-SHARED-ZZ1\n');
+    // Marqueurs « ZZ@n » : « @ » n'est pas dans l'alphabet base64 (un marqueur de 3 caractères pris dans cet
+    // alphabet se retrouve, une fois sur dix environ, dans une capsule chiffrée de db.json : faux positif).
+    const shared = await imp(lo, 'Shared.md', '# TITRE-SHARED-ZZ@1\n\nCONTENU-SHARED-ZZ@1\n');
     s().addToWorkspace(hi, null, 'draft', shared);
-    const move = await imp(hi, 'Move.md', '# TITRE-MOVE-ZZ2\n\nCONTENU-MOVE-ZZ2\n');
-    const del = await imp(lo, 'Del.md', '# TITRE-DEL-ZZ3\n\nCONTENU-DEL-ZZ3\n');
-    const only = await imp(hi, 'Only.md', '# TITRE-ONLY-ZZ4\n\nCONTENU-ONLY-ZZ4\n');
+    const move = await imp(hi, 'Move.md', '# TITRE-MOVE-ZZ@2\n\nCONTENU-MOVE-ZZ@2\n');
+    const del = await imp(lo, 'Del.md', '# TITRE-DEL-ZZ@3\n\nCONTENU-DEL-ZZ@3\n');
+    const only = await imp(hi, 'Only.md', '# TITRE-ONLY-ZZ@4\n\nCONTENU-ONLY-ZZ@4\n');
     const common = await imp(plain, 'Commun.md', '# Dissertation commune\n\nTexte du cours.\n');
     const fn = (id) => s().drafts.find((d) => d.id === id).fileName;
     return { lo, hi, plain, shared, move, del, only, common, fShared: fn(shared), fMove: fn(move), fDel: fn(del), fOnly: fn(only), fCommon: fn(common) };
@@ -104,26 +106,26 @@ try {
   await h.flush();
   await h.encryptFirst(seed.lo);
   await h.encryptNext(seed.hi);
-  ok(['ZZ1', 'ZZ2', 'ZZ3', 'ZZ4'].every((m) => h.diskHas(m).length === 0), 'deux espaces chiffrés : rien en clair sur le disque');
+  ok(['ZZ@1', 'ZZ@2', 'ZZ@3', 'ZZ@4'].every((m) => h.diskHas(m).length === 0), 'deux espaces chiffrés : rien en clair sur le disque');
   // Suppression d'un écrit de l'espace : ni corbeille ni journal dans la base commune.
   await h.st((id) => window.__store.getState().trashDelete('draft', id), seed.del);
   await h.flush();
   let db = h.db();
-  ok(h.diskHas('ZZ3').length === 0 && !JSON.stringify(db.trash).includes('ZZ3') && !JSON.stringify(db.activity).includes('ZZ3'), 'écrit supprimé dans l’espace : ni sa corbeille ni son journal ne partent en clair', h.diskHas('ZZ3'));
+  ok(h.diskHas('ZZ@3').length === 0 && !JSON.stringify(db.trash).includes('ZZ@3') && !JSON.stringify(db.activity).includes('ZZ@3'), 'écrit supprimé dans l’espace : ni sa corbeille ni son journal ne partent en clair', h.diskHas('ZZ@3'));
   // Déplacement de hi vers lo.
   await h.st(({ lo, hi, move }) => { const s = window.__store.getState(); const it = s.wsItems.find((i) => i.workspaceId === hi && i.refId === move); s.addToWorkspace(lo, null, 'draft', move); window.__store.getState().removeFromWorkspace(it.id); }, seed);
   await h.flush();
   db = h.db();
-  ok(db.spaceOwners[seed.move] === seed.lo && sealed(h.head(seed.move, seed.fMove)) && h.diskHas('ZZ2').length === 0, 'écrit déplacé d’un espace chiffré à l’autre : rescellé pour le nouvel espace, jamais en clair', [db.spaceOwners[seed.move] === seed.lo, h.head(seed.move, seed.fMove), h.diskHas('ZZ2')]);
+  ok(db.spaceOwners[seed.move] === seed.lo && sealed(h.head(seed.move, seed.fMove)) && h.diskHas('ZZ@2').length === 0, 'écrit déplacé d’un espace chiffré à l’autre : rescellé pour le nouvel espace, jamais en clair', [db.spaceOwners[seed.move] === seed.lo, h.head(seed.move, seed.fMove), h.diskHas('ZZ@2')]);
   ok((await h.st(({ id, f }) => window.marginalia.readFile(id, f).then((b) => b.byteLength, (e) => String(e.message)), { id: seed.move, f: seed.fMove })) > 100, 'et il se lit toujours');
   // Verrouiller hi (le second) pendant que lo reste ouvert : l'écrit rangé dans les deux ne disparaît pas.
   await h.lock(seed.hi);
   await h.st((lo) => window.__store.getState().createGroup(lo, null, 'g'), seed.lo);
   await h.flush();
   ok(await has(h, seed.shared), 'verrouiller le second espace : l’écrit rangé dans les deux reste dans le premier');
-  ok(sealed(h.head(seed.shared, seed.fShared)) && h.diskHas('ZZ1').length === 0, 'son fichier reste scellé', [h.head(seed.shared, seed.fShared), h.diskHas('ZZ1')]);
+  ok(sealed(h.head(seed.shared, seed.fShared)) && h.diskHas('ZZ@1').length === 0, 'son fichier reste scellé', [h.head(seed.shared, seed.fShared), h.diskHas('ZZ@1')]);
   await h.lock(seed.lo);
-  ok(['ZZ1', 'ZZ2', 'ZZ3', 'ZZ4'].every((m) => h.diskHas(m).length === 0), 'tout verrouillé : rien en clair', ['ZZ1', 'ZZ2', 'ZZ3', 'ZZ4'].map((m) => h.diskHas(m)));
+  ok(['ZZ@1', 'ZZ@2', 'ZZ@3', 'ZZ@4'].every((m) => h.diskHas(m).length === 0), 'tout verrouillé : rien en clair', ['ZZ@1', 'ZZ@2', 'ZZ@3', 'ZZ@4'].map((m) => h.diskHas(m)));
   await h.quit();
   await h.launch();
   await h.unlock(seed.lo);

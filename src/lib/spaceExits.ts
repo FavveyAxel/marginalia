@@ -5,7 +5,14 @@
 //
 //   1. Ranger CET élément dans un espace ordinaire (non chiffré) : noteShare, appelé par
 //      store.addToWorkspace (menus « Ajouter à un espace », glisser-déposer de documents, sélection
-//      multiple) et par moveItems (déplacement d'un espace à l'autre).
+//      multiple) et par moveItems quand le rangement déplacé vient d'un espace chiffré. Le partage est lié
+//      au rangement que le geste crée, et ne vaut que tant qu'il existe. Déplacer un rangement d'un espace
+//      ordinaire à un autre est neutre : il garde son identifiant (et donc son partage, s'il en a un), il
+//      n'en crée pas. Un rangement ordinaire d'un élément tenu que ni un geste ni une capsule (« shareItems »,
+//      la sienne ou celle d'un autre espace qui contient l'élément) n'authentifie n'est pas un partage :
+//      l'élément reste chiffré, le rangement reste dans la base (jamais retiré ni caché ; il montre
+//      l'élément l'espace ouvert, le cadenas l'espace verrouillé), et son retrait ou son déplacement ne
+//      vaut pas geste.
 //   2. Retirer CET élément d'un espace chiffré : noteRemoval, appelé par store.removeFromWorkspace,
 //      store.removeManyFromWorkspace et moveItems.
 //   3. Retirer le chiffrement de l'espace : store.spaceUnsealed (tout le contenu devient commun ; refusé
@@ -36,7 +43,7 @@ import type { Workspace } from './types';
 export const kindKey = (kind: string, id: string): string => `${kind}:${id}`;
 
 let seq = 0;
-const shares = new Map<string, number>(); // « nature:id » → numéro du geste
+const shares = new Map<string, { key: string; n: number }>(); // rangement ordinaire fait par le geste → « nature:id », numéro
 const removals = new Map<string, Map<string, string>>(); // espace → rangement retiré → « nature:id »
 const entries = new Map<string, Set<string>>(); // espace → rangements faits par la personne (session)
 const openedAt = new Map<string, number>();
@@ -51,9 +58,14 @@ export function noteAbsorbed(wsId: string, mapIds: Iterable<string>): void {
 
 const encrypted = (workspaces: Workspace[], wsId: string) => workspaces.some((w) => w.id === wsId && w.encrypted);
 
-/** Geste 1 : `kind:refId` rangé par la personne dans l'espace `wsId` (sortie seulement si `wsId` est ordinaire). */
-export function noteShare(workspaces: Workspace[], wsId: string, kind: string, refId: string): void {
-  if (!encrypted(workspaces, wsId) && workspaces.some((w) => w.id === wsId)) shares.set(kindKey(kind, refId), ++seq);
+/**
+ * Geste 1 : `kind:refId` rangé par la personne dans l'espace ordinaire `wsId`, par le rangement `itemId`
+ * (celui que le geste crée, ou celui que la personne désigne de nouveau). Le partage ne vaut que tant que
+ * CE rangement existe (dans un espace ordinaire, sous cette nature) : un autre rangement du même élément,
+ * que la base commune seule aurait mis là, ne le fait pas valoir.
+ */
+export function noteShare(workspaces: Workspace[], wsId: string, kind: string, refId: string, itemId: string): void {
+  if (!encrypted(workspaces, wsId) && workspaces.some((w) => w.id === wsId)) shares.set(itemId, { key: kindKey(kind, refId), n: ++seq });
 }
 /** Geste 2 : rangement `itemId` (`kind:refId`) retiré par la personne de l'espace chiffré `wsId`. */
 export function noteRemoval(workspaces: Workspace[], wsId: string, itemId: string, kind: string, refId: string): void {
@@ -70,8 +82,8 @@ export function noteEntry(workspaces: Workspace[], wsId: string, itemId: string)
   s.add(itemId);
 }
 export interface SpaceExits {
-  /** Partages (« nature:id ») faits depuis l'ouverture de l'espace. */
-  shares: Set<string>;
+  /** Partages faits depuis l'ouverture de l'espace : rangement ordinaire créé par le geste → « nature:id ». */
+  shares: Map<string, string>;
   /** Retraits : rangement retiré → « nature:id ». */
   removals: Map<string, string>;
   /** Rangements faits par la personne dans l'espace pendant la session. */
@@ -83,10 +95,10 @@ export interface SpaceExits {
 export function exitsFor(wsId: string): SpaceExits {
   const since = openedAt.get(wsId) ?? Infinity;
   return {
-    shares: new Set([...shares].filter(([, n]) => n > since).map(([k]) => k)),
+    shares: new Map([...shares].filter(([, s]) => s.n > since).map(([item, s]) => [item, s.key])),
     removals: new Map(removals.get(wsId) ?? []),
     entries: new Set(entries.get(wsId) ?? []),
-    released: new Set([...(absorbedAt.get(wsId) ?? [])].filter(([k, n]) => (shares.get(kindKey('map', k)) ?? -1) > Math.max(n, since)).map(([k]) => k)),
+    released: new Set([...(absorbedAt.get(wsId) ?? [])].filter(([k, n]) => [...shares.values()].some((s) => s.key === kindKey('map', k) && s.n > Math.max(n, since))).map(([k]) => k)),
   };
 }
 /** Espace `wsId` ouvert à l'instant : seuls les gestes faits désormais valent pour lui. */

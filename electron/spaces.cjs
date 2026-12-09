@@ -154,12 +154,34 @@ function cleanCites(c) {
   const r = list(c.r);
   if (!h || !r) return null;
   const s = list(c.s);
-  return s ? { h, r, s } : { h, r };
+  const p = sharePairs(c.p);
+  return { h, r, ...(s ? { s } : {}), ...(p.length ? { p } : {}) };
+}
+/**
+ * Partages gardés (« p ») : [rangement ordinaire, « nature:id »] que la personne a faits pour un élément
+ * que l'espace garde encore (un autre espace chiffré, verrouillé, le contient aussi). Un autre espace qui
+ * contient l'élément les honore à son ouverture (voir l'interface, SpaceSticky.shareItems), seulement si
+ * CE rangement existe encore sous cette nature. Identifiants seulement, bornés.
+ */
+const SHARE_KEY = /^(draft|book|plan|study|argument|map|highlight|concept|card):(.+)$/;
+function sharePairs(x) {
+  if (!Array.isArray(x)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const e of x) {
+    if (!Array.isArray(e) || e.length !== 2 || !isSpaceId(e[0]) || typeof e[1] !== 'string') continue;
+    const m = SHARE_KEY.exec(e[1]);
+    if (!m || !isSpaceId(m[2]) || seen.has(e[0])) continue;
+    seen.add(e[0]);
+    out.push([e[0], e[1]]);
+    if (out.length >= 5000) break;
+  }
+  return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 }
 /** « c » d'une capsule (objet JSON de l'interface) : voir cleanCites. */
 function capsuleCitesOf(capsule) {
   const c = capsule && typeof capsule === 'object' ? capsule : {};
-  return cleanCites({ h: [...capsuleFileOwners(c)], r: [...capsuleRanged(c)], s: Array.isArray(c.shared) ? c.shared : undefined });
+  return cleanCites({ h: [...capsuleFileOwners(c)], r: [...capsuleRanged(c)], s: Array.isArray(c.shared) ? c.shared : undefined, p: c.shareItems });
 }
 /**
  * `json` : texte ou octets UTF-8 de l'interface (un objet JSON). `opts.gen` : génération (entier ≥ 0),
@@ -315,4 +337,4 @@ function capsuleIds(capsule) {
 }
 
 const isLegacyFile = (buf) => hasMagic(buf, MAGIC);
-module.exports = { cleanReleased, MAGIC, MAGIC2, FILES_V2, isLegacyFile, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleRanged, capsuleCitesOf, cleanCites, capsuleIds };
+module.exports = { cleanReleased, MAGIC, MAGIC2, FILES_V2, isLegacyFile, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleRanged, capsuleCitesOf, cleanCites, sharePairs, capsuleIds };

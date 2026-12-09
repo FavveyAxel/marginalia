@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, BookOpen, ChevronRight, FilePen, Folder, ListTree, Network, ScrollText, Search, Sigma, X, MonitorPlay } from 'lucide-react';
-import { useStore } from '../../lib/store';
+import { LOCKED_RANGE_HINT, useLockedSpaces, useStore } from '../../lib/store';
 import type { WorkspaceItemKind } from '../../lib/types';
 import {
   KIND_LABEL,
@@ -584,6 +584,7 @@ export function MoveDialog({ payload, onClose }: { payload: DragPayload; onClose
   const item = useStore((s) => s.wsItems.find((i) => i.id === payload.id));
   const toast = useStore((s) => s.toast);
   const isItem = payload.type === 'item';
+  const isLocked = useLockedSpaces();
 
   // Documents : tous les espaces, l'espace actuel en premier. Groupes : seulement leur espace.
   const rows = useMemo(() => {
@@ -631,13 +632,15 @@ export function MoveDialog({ payload, onClose }: { payload: DragPayload; onClose
         </header>
         <div className="ws-pick-list ws-move-list">
           {rows.map((r) => {
-            const bad = (r.id !== null && forbidden.has(r.id)) || isCurrent(r);
+            const locked = r.ws !== payload.workspaceId && isLocked(r.ws);
+            const bad = (r.id !== null && forbidden.has(r.id)) || isCurrent(r) || locked;
             return (
               <button
                 key={`${r.ws}:${r.id ?? 'root'}`}
                 className={`ws-move-row ${r.id ? '' : 'ws-move-space'}`}
                 data-testid="ws-move-row"
                 disabled={bad}
+                title={locked ? LOCKED_RANGE_HINT : undefined}
                 style={{ paddingLeft: 10 + r.depth * 12 }}
                 onClick={() => go(r)}
               >

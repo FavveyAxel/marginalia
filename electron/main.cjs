@@ -3724,7 +3724,10 @@ async function openSpaceContent(wsId) {
       gen = mark.n;
       suspect = true;
     } else anchorOk = mark.n === c.gen;
-  } else if (hasNotes || Object.values(await capsuleStates().catch(() => ({}))).some((s) => s && s.gen > 0)) {
+  } else if (!c.legacy && (hasNotes || Object.values(await capsuleStates().catch(() => ({}))).some((s) => s && s.gen > 0))) {
+    // (Capsule sans génération et sans entrée au repère : écrite par la 3.62, qui n'écrit ni l'une ni
+    // l'autre ; état attendu au premier déverrouillage après la mise à jour, même si un autre espace a déjà
+    // reçu sa génération. Elle est rescellée avec une génération ci-dessous, et le repère suit.)
     // Repère absent (jamais écrit, mis de côté par une restauration, ou supprimé) alors que la base a des
     // capsules à génération : rien ne dit que cette capsule est la dernière ; on ne s'en sert pas pour
     // rendre quoi que ce soit lisible (même règle dans le processus des secrets, voir suspectOf).
@@ -3828,7 +3831,16 @@ async function openSpaceContent(wsId) {
     unsure = { '?': 'illisible' };
     for (const id of ids) alsoIn[id] = ['?'];
   }
+  // Partages gardés par les AUTRES capsules (lisibles, non suspectes) : l'interface les honore pour les
+  // éléments que celle-ci contient aussi (voir SpaceSticky.shareItems). Erreur : aucun (rien ne sort).
+  let shares = [];
+  try {
+    shares = await secretsCall('spShares', { except: wsId, anchors: await anchorsObj() });
+  } catch (e) {
+    diag('espaces', 'partages des autres espaces', e && e.message);
+  }
   const out = { ok: true, capsule, alsoIn };
+  if (Array.isArray(shares) && shares.length) out.shares = shares;
   if (Object.keys(unsure).length) out.unsure = unsure;
   if (warning) out.warning = warning;
   return out;
@@ -3872,6 +3884,23 @@ const spaceOps = {
     const st = spacesStatus();
     // Quarantaine sans clés : comme des espaces dont les clés manquent (un nouveau mot de passe la rendrait illisible).
     return { ...st, keysLost: st.keysLost || (!sp.ks && q > 0), quarantine: q, busy: !!upkeep.job };
+  },
+  /**
+   * Affichage seulement (marque « Élément chiffré », src/features/spaces/LockedRef.tsx) : pour chaque
+   * identifiant demandé (livre, écrit cité par un élément commun et absent de l'interface), l'espace
+   * chiffré VERROUILLÉ auquel la base attribue ses fichiers (spaceOwners). Rien que db.json ne dise déjà en
+   * clair, et cette liste n'est pas authentifiée : un indice pour choisir quelle fenêtre de
+   * déverrouillage proposer, jamais une décision (rien n'est écrit, rien n'entre ni ne sort d'un espace).
+   */
+  async heldBy({ ids }) {
+    const out = {};
+    if (!Array.isArray(ids)) return out;
+    for (const id of ids.slice(0, 2000)) {
+      if (!spacesKit.isSpaceId(id)) continue;
+      const ws = sp.owners.get(id);
+      if (ws && sp.blobs.has(ws) && !sp.unlocked.has(ws)) out[id] = ws;
+    }
+    return out;
   },
   /**
    * Dossiers en quarantaine cités par la base commune ou par un espace ouvert : rendus lisibles

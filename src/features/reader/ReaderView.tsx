@@ -28,6 +28,7 @@ import { fmtKeys, isMac, isMod, matchKeys } from '../../lib/keys';
 import { PAGE_JUMP_KEY, PageJumpField, type PageRequest, type ReturnPoint } from './PageJump';
 import { GOTO_PAGE_EVENT, type PageStatus } from './pages';
 import { ReaderCursors } from './ReaderCursors';
+import { LockedRef, useLockedRef } from '../spaces/LockedRef';
 
 // ── Rendus : le lecteur reste fluide pendant la lecture et la sélection ──
 // Chaque sauvegarde de position (toutes les ~800 ms en défilant) et chaque progression remontée
@@ -497,6 +498,8 @@ export function ReaderView({ bookId, tab, splitBookId }: Props) {
     const b = selectBook(bookId)(s);
     return b ? { title: b.title, author: b.author, format: b.format } : null;
   }));
+  // Livre tenu par un espace chiffré verrouillé (fiche, argument ou carte commune qui le cite) : cadenas.
+  const locked = useLockedRef('book', bookId, !!book);
   const settings = useStore((s) => s.settings);
   const jump = useStore((s) => s.jump);
   const bookmarkJump = useStore((s) => s.bookmarkJump);
@@ -667,6 +670,7 @@ export function ReaderView({ bookId, tab, splitBookId }: Props) {
     return () => window.removeEventListener(GOTO_PAGE_EVENT, onGoto);
   }, [bookId, splitBookId, tab, activeKey]);
 
+  if (!book && locked) return <LockedRef wsId={locked.wsId} refKind="book" variant="panel" />;
   if (!book) {
     return (
       <div className="empty" style={{ height: '100%' }}>

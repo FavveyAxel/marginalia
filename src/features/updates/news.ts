@@ -31,7 +31,7 @@ export const NEWS: NewsEntry[] = [
       {
         icon: 'lock',
         title: 'Espaces chiffrés renforcés',
-        text: 'Un document chiffré ne quitte son espace que par un geste de votre part sur ce document. Une carte qui recopie son texte est chiffrée avec lui, et un avertissement s’affiche au déverrouillage si les fichiers sur le disque contiennent quelque chose que l’espace ne confirme pas.',
+        text: 'Un document chiffré ne quitte son espace que par un geste de votre part sur ce document. Une carte qui recopie son texte est chiffrée avec lui, et un avertissement s’affiche au déverrouillage si les fichiers sur le disque contiennent quelque chose que l’espace ne confirme pas. Tant que l’espace est verrouillé, un cadenas « Élément chiffré » remplace ce qui renvoie à l’un de ses éléments.',
       },
       {
         icon: 'sparkles',

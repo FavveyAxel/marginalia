@@ -18,6 +18,7 @@ import type { MapLookup } from '../model/core';
 import { lookup, updateMap } from '../model/actions';
 import { placeNewNodes } from '../model/copy';
 import { separateUndoStep, uid } from '../../../lib/store';
+import { LockedRef, lockedNow, openLocked, useLockedRef } from '../../spaces/LockedRef';
 
 export interface PortalData extends Record<string, unknown> {
   portal: string;
@@ -69,6 +70,11 @@ export function openMapKey(key: string): boolean {
   const s = useStore.getState();
   const t = portalTarget(s.maps, key, lkNow());
   if (!t) {
+    const locked = !s.maps[key] ? lockedNow('map', key) : null;
+    if (locked) {
+      openLocked(locked.wsId);
+      return false;
+    }
     s.toast('Cette carte n’existe plus', 'error');
     return false;
   }
@@ -151,7 +157,20 @@ export function PortalNode({ data, selected }: NodeProps) {
     e?.stopPropagation();
     if (t) jumpToMap(ctx?.mapKey, d.portal);
   };
+  // Carte visée qu'un espace chiffré verrouillé contient : un cadenas, pas « supprimée ».
+  const locked = useLockedRef('map', d.portal, !!tmap);
   const handles = sides.map(([p, id]) => <Handle key={id} id={id} type="source" position={p} className={`map-h map-h-${id}`} />);
+  if (!t && locked) {
+    return (
+      <div className={`map-node map-portal missing map-locked ${selected ? 'sel' : ''}`} data-portal={d.portal} data-testid="portal-node">
+        <div className="map-portal-head">
+          <span className="map-node-cat">Portail</span>
+        </div>
+        <LockedRef wsId={locked.wsId} refKind="map" />
+        {handles}
+      </div>
+    );
+  }
   if (!t) {
     return (
       <div className={`map-node map-portal missing ${selected ? 'sel' : ''}`} data-portal={d.portal} data-testid="portal-node">

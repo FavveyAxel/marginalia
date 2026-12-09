@@ -2,7 +2,8 @@
 import { noteEntry, noteRemoval, noteShare } from '../../lib/spaceExits';
 import { useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { useStore, type State } from '../../lib/store';
+import { refuseLocked, useStore, type State } from '../../lib/store';
+import { lockedNow, openLocked, useLockedList } from '../spaces/LockedRef';
 import type { ArgumentMap, Workspace, WorkspaceGroup, WorkspaceItem, WorkspaceItemKind } from '../../lib/types';
 
 export const KIND_LABEL: Record<WorkspaceItemKind, string> = {
@@ -67,6 +68,19 @@ export function useResolvedItems(workspaceId: string): ResolvedItem[] {
     }
     return out.sort((a, b) => a.item.order - b.item.order);
   }, [wsItems, books, drafts, plans, args, studies, maps, workspaceId]);
+}
+
+/**
+ * Rangements de l'espace dont l'élément n'est pas dans l'interface parce qu'un espace chiffré verrouillé
+ * le contient (voir src/lib/lockedRefs.ts) : un cadenas à sa place. Les autres orphelins restent écartés.
+ */
+export function useLockedItems(workspaceId: string, resolved: ResolvedItem[]): { item: WorkspaceItem; wsId: string | null }[] {
+  const wsItems = useStore((s) => s.wsItems);
+  const dangling = useMemo(() => {
+    const ok = new Set(resolved.map((r) => r.item.id));
+    return wsItems.filter((i) => i.workspaceId === workspaceId && !ok.has(i.id)).sort((a, b) => a.order - b.order);
+  }, [wsItems, resolved, workspaceId]);
+  return useLockedList(dangling, (i) => i.kind, (i) => i.refId);
 }
 
 function resolve(
@@ -312,6 +326,7 @@ function dropRefs(refs: DragRef[], t: DropTarget): number {
   let n = 0;
   for (const ref of refs) {
     const it = s.addToWorkspace(r.workspaceId, r.groupId, ref.kind, ref.refId);
+    if (!it) return n; // espace chiffré verrouillé : rien n'est rangé (dit par addToWorkspace)
     if (r.beforeId !== it.id) placeItem(it.id, r.groupId, r.beforeId);
     n++;
   }
@@ -374,6 +389,8 @@ function sortForMove(ids: string[]): string[] {
 export function moveItems(ids: string[], workspaceId: string, groupId: string | null): number {
   const ordered = sortForMove(ids);
   if (!ordered.length) return 0;
+  // Espace chiffré verrouillé : refusé (voir store.addToWorkspace), rien ne quitte l'espace d'origine.
+  if (refuseLocked(workspaceId)) return 0;
   const s = useStore.getState();
   const fromWs = new Set(ordered.map((id) => s.wsItems.find((x) => x.id === id)!.workspaceId));
   const same = ordered.filter((id) => s.wsItems.find((x) => x.id === id)!.workspaceId === workspaceId);
@@ -388,13 +405,18 @@ export function moveItems(ids: string[], workspaceId: string, groupId: string | 
       for (const id of other) {
         const it = next.find((x) => x.id === id)!;
         // Gestes de sortie (voir src/lib/spaceExits.ts) : retiré de son espace, rangé dans l'autre.
+        // Le déplacement transfère : il ne crée un partage (ou un rangement « fait pendant la session »)
+        // que si le rangement d'origine est dans un espace chiffré (authentifié par sa capsule). Entre
+        // deux espaces ordinaires, il est neutre : un rangement que la base commune seule a mis là n'en
+        // devient pas un geste (voir spaceExits.ts).
+        const fromSealed = st.workspaces.some((w) => w.id === it.workspaceId && w.encrypted);
         noteRemoval(st.workspaces, it.workspaceId, it.id, it.kind, it.refId);
-        noteShare(st.workspaces, workspaceId, it.kind, it.refId);
         const dup = next.find((x) => x.workspaceId === workspaceId && x.kind === it.kind && x.refId === it.refId);
+        if (fromSealed) noteShare(st.workspaces, workspaceId, it.kind, it.refId, dup ? dup.id : id);
         if (dup) drop.add(id);
         else {
           patch.set(id, { workspaceId, groupId, order: order++ });
-          noteEntry(st.workspaces, workspaceId, id);
+          if (fromSealed) noteEntry(st.workspaces, workspaceId, id);
         }
       }
       next = next.filter((x) => !drop.has(x.id)).map((x) => (patch.has(x.id) ? { ...x, ...patch.get(x.id)! } : x));
@@ -477,6 +499,9 @@ export function openItem(item: WorkspaceItem) {
     case 'study': {
       const st = s.studies.find((x) => x.id === item.refId);
       if (!st) return;
+      // Livre dans un espace chiffré verrouillé : on propose de le déverrouiller (rien n'est modifié).
+      const locked = !s.books.some((b) => b.id === st.bookId) ? lockedNow('book', st.bookId) : null;
+      if (locked) return openLocked(locked.wsId);
       s.updateSettings({ rightPanel: 'etude' });
       s.openBook(st.bookId);
       break;

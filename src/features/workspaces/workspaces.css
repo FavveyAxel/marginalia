@@ -792,6 +792,18 @@
 .ws-doc-draft {
   --ws-kind: var(--ink-2);
 }
+/* Élément qu'un espace chiffré verrouillé contient : une page aux lignes estompées, un cadenas dessus */
+.ws-doc-locked {
+  display: grid;
+  place-items: center;
+  border-top-style: dashed;
+  background:
+    repeating-linear-gradient(to bottom, transparent 0 10px, color-mix(in srgb, var(--muted) 18%, transparent) 10px 13px) 14px 18px / calc(100% - 28px) calc(100% - 32px) no-repeat,
+    var(--bg-page);
+}
+.ws-doc-locked .sp-ref-icon { width: auto; height: auto; border: 0; background: none; }
+.ws-doc-locked .sp-ref-icon svg { padding: 9px; }
+.ws-card-locked .ws-card-title { color: var(--ink-2); }
 .ws-doc-text {
   margin: 0;
   font-family: var(--font-read);

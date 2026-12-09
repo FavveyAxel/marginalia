@@ -3,7 +3,7 @@
 // processus principal (electron/spaces.cjs).
 import { create } from 'zustand';
 import { host } from '../../lib/platform';
-import { useStore, spaceOpened, spaceClosing, spaceUnsealed, saveDbNow, flushPendingSave, capsuleOf } from '../../lib/store';
+import { useStore, spaceOpened, spaceClosing, spaceUnsealed, saveDbNow, flushPendingSave, capsuleOf, writtenCapsule } from '../../lib/store';
 import { parseCapsule } from '../../lib/spaces';
 import type { Route } from '../../lib/types';
 import { isLiveIn, stopCollab, useCollab } from '../collab/collabState';
@@ -55,7 +55,7 @@ export async function unlockSpace(wsId: string, secret: string | null): Promise<
         return { ok: false, error: 'Le contenu de cet espace est illisible.' };
       }
     }
-    spaceOpened(wsId, capsule, r.alsoIn, r.unsure);
+    spaceOpened(wsId, capsule, r.alsoIn, r.unsure, r.shares);
     return { ok: true };
   } catch (e) {
     return fail(e);
@@ -158,12 +158,36 @@ export async function encryptSpace(wsId: string, secret?: string): Promise<Resul
       useStore.getState().applyExternal((s) => ({ workspaces: s.workspaces.map((w) => (w.id === wsId ? { ...w, encrypted: false } : w)) }));
       return { ok: false, error: 'Enregistrement impossible : l’espace n’a pas été chiffré.' };
     }
+    // La session continue comme une session ouverte depuis la capsule qui vient d'être écrite : même
+    // contenu tenu, mêmes gestes, mêmes cartes absorbées (sinon, jusqu'au prochain verrouillage, une
+    // fiche commune sur un de ses livres le ferait passer dans la base commune).
+    await adoptWrittenCapsule(wsId);
     // Mémoire de travail à plusieurs (textes des écrits partagés) : plus sur le disque, en clair.
     await import('../collab/memory').then((m) => m.sealSpaceMemories(wsId)).catch(() => undefined);
     return { ok: true };
   } catch (e) {
     return fail(e);
   }
+}
+
+/**
+ * Espace qui vient d'être chiffré : sa capsule, relue par le processus principal (authentifiée, avec ce que
+ * les autres capsules en citent), ouvre la session comme un déverrouillage. Échec : celle que l'interface
+ * vient d'écrire, sans les citations des autres espaces.
+ */
+async function adoptWrittenCapsule(wsId: string): Promise<void> {
+  try {
+    const r = await host.spaces?.reopen?.(wsId);
+    const capsule = r?.ok && r.capsule ? parseCapsule(r.capsule, wsId) : null;
+    if (r?.ok && capsule) {
+      spaceOpened(wsId, capsule, r.alsoIn, r.unsure, r.shares);
+      return;
+    }
+  } catch (e) {
+    console.warn('espaces', e);
+  }
+  const mine = writtenCapsule(wsId);
+  if (mine) spaceOpened(wsId, mine);
 }
 
 /** Retire le chiffrement d'un espace déverrouillé (mot de passe vérifié) : son contenu redevient commun. */

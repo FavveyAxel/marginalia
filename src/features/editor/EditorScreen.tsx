@@ -59,6 +59,7 @@ import { LivePresence } from '../collab/LivePresence';
 import { useCollab } from '../collab/collabState';
 import { useFormatPainter } from './painter';
 import { useTextDrag } from './dragText';
+import { LockedRef, useLockedRef } from '../spaces/LockedRef';
 
 /** Accès de test : développement, ou app lancée par un test de bout en bout (MARGINALIA_E2E=1 → ?e2e). */
 const TEST_HOOKS = typeof location !== 'undefined' && new URLSearchParams(location.search).has('e2e');
@@ -155,6 +156,20 @@ function inDocument(t: EventTarget | null): boolean {
 export function EditorScreen({ draftId }: { draftId: string }) {
   const draft = useStore((s) => s.drafts.find((d) => d.id === draftId) ?? null);
   const navigate = useStore((s) => s.navigate);
+  // Écrit tenu par un espace chiffré verrouillé (plan ou carte commune qui le cite) : cadenas.
+  const locked = useLockedRef('draft', draftId, !!draft);
+  if (!draft && locked) {
+    return (
+      <div className="ed-list">
+        <header className="topbar">
+          <button className="btn btn-ghost btn-sm" onClick={() => navigate({ name: 'write', draftId: null })}>
+            <ChevronLeft size={16} /> Écrits
+          </button>
+        </header>
+        <LockedRef wsId={locked.wsId} refKind="draft" variant="panel" kindLabel="Écrit" />
+      </div>
+    );
+  }
   if (!draft) {
     return (
       <div className="ed-list">

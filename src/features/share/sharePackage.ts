@@ -23,7 +23,7 @@ import JSZip from 'jszip';
 import { ZipTooBigError } from '../../lib/zipLimits';
 import { jsonDepthOk } from '../../lib/safeJson';
 import { host } from '../../lib/platform';
-import { useStore, type State } from '../../lib/store';
+import { spaceKeptIds, useStore, type State } from '../../lib/store';
 import type {
   ArgumentMap,
   ArgumentReconstruction,
@@ -577,6 +577,26 @@ function pickRef(s: State, kind: WorkspaceItem['kind'], id: string, p: Picked) {
   else if (kind === 'map' && Object.hasOwn(s.maps, id)) p.maps.add(id);
 }
 
+/**
+ * Retire de la sélection ce qu'un espace chiffré ouvert garde (`kept`, voir spaceKeptIds) et ce qui ne
+ * peut pas partir sans lui (extraits, fiches, reconstructions, cartes d'un livre gardé…). Un partage
+ * n'emporte que ce qui est dans la base commune : un élément gardé, non partagé par la personne, n'en
+ * fait pas partie, même si un rangement le met dans l'espace partagé. Ce qui est retiré est noté dans `gone`.
+ */
+function dropKept(s: State, p: Picked, kept: Set<string>, gone: Set<string>): void {
+  if (!kept.size) return;
+  const del = (set: Set<string>, id: string) => {
+    if (set.delete(id)) gone.add(id);
+  };
+  for (const set of Object.values(p) as Set<string>[]) for (const id of [...set]) if (kept.has(id)) del(set, id);
+  const out = (id: string | null | undefined) => !!id && kept.has(id);
+  for (const h of s.highlights) if (p.highlights.has(h.id) && out(h.bookId)) del(p.highlights, h.id);
+  for (const x of s.studies) if (p.studies.has(x.id) && out(x.bookId)) del(p.studies, x.id);
+  for (const a of s.arguments) if (p.arguments.has(a.id) && out(a.bookId)) del(p.arguments, a.id);
+  for (const c of s.cards) if (p.cards.has(c.id) && (out(c.bookId) || out(c.highlightId) || out(c.conceptId))) del(p.cards, c.id);
+  for (const [k, m] of Object.entries(s.maps)) if (p.maps.has(k) && (out(m.bookId) || out(m.studyId) || (m.bookIds ?? []).some(out) || (m.studyId != null && gone.has(m.studyId)))) del(p.maps, k);
+}
+
 /** Id quelconque → collection (liste libre). Renvoie false s'il est inconnu. */
 function pickAny(s: State, id: string, p: Picked): boolean {
   if (s.books.some((b) => b.id === id)) p.wholeBooks.add(id);
@@ -648,7 +668,12 @@ export async function buildSharePackage(sel: ShareSelection, opts: { includeBook
     title = sel.title?.trim() || (ids.length === 1 ? titleOfId(s, ids[0]) : null) || `Sélection de ${ids.length} éléments`;
     shareId = `sel-${(await sha256Hex([...ids].sort().join('\n'))).slice(0, 24)}`;
   }
-  if (!sizeOf(p) && !(ws && s.groups.some((g) => g.workspaceId === ws!.id))) throw new ShareError('empty', 'Rien à partager : la sélection est vide.');
+  // Ce que gardent les espaces chiffrés ouverts (sauf l'espace partagé lui-même, s'il est chiffré) : pas
+  // dans le partage. Dit dans le résumé.
+  const kept = spaceKeptIds(ws?.encrypted ? ws.id : undefined);
+  const gone = new Set<string>();
+  dropKept(s, p, kept, gone);
+  if (!sizeOf(p) && !(ws && s.groups.some((g) => g.workspaceId === ws!.id))) throw new ShareError('empty', gone.size ? 'Rien à partager : ce qui est sélectionné est gardé chiffré dans un espace chiffré (non partagé).' : 'Rien à partager : la sélection est vide.');
 
   // Écrits : leur .docx (sans notes privées) et les extraits qu'ils citent.
   const draftFiles = new Map<string, ArrayBuffer>();
@@ -669,6 +694,9 @@ export async function buildSharePackage(sel: ShareSelection, opts: { includeBook
   }
 
   closeDependencies(s, p, cites);
+  dropKept(s, p, kept, gone);
+  for (const id of [...p.drafts]) if (!draftFiles.has(id)) p.drafts.delete(id);
+  if (gone.size) skipped.push(`${gone.size === 1 ? '1 élément gardé chiffré' : `${gone.size} éléments gardés chiffrés`} dans un espace chiffré (ou qui en dépend${gone.size === 1 ? '' : 'ent'}) : non partagé${gone.size === 1 ? '' : 's'}`);
 
   // ── data.json ──
   const inSet = <T extends { id: string }>(arr: T[], set: Set<string>) => arr.filter((x) => set.has(x.id));

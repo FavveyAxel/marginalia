@@ -211,6 +211,53 @@ try {
     });
   }
 
+  // ── 6b. Rechargement de la page (pagehide) juste après une position ──
+  {
+    await sleep(2500);
+    const p = await setPos();
+    await sleep(300);
+    ok(!sameJson(diskBook().position, p), 'rechargement : position pas encore écrite');
+    await page.reload();
+    await waitReady();
+    const t = await diskPosWithin(p, 2000);
+    const after = await page.evaluate(() => window.__store.getState().books[0].position);
+    ok(t !== null && sameJson(after, p), 'rechargement : position en attente écrite avant de quitter la page', { ms: t, after });
+    await navigate('library');
+    // Au rechargement, Chromium envoie aussi « visibilitychange » (cachée) : « pagehide » seul, ici, pour
+    // vérifier qu'il suffit (navigation sans changement de visibilité).
+    await sleep(2500);
+    const p2 = await setPos();
+    await sleep(300);
+    ok(!sameJson(diskBook().position, p2), 'pagehide : position pas encore écrite');
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false })));
+    ok((await diskPosWithin(p2, 2500)) !== null, 'pagehide : position écrite tout de suite');
+  }
+
+  // ── 6c. Écriture échouée puis position dans les 5 s : la modification n'attend pas l'écriture espacée ──
+  {
+    await sleep(2500);
+    await app.evaluate(({ ipcMain }) => {
+      globalThis.__origSave = ipcMain._invokeHandlers.get('marginalia:saveDb');
+      ipcMain.removeHandler('marginalia:saveDb');
+      ipcMain.handle('marginalia:saveDb', () => {
+        throw new Error('disque plein (test)');
+      });
+    });
+    const t0 = Date.now();
+    await setMarker('apres-echec');
+    await sleep(1000); // l'écriture de la modification a échoué
+    await setPos();
+    await sleep(1000);
+    await app.evaluate(({ ipcMain }) => {
+      ipcMain.removeHandler('marginalia:saveDb');
+      ipcMain._invokeHandlers.set('marginalia:saveDb', globalThis.__origSave);
+    });
+    const done = await waitFor(() => diskMarker() === 'apres-echec', 15000, 100);
+    const ms = Date.now() - t0;
+    ok(!!done && ms < 9000, 'écriture échouée puis position : la modification est réécrite au prochain essai (≈ 5 s), pas 20 s plus tard', { ms });
+    await sleep(300);
+  }
+
   // ── 7. Export d'une sauvegarde complète juste après une position ──
   {
     await sleep(2500);

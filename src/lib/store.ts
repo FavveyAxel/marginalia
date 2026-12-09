@@ -1835,16 +1835,30 @@ function positionOnlyChange(s: State, prev: State): boolean {
   }
   return true;
 }
+/**
+ * Des données autres que des positions attendent d'être écrites (posé par toute écriture normale, levé
+ * seulement quand une écriture partie après réussit) : tant qu'il est posé, aucune écriture ne prend
+ * l'attente longue — une modification dont l'écriture a échoué ne peut pas attendre derrière une position.
+ */
+let dataDirty = false;
 function runSave() {
   saveTimer = null;
   savePositionOnly = false;
+  const wasDirty = dataDirty;
+  dataDirty = false; // l'état est lu tout de suite par saveIfChanged : un changement plus tardif le reposera
   void saveIfChanged().then((ok) => {
-    if (!ok && !persistBlocked) setTimeout(() => !saveTimer && scheduleSave(), SAVE_RETRY_MS);
+    if (ok || persistBlocked) return;
+    dataDirty ||= wasDirty;
+    setTimeout(() => {
+      if (!saveTimer) scheduleSave();
+      else if (savePositionOnly && dataDirty) flushPositionSave();
+    }, SAVE_RETRY_MS);
   });
 }
 function scheduleSave(positionOnly = false) {
   const now = performance.now();
-  if (positionOnly) {
+  if (!positionOnly) dataDirty = true;
+  if (positionOnly && !dataDirty) {
     // Une écriture est déjà prévue : elle emportera la position (l'attente normale reste prompte, la
     // longue n'est pas repoussée).
     if (saveTimer) return;

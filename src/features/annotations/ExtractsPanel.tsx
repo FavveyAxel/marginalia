@@ -10,6 +10,7 @@ import type { CategoryId, Highlight } from '../../lib/types';
 import { copyText, norm } from './util';
 import { useVirtualList } from './useVirtualList';
 import './annotations.css';
+import { LockedConceptChips } from '../spaces/LockedRef';
 
 type FilterKey = CategoryId | 'plain' | 'note';
 type SortKey = 'texte' | 'recents';
@@ -315,6 +316,7 @@ const ExtractCard = memo(function ExtractCard({ h, active, conceptName, onJump, 
               </span>
             ) : null,
           )}
+          <LockedConceptChips ids={h.conceptIds} />
         </div>
       )}
       {plain && <PlainQuick h={h} />}

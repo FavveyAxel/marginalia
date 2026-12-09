@@ -3,6 +3,7 @@ import { noteEntry, noteRemoval, noteShare } from '../../lib/spaceExits';
 import { useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { refuseLocked, useStore, type State } from '../../lib/store';
+import { lockedNow, openLocked, useLockedList } from '../spaces/LockedRef';
 import type { ArgumentMap, Workspace, WorkspaceGroup, WorkspaceItem, WorkspaceItemKind } from '../../lib/types';
 
 export const KIND_LABEL: Record<WorkspaceItemKind, string> = {
@@ -67,6 +68,19 @@ export function useResolvedItems(workspaceId: string): ResolvedItem[] {
     }
     return out.sort((a, b) => a.item.order - b.item.order);
   }, [wsItems, books, drafts, plans, args, studies, maps, workspaceId]);
+}
+
+/**
+ * Rangements de l'espace dont l'élément n'est pas dans l'interface parce qu'un espace chiffré verrouillé
+ * le contient (voir src/lib/lockedRefs.ts) : un cadenas à sa place. Les autres orphelins restent écartés.
+ */
+export function useLockedItems(workspaceId: string, resolved: ResolvedItem[]): { item: WorkspaceItem; wsId: string | null }[] {
+  const wsItems = useStore((s) => s.wsItems);
+  const dangling = useMemo(() => {
+    const ok = new Set(resolved.map((r) => r.item.id));
+    return wsItems.filter((i) => i.workspaceId === workspaceId && !ok.has(i.id)).sort((a, b) => a.order - b.order);
+  }, [wsItems, resolved, workspaceId]);
+  return useLockedList(dangling, (i) => i.kind, (i) => i.refId);
 }
 
 function resolve(
@@ -485,6 +499,9 @@ export function openItem(item: WorkspaceItem) {
     case 'study': {
       const st = s.studies.find((x) => x.id === item.refId);
       if (!st) return;
+      // Livre dans un espace chiffré verrouillé : on propose de le déverrouiller (rien n'est modifié).
+      const locked = !s.books.some((b) => b.id === st.bookId) ? lockedNow('book', st.bookId) : null;
+      if (locked) return openLocked(locked.wsId);
       s.updateSettings({ rightPanel: 'etude' });
       s.openBook(st.bookId);
       break;

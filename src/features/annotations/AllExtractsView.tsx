@@ -8,6 +8,7 @@ import type { Book, CategoryId, Highlight, NoteKind } from '../../lib/types';
 import { CategoryDot } from '../../components/ui';
 import { byTextOrder, copyText, locationOf, norm, plural } from '../concepts/util';
 import './all-extracts.css';
+import { LockedConceptChips } from '../spaces/LockedRef';
 
 type Sort = 'recent' | 'texte';
 const NOTES = 'notes' as const;
@@ -316,6 +317,7 @@ export function AllExtractsView() {
                                     {c!.name}
                                   </button>
                                 ))}
+                                <LockedConceptChips ids={h.conceptIds} />
                               </span>
                               {g.book && h.text.trim() && (
                                 <button className="btn btn-sm btn-ghost ax-copy" onClick={() => copy(h, g.book!)} data-action="copy-citation">

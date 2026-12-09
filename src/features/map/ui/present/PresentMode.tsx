@@ -104,7 +104,7 @@ function Present({ mapKey, onClose }: { mapKey: string; onClose(): void }) {
           color: h ? kindColor(h) : n.kind ? CENTER_TINT[n.kind] : n.color ? `var(${n.color})` : 'var(--cat-these)',
         };
         const data = h
-          ? ({ highlight: h, central: n.id === central, collapsed: cur ? false : n.collapsed, pres } as ExtractData)
+          ? ({ highlight: h, highlightId: n.highlightId, central: n.id === central, collapsed: cur ? false : n.collapsed, pres } as ExtractData)
           : n.kind
             ? { text: n.text, kind: n.kind, pres }
             : ({ text: n.text, central: n.id === central, color: n.color, pres } as IdeaData);

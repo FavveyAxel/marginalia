@@ -12,6 +12,7 @@ import '../../plans/status.css';
 import { docNode, docTarget, placedDocs, type DocKindLabel, type DocTarget } from '../model/docs';
 import { lookup, updateMap } from '../model/actions';
 import { placeNewNodes } from '../model/copy';
+import { LockedRef, lockedNow, openLocked, useLockedRef } from '../../spaces/LockedRef';
 
 export interface DocData extends Record<string, unknown> {
   doc: MapDocRef;
@@ -46,6 +47,11 @@ export function openDoc(ref: MapDocRef): boolean {
   const s = useStore.getState();
   const t = docTarget(ref, lkNow());
   if (!t) {
+    const locked = lockedNow(ref.kind, ref.id);
+    if (locked) {
+      openLocked(locked.wsId);
+      return false;
+    }
     s.toast('Ce document n’existe plus (voir la corbeille)', 'error');
     return false;
   }
@@ -163,7 +169,19 @@ export function DocNode({ data, selected }: NodeProps) {
     e?.stopPropagation();
     openDoc(d.doc);
   };
+  const locked = useLockedRef(d.doc.kind, d.doc.id, !!t);
   const handles = sides.map(([p, id]) => <Handle key={id} id={id} type="source" position={p} className={`map-h map-h-${id}`} />);
+  if (!t && locked)
+    // Document tenu par un espace chiffré verrouillé : la nature (dite par la carte), un cadenas, rien d'autre.
+    return (
+      <div className={`map-node map-doc missing map-locked ${selected ? 'sel' : ''}`} data-doc={`${d.doc.kind}:${d.doc.id}`} data-testid="doc-node">
+        <div className="map-doc-head">
+          <span className="map-node-cat">{d.doc.kind === 'draft' ? 'Écrit' : d.doc.kind === 'plan' ? 'Plan' : 'Document'}</span>
+        </div>
+        <LockedRef wsId={locked.wsId} refKind={d.doc.kind} />
+        {handles}
+      </div>
+    );
   if (!t)
     return (
       <div className={`map-node map-doc missing ${selected ? 'sel' : ''}`} data-doc={`${d.doc.kind}:${d.doc.id}`} data-testid="doc-node">

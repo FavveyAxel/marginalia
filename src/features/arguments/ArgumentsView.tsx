@@ -6,6 +6,7 @@ import { uid, useStore } from '../../lib/store';
 import { kindColor, kindLabel } from '../../lib/categories';
 import { formatFootnote, locatorOf } from '../../lib/citation';
 import type { ArgumentReconstruction, ArgumentStep, Book, Highlight } from '../../lib/types';
+import { LockedRef, useLockedRef } from '../spaces/LockedRef';
 import './arguments.css';
 
 const blankStep = (): ArgumentStep => ({ id: uid(), text: '', highlightId: null, implicit: false });
@@ -120,6 +121,8 @@ function StepRow({
 }) {
   const [picking, setPicking] = useState(false);
   const jump = useStore((s) => s.jumpToHighlight);
+  // Extrait source qu'un espace chiffré verrouillé contient : un cadenas, pas « Depuis un extrait ».
+  const hlLocked = useLockedRef('highlight', step.highlightId, !!hl);
   const closePicker = useCallback(() => setPicking(false), []);
   return (
     <div className={`arg-step ${step.implicit ? 'implicit' : ''} ${conclusion ? 'conclusion' : ''}`} data-step={conclusion ? 'C' : label} style={{ '--i': index ?? 0 } as CSSProperties}>
@@ -161,6 +164,8 @@ function StepRow({
                 <X size={11} />
               </button>
             </span>
+          ) : hlLocked ? (
+            <LockedRef wsId={hlLocked.wsId} refKind="highlight" variant="chip" />
           ) : (
             <span className="arg-pick-wrap">
               <button className="btn btn-ghost btn-sm arg-pick" data-act="pick" onClick={() => setPicking((v) => !v)}>
@@ -223,6 +228,9 @@ function Editor({ arg, books, highlights }: { arg: ArgumentReconstruction; books
   const hlById = useMemo(() => new Map(highlights.map((h) => [h.id, h])), [highlights]);
   const bookMap = useMemo(() => new Map(books.map((b) => [b.id, b])), [books]);
   const pool = useMemo(() => (arg.bookId ? highlights.filter((h) => h.bookId === arg.bookId) : highlights), [highlights, arg.bookId]);
+  // Livre source qu'un espace chiffré verrouillé contient : un cadenas à la place du choix (le choix
+  // affiché, « Aucun livre », serait faux, et le changer effacerait la référence).
+  const bookLocked = useLockedRef('book', arg.bookId, !arg.bookId || bookMap.has(arg.bookId));
 
   const titleRef = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
@@ -279,14 +287,18 @@ function Editor({ arg, books, highlights }: { arg: ArgumentReconstruction; books
         <input ref={titleRef} className="arg-title page-title" aria-label="Titre de l’argument" placeholder="Titre de l’argument" value={arg.title} onChange={(e) => set({ title: e.target.value })} />
         <div className="arg-book">
           <label htmlFor="arg-book-sel">Livre source</label>
-          <select id="arg-book-sel" className="input" value={arg.bookId ?? ''} onChange={(e) => set({ bookId: e.target.value || null })}>
-            <option value="">Aucun livre</option>
-            {books.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.title}
-              </option>
-            ))}
-          </select>
+          {bookLocked ? (
+            <LockedRef wsId={bookLocked.wsId} refKind="book" variant="chip" className="arg-book-locked" />
+          ) : (
+            <select id="arg-book-sel" className="input" value={arg.bookId ?? ''} onChange={(e) => set({ bookId: e.target.value || null })}>
+              <option value="">Aucun livre</option>
+              {books.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.title}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div className="arg-premises">
@@ -370,6 +382,18 @@ function Editor({ arg, books, highlights }: { arg: ArgumentReconstruction; books
   );
 }
 
+/** Livre d'un argument de la liste, qu'un espace chiffré verrouillé contient (sinon : rien). */
+function ArgBookLock({ bookId }: { bookId: string }) {
+  const locked = useLockedRef('book', bookId, false);
+  if (!locked) return null;
+  return (
+    <>
+      {', '}
+      <LockedRef wsId={locked.wsId} refKind="book" variant="mark" />
+    </>
+  );
+}
+
 // ── Vue ──────────────────────────────────────────────────────
 export function ArgumentsView({ argumentId }: { argumentId: string | null }) {
   const ready = useStore((s) => s.ready);
@@ -448,6 +472,7 @@ export function ArgumentsView({ argumentId }: { argumentId: string | null }) {
                 <span className="s">
                   {a.premises.length} prémisse{a.premises.length > 1 ? 's' : ''}
                   {a.bookId && bookTitle(a.bookId) ? `, ${bookTitle(a.bookId)}` : ''}
+                  {a.bookId && !books.some((b) => b.id === a.bookId) && <ArgBookLock bookId={a.bookId} />}
                 </span>
               </button>
             ))}

@@ -31,7 +31,7 @@ export const NEWS: NewsEntry[] = [
       {
         icon: 'lock',
         title: 'Espaces chiffrés renforcés',
-        text: 'Un document chiffré ne quitte son espace que par un geste de votre part sur ce document. Une carte qui recopie son texte est chiffrée avec lui, et un avertissement s’affiche au déverrouillage si les fichiers sur le disque contiennent quelque chose que l’espace ne confirme pas. Tant que l’espace est verrouillé, un cadenas « Élément chiffré » remplace ce qui renvoie à l’un de ses éléments.',
+        text: 'Un document chiffré ne devient lisible sans mot de passe que par un geste de votre part : le ranger dans un espace ordinaire, le retirer de l’espace, ou retirer le chiffrement. Une carte qui reprend un de ses éléments avec son texte est chiffrée avec lui, et Marginalia signale au déverrouillage certains écarts entre la base en clair et le contenu chiffré de l’espace. Tant que l’espace est verrouillé, un cadenas « Élément chiffré » remplace ce qui renvoie à l’un de ses éléments.',
       },
       {
         icon: 'sparkles',

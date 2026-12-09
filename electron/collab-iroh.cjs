@@ -69,8 +69,12 @@ const PEER_AUTH_MS = 20000;
 const PEER_GRACE_MS = 2000;
 // Poignée de main QUIC acceptée mais jamais finie : au-delà, elle ne compte plus dans MAX_PEERS (et la
 // connexion est fermée si elle finit par aboutir). Une vraie poignée de main, même par relais, prend
-// moins d'une seconde.
+// moins d'une seconde. Le module iroh n'offre aucun moyen d'abandonner une poignée de main acceptée
+// (Accepting n'a que connect et alpn) : c'est la pile QUIC qui la libère (délai d'inactivité). En
+// attendant, ces poignées de main périmées sont plafonnées à MAX_STALE : au-delà, les nouvelles arrivées
+// sont refusées (« plein, réessayez ») ; il n'y en a donc jamais plus de MAX_PEERS + MAX_STALE en cours.
 const PEER_HANDSHAKE_MS = 10000;
+const MAX_STALE = 32;
 
 let lib;
 let loadError = null;
@@ -266,6 +270,11 @@ function createInternet(o = {}) {
             inc.ignore().catch(() => {});
             continue;
           }
+          // Trop de poignées de main périmées encore en cours (voir MAX_STALE) : refus.
+          if (slot.stale >= (o.maxStale ?? MAX_STALE)) {
+            inc.refuse().catch(() => {});
+            continue;
+          }
           // Trop de monde (pairs encore ouverts et poignées de main en cours) : le plus ancien pair non
           // authentifié (passé PEER_GRACE_MS) cède sa place.
           let busy = slot.pending;
@@ -287,6 +296,7 @@ function createInternet(o = {}) {
             const stalled = setTimeout(() => {
               late = true;
               slot.pending--;
+              slot.stale++;
             }, o.peerHandshakeMs ?? PEER_HANDSHAKE_MS);
             stalled.unref?.();
             try {
@@ -296,6 +306,7 @@ function createInternet(o = {}) {
             } finally {
               clearTimeout(stalled);
               if (!late) slot.pending--;
+              else slot.stale--;
             }
             if (late) {
               try {
@@ -365,7 +376,7 @@ function createInternet(o = {}) {
 
     async function open(epoch) {
       if (closed || eps.has(epoch)) return;
-      const slot = { ep: null, conns: new Map(), pending: 0, open: true }; // conns : connexion → pair
+      const slot = { ep: null, conns: new Map(), pending: 0, stale: 0, open: true }; // conns : connexion → pair
       eps.set(epoch, slot);
       try {
         const secret = await secretFor(code, o.scrypt, kind, epoch);

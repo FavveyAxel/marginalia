@@ -180,6 +180,9 @@ const MSG = {
   locked: 'Marginalia est verrouillée sur l’ordinateur de l’hôte.',
   notLocal: 'Cette adresse n’est pas sur le réseau local : Marginalia ne passe jamais par Internet.',
   unreachable: 'L’ordinateur indiqué ne répond pas. Vérifiez l’adresse et que la session est toujours ouverte.',
+  // La session a été trouvée, mais la connexion a été refusée ou coupée (trop de connexions, réseau) : ce
+  // n'est pas « aucune session avec ce code » (et pas de délai de 10 s avant le prochain essai).
+  refused: 'La session a été trouvée, mais l’hôte n’a pas pu répondre (trop de connexions en ce moment, ou réseau coupé) : réessayez dans un instant.',
   rejected: 'L’hôte a refusé votre demande.',
   noAnswer: 'L’hôte n’a pas répondu à temps : relancez la demande avec le code.',
   ticket: 'Cette demande n’est plus valable : relancez la recherche avec le code.',
@@ -1373,6 +1376,7 @@ function createCollabGuest(o) {
       if (!keyCache.has(k)) keyCache.set(k, H.codeKeys(code, salt, o.scrypt || share.SCRYPT));
       return keyCache.get(k);
     };
+    let dropped = false; // une connexion refusée ou coupée (et non une réponse « inconnu »)
     const opened = await Promise.all(
       offers.map(async (of) => {
         try {
@@ -1386,6 +1390,7 @@ function createCollabGuest(o) {
           return { of, keys, open: r.json };
         } catch (e) {
           diag('collab', 'ouverture', of.address, e && e.message);
+          dropped = true;
           return null;
         }
       }),
@@ -1428,6 +1433,7 @@ function createCollabGuest(o) {
         }
       } catch (e) {
         diag('collab', 'preuve', e && e.message);
+        dropped = true;
         continue;
       }
       const e2 = r.json && r.json.error;
@@ -1452,7 +1458,7 @@ function createCollabGuest(o) {
         return { ticket, meta: box.meta ?? {}, people: Number(box.people) || 1, from: { address: of.address, port: of.port, internet: !!of.via, name: H.cleanDevice(box.name), host: cleanName(box.host, 'Hôte') } };
       }
     }
-    throw lastErr || err('not-found', MSG.notFound);
+    throw lastErr || (dropped ? err('refused', MSG.refused) : err('not-found', MSG.notFound));
   }
 
   /** Connexion « Upgrade » vers l'hôte ; résout avec le socket et les octets déjà lus. */

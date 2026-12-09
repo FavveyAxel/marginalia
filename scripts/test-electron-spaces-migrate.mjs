@@ -3,16 +3,16 @@
 // authentifié), pas de repère. Puis :
 //   1. arrêt brutal après l'écriture d'un fichier converti à côté de l'original (avant le renommage) ;
 //   2. arrêt brutal après le renommage du 2e fichier converti (conversion à moitié faite) ;
-//   3. arrêt brutal après la conversion de tous les fichiers, avant l'écriture de la base ;
 //   après chaque arrêt : AUCUN fichier illisible, chacun rend exactement son contenu d'origine ;
-//   4. déverrouillage normal : tout est converti, la capsule note la conversion (FILES_V2), les écrits
-//      s'ouvrent dans l'app, aucun reste de fichier temporaire ;
+//   4. déverrouillage normal : tout est converti, les écrits s'ouvrent dans l'app, aucun reste de
+//      fichier temporaire (la capsule ne note plus la conversion : un fichier MGLSPC1 qui s'ouvre avec la
+//      clé de son espace est accepté et converti, à tout moment) ;
 //   5. déverrouillage suivant : rien n'est réécrit (conversion faite une seule fois) ;
 //   6. pannes d'entrée-sortie qui ne sont pas des arrêts (MARGINALIA_E2E_FAULT) : lecture d'un fichier
 //      refusée (EBUSY), dossier illisible, copie convertie abîmée sur le disque avant sa relecture. Aucune
-//      n'est prise pour « déjà converti » : la conversion n'est PAS notée dans la capsule, les fichiers
-//      restent lisibles et identiques, et tout est converti au déverrouillage suivant. (Ce test échoue si
-//      l'on retire la vérification de la relecture, ou la prise en compte des erreurs de lecture.)
+//      n'abîme ni ne perd un fichier : chacun reste lisible et identique, celui qui a résisté reste à
+//      l'ancien format, et tout est converti au déverrouillage suivant. (Ce test échoue si l'on retire la
+//      vérification de la relecture.)
 // La conversion se fait en arrière-plan après le déverrouillage (spaces.status().busy).
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-migrate.mjs
 import { _electron as electron } from 'playwright-core';
@@ -153,18 +153,11 @@ try {
     return r;
   };
   const tmps = () => owned.flatMap((id) => walk(path.join(LIB, id))).filter((f) => f.rel.endsWith('.tmp')).map((f) => f.rel);
-  /** La capsule écrite note-t-elle la conversion des fichiers (FILES_V2) ? */
-  const capV2 = () => {
-    const i = K.openCapsuleInfo(sk, seed.prive, db().sealedSpaces[seed.prive]);
-    i.bytes.fill(0);
-    return (i.flags & K.FILES_V2) === K.FILES_V2;
-  };
 
   // ── 1. Arrêt avant le renommage ──
   ok(await launchToCrash('file-upgrade-tmp', () => unlockApi(seed.prive)), 'arrêt brutal : version convertie écrite à côté, avant le renommage');
   let c = check();
   ok(c.bad.length === 0 && c.v1 === plain.size, 'après l’arrêt : tous les fichiers lisibles, originaux intacts', c);
-  ok(!capV2(), 'capsule : conversion des fichiers pas notée');
   ok(tmps().length === 1 && tmps()[0].endsWith('.mgl2.tmp'), 'l’arrêt a bien eu lieu avec la version convertie à côté de l’original', tmps());
 
   // ── 2. Arrêt au milieu ──
@@ -172,12 +165,6 @@ try {
   c = check();
   ok(c.bad.length === 0 && c.v2 === 2 && c.v1 === plain.size - 2, 'après l’arrêt : deux fichiers convertis, les autres d’origine, tous lisibles et identiques', c);
   ok(tmps().length === 0, 'reste de l’arrêt précédent (fichier .tmp) retiré à la reprise', tmps());
-
-  // ── 3. Arrêt après les fichiers, avant la base ──
-  ok(await launchToCrash('capsule-reseal', () => unlockApi(seed.prive)), 'arrêt brutal : fichiers convertis, capsule pas encore écrite');
-  c = check();
-  ok(c.bad.length === 0 && c.v2 === plain.size, 'après l’arrêt : tous les fichiers convertis, lisibles et identiques', c);
-  ok(!capV2(), 'base inchangée : la conversion n’y est pas encore notée');
 
   // ── 4. Déverrouillage normal, par l'interface ──
   await launch();
@@ -189,7 +176,6 @@ try {
   ok(await idle(), 'entretien d’après déverrouillage terminé (en arrière-plan)');
   c = check();
   ok(c.bad.length === 0 && c.v2 === plain.size, 'conversion terminée : tous les fichiers au format MGLSPC2, identiques', c);
-  ok(capV2(), 'capsule : conversion des fichiers notée (FILES_V2)');
   ok(tmps().length === 0, 'aucun fichier temporaire laissé', tmps());
   const reads = await st(async (ids) => {
     const out = [];
@@ -230,10 +216,13 @@ try {
     c = check();
     ok(c.bad.length === 0, `${what} : tous les fichiers lisibles, chacun identique à l’origine`, c);
     ok(v1of(id), `${what} : ce fichier est resté à l’ancien format, intact`);
-    ok(!capV2(), `${what} : conversion PAS notée dans la capsule (sinon ce fichier serait refusé pour de bon)`);
     ok(tmps().length === 0, `${what} : aucune copie laissée`, tmps());
     const r6 = await st(async (id) => { try { const b = new Uint8Array(await window.marginalia.readFile(id, 'document.docx')); return b[0] === 0x50 && b[1] === 0x4b; } catch (e) { return String(e.message); } }, id);
     ok(r6 === true, `${what} : l’écrit s’ouvre dans l’app pendant la même session`, r6);
+    // La lecture relance la conversion en arrière-plan (la panne est toujours là) : on attend qu'elle
+    // se termine, puis on revérifie que rien n'a bougé.
+    ok(await idle(), `${what} : conversion relancée par la lecture, terminée`);
+    ok(v1of(id) && tmps().length === 0 && check().bad.length === 0, `${what} : après cette nouvelle tentative, fichier intact à l’ancien format, aucune copie laissée`, tmps());
     await quit();
     toLegacy(); // les autres fichiers ont été convertis : tout remis à l'ancien format pour la panne suivante
   }
@@ -242,7 +231,6 @@ try {
   ok(await idle(), 'entretien terminé');
   c = check();
   ok(c.bad.length === 0 && c.v2 === plain.size, 'reprise : tous les fichiers convertis, identiques', c);
-  ok(capV2(), 'reprise : conversion notée dans la capsule');
   ok(K.isSealed(fs.readFileSync(f0)) && !K.isLegacyFile(fs.readFileSync(f0)), 'le fichier d’abord illisible est converti');
   await quit();
   sk.fill(0);

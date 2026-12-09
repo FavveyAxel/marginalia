@@ -18,6 +18,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const vault = require('./vault.cjs');
 const spacesKit = require('./spaces.cjs');
 
@@ -91,17 +92,47 @@ function keepSk(k) {
   sk = k;
 }
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
+/**
+ * Contenu d'un MGLSPC1 qui est en fait une capsule d'espace (même enveloppe, même clé, sans emplacement) :
+ * JSON compressé d'un contenu d'espace. Jamais pris pour un fichier (il serait lu, puis converti).
+ */
+function capsuleLike(plain) {
+  let j;
+  try {
+    j = zlib.inflateRawSync(plain, { maxOutputLength: 64 * 1024 });
+  } catch (e) {
+    // Trop long pour être lu ici : seul le début compte.
+    if (!e || e.code !== 'ERR_BUFFER_TOO_LARGE') return false;
+    try {
+      j = zlib.inflateRawSync(plain.subarray(0, 4096), { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+    } catch {
+      return false;
+    }
+  }
+  const head = j.subarray(0, 4096).toString('latin1');
+  j.fill(0);
+  return /^\s*\{/.test(head) && /"(__mgl|books|drafts|wsItems|workspaces|highlights)"\s*:/.test(head);
+}
+/**
+ * Fichier d'un espace ouvert avec sa clé. MGLSPC2 : emplacement `ctx` vérifié. MGLSPC1 (sans
+ * emplacement) : accepté, sauf une capsule mise à la place d'un fichier.
+ */
+function openFile(k, wsId, b, ctx) {
+  const plain = spacesKit.open(k, wsId, b, ctx);
+  if (spacesKit.isLegacyFile(b) && capsuleLike(plain)) {
+    plain.fill(0);
+    const e = new Error('Fichier d’espace chiffré illisible (capsule mise à la place d’un fichier)');
+    e.code = 'MG_BADKEY';
+    throw e;
+  }
+  return plain;
+}
+/** Décisions de sortie d'un espace (voir main.cjs, sp.release) : HMAC de la clé maîtresse, par élément. */
+const releaseMac = (k, id) => crypto.createHmac('sha256', k).update('marginalia:release:' + id).digest('hex');
 const listOf = (set) => [...set];
 const ctxOf = (c) => (typeof c === 'string' ? c : undefined);
 
 /** Fichier MGLSPC1 (3.59) refusé : l'espace a été converti, un tel fichier a été mis là par quelqu'un d'autre. */
-function refuseLegacy(b) {
-  if (!spacesKit.isLegacyFile(b)) return;
-  const e = new Error('Fichier d’espace chiffré à l’ancien format, alors que cet espace a été converti : refusé.');
-  e.code = 'MG_BADKEY';
-  throw e;
-}
-
 function checkNew(pw) {
   try {
     vault.checkNewPassword(pw);
@@ -232,6 +263,11 @@ const ops = {
       old.bytes.fill(0);
     }
   },
+  /** Décisions de sortie d'un espace : [id, …] → HMAC de chacun (null : identifiant refusé). */
+  spReleaseMacs({ ids }) {
+    const k = needSk();
+    return (Array.isArray(ids) ? ids : []).map((id) => (spacesKit.isSpaceId(id) ? releaseMac(k, id) : null));
+  },
   /** Repères de génération : [[wsId, gen], …] → HMAC de chacun (voir spacesKit.genMac). */
   spGenMac({ pairs }) {
     const k = needSk();
@@ -244,12 +280,11 @@ const ops = {
   },
   /**
    * Fichier ouvert pour le rendu (retrait par poignée) ; `toMain` : fichier qui QUITTE l'espace (redevient
-   * commun) ; `v2only` : les fichiers de l'espace ont été convertis, un fichier MGLSPC1 est refusé.
+   * commun). Un fichier MGLSPC1 (sans emplacement) est accepté s'il s'ouvre avec la clé de l'espace :
+   * main.cjs le convertit aussitôt (voir reconcileItem).
    */
-  spOpenFile({ wsId, buf, ctx, toMain, v2only }) {
-    const b = asBuffer(buf);
-    if (v2only) refuseLegacy(b);
-    const plain = spacesKit.open(needSk(), wsId, b, ctxOf(ctx));
+  spOpenFile({ wsId, buf, ctx, toMain }) {
+    const plain = openFile(needSk(), wsId, asBuffer(buf), ctxOf(ctx));
     if (toMain) return exact(plain);
     return { rh: putReveal(plain) };
   },
@@ -262,13 +297,23 @@ const ops = {
       plain.fill(0);
     }
   },
-  spTransferFile({ from, to, buf, ctx, v2only }) {
+  /**
+   * Fichier qui passe d'un espace (ou de la quarantaine) à un autre, sans jamais être en clair hors d'ici :
+   * rescellé pour `to` avec son emplacement, rouvert et comparé avant d'être rendu. `hash` : empreinte du
+   * contenu en clair, que le processus principal compare à celle du fichier relu sur le disque.
+   */
+  spTransferFile({ from, to, buf, ctx }) {
     const k = needSk();
-    const b = asBuffer(buf);
-    if (v2only) refuseLegacy(b);
-    const plain = spacesKit.open(k, from, b, ctxOf(ctx));
+    if (typeof ctx !== 'string') throw new Error('Transfert : emplacement manquant');
+    const plain = openFile(k, from, asBuffer(buf), ctx);
     try {
-      return exact(spacesKit.seal(k, to, plain, ctxOf(ctx)));
+      const hash = sha256(plain);
+      const out = spacesKit.seal(k, to, plain, ctx);
+      const back = spacesKit.open(k, to, out, ctx);
+      const same = sha256(back) === hash;
+      back.fill(0);
+      if (!same) throw new Error('Transfert : vérification échouée');
+      return { buf: exact(out), hash };
     } finally {
       plain.fill(0);
     }
@@ -282,7 +327,7 @@ const ops = {
     const k = needSk();
     const b = asBuffer(buf);
     if (!spacesKit.isLegacyFile(b) || typeof ctx !== 'string') throw new Error('Conversion : fichier inattendu');
-    const plain = spacesKit.open(k, wsId, b);
+    const plain = openFile(k, wsId, b);
     try {
       const hash = sha256(plain);
       const out = spacesKit.seal(k, wsId, plain, ctx);
@@ -306,9 +351,9 @@ const ops = {
       plain.fill(0);
     }
   },
-  /** Marque publique (en-tête des fichiers) de la quarantaine des dossiers orphelins (voir main.cjs). */
-  spQuarantineMark({ wsId }) {
-    if (wsId !== QUARANTINE) throw new Error('Marque refusée');
+  /** Marque publique (en-tête des fichiers, ne révèle ni la clé ni l'id) d'un espace ou de la quarantaine. */
+  spMarkOf({ wsId }) {
+    if (wsId !== QUARANTINE && !spacesKit.isSpaceId(wsId)) throw new Error('Marque refusée');
     return exact(spacesKit.markOf(needSk(), wsId));
   },
   /** Contenu déposé pour un fichier qui n'appartient finalement à aucun espace (commun). */

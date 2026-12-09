@@ -1,19 +1,16 @@
 // Espaces chiffrés : chaque fichier scellé est lié à son emplacement et à son espace (Electron).
-// Espace converti (FILES_V2, d'emblée pour un espace chiffré par cette version) ; l'espace ouvert, on
-// remplace sur le disque le fichier de l'écrit A par :
+// L'espace ouvert, on remplace sur le disque le fichier de l'écrit A par :
 //   1. le fichier de l'écrit B du même espace (MGLSPC2, autre emplacement) ;
-//   2. le contenu de B rescellé au format MGLSPC1 (sans emplacement) avec la bonne clé ;
-//   3. la capsule de l'espace, puis la même sans génération ;
-//   4. le contenu de B scellé pour un autre espace, avec l'emplacement de A ;
-//   5. une ancienne version du fichier de A lui-même, MGLSPC1 ;
+//   2. la capsule de l'espace, puis la même sans génération (même enveloppe qu'un fichier MGLSPC1) ;
+//   3. le contenu de B scellé pour un autre espace, avec l'emplacement de A ;
 // chaque fois : lecture refusée, et rien n'est réécrit par-dessus. L'original remis : il se lit.
-// Puis, fichier MGLSPC1 dans un espace converti (version précédente utilisée entre-temps, ou fichier
-// substitué : impossible de trancher) :
-//   6. sans accord (réponse « Refuser ») : refusé, le message dit comment y revenir ; rien n'est écrit ;
-//   7. avec accord (« Convertir et ouvrir ») : le fichier, dans le dossier d'un élément de l'espace, est
-//      converti (lié à sa place) et s'ouvre, contenu identique ;
-//   8. même avec accord : un fichier de l'espace dans le dossier d'un élément COMMUN reste refusé, sans
-//      question, et n'est pas réécrit.
+// Fichiers MGLSPC1 (ancien format, sans emplacement), qui s'ouvrent avec la clé de l'espace :
+//   4. dans le dossier d'un élément de l'espace (version précédente utilisée entre-temps, dossier remis
+//      d'une copie) : lu, et converti aussitôt au format lié à sa place, sans question, contenu identique.
+//      Risque résiduel accepté (et vérifié tel quel ici) : un AUTRE texte du même espace, à l'ancien
+//      format, mis à cette place par quelqu'un qui a accès au disque, serait lu et converti de même ;
+//   5. dans le dossier d'un élément COMMUN (pas en cours de déplacement) : refusé, jamais réécrit, jamais
+//      mis en clair (ce serait du contenu de l'espace écrit en clair).
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-binding.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -52,6 +49,14 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const st = (fn, arg) => page.evaluate(fn, arg);
 const flush = async () => { await st(() => window.__store.getState().updateSettings({})); await wait(900); };
 const db = () => JSON.parse(fs.readFileSync(DB, 'utf8'));
+/** Entretien en arrière-plan terminé (fichier remis à sa place après une lecture). */
+async function idle() {
+  for (let i = 0; i < 300; i++) {
+    if (!(await st(async () => (await window.marginalia.spaces.status()).busy))) return true;
+    await wait(100);
+  }
+  return false;
+}
 const read = (id) => st(async (id) => {
   try {
     const b = new Uint8Array(await window.marginalia.readFile(id, 'document.docx'));
@@ -110,16 +115,15 @@ try {
 
   const swaps = [
     ['fichier de B (autre emplacement, même espace)', origB],
-    ['contenu de B rescellé en MGLSPC1 (sans emplacement)', K.seal(sk, seed.prive, plainB)],
     ['capsule de l’espace', Buffer.from(cap, 'base64')],
     ['capsule de l’espace sans génération', K.seal(sk, seed.prive, zlib.deflateRawSync(capInfo.bytes))],
     ['contenu de B scellé pour un autre espace, emplacement de A', K.seal(sk, 'autre-espace', plainB, `${seed.a}/document.docx`)],
-    ['ancienne version de A, MGLSPC1', K.seal(sk, seed.prive, plainA)],
   ];
   for (const [what, bytes] of swaps) {
     fs.writeFileSync(fileA, bytes);
     const r = await read(seed.a);
     ok(!r.ok, `à la place de A : ${what} → refusé`, r.ok ? r : r.error.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+    await idle();
     ok(fs.readFileSync(fileA).equals(bytes), `… et rien n’a été réécrit par-dessus (${what})`);
   }
   fs.writeFileSync(fileA, origA);
@@ -128,31 +132,40 @@ try {
   const b = await read(seed.b);
   ok(b.ok && b.pk, 'B n’a jamais été touché : lisible', b);
 
-  // ── 6. Fichier MGLSPC1 de A (son propre contenu) dans l'espace converti, sans accord ──
+  // ── 4. MGLSPC1 dans le dossier d'un élément de l'espace : lu, converti aussitôt, sans question ──
   const legacyA = K.seal(sk, seed.prive, plainA);
   fs.writeFileSync(fileA, legacyA);
-  const r6 = await read(seed.a);
-  ok(!r6.ok && /rouvrez l’espace/.test(r6.error), 'refusé sans accord, et le message dit comment y revenir', r6.ok ? r6 : r6.error.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
-  ok(fs.readFileSync(fileA).equals(legacyA), '… rien n’a été réécrit');
+  const r4 = await read(seed.a);
+  ok(r4.ok && r4.pk && r4.n === before.n, 'ancienne version de A, MGLSPC1 : lue', r4);
+  ok(await idle(), 'conversion faite en arrière-plan');
+  const nowA = fs.readFileSync(fileA);
+  ok(K.isSealed(nowA) && !K.isLegacyFile(nowA) && K.open(sk, seed.prive, nowA, `${seed.a}/document.docx`).equals(plainA), '… convertie au format lié à sa place, contenu identique');
+  // Risque résiduel accepté : un autre texte du même espace, MGLSPC1, à la place de A.
+  fs.writeFileSync(fileA, K.seal(sk, seed.prive, plainB));
+  const r4b = await read(seed.a);
+  ok(r4b.ok && r4b.n === plainB.length, 'risque accepté : contenu de B en MGLSPC1 à la place de A est lu (rien ne lie l’ancien format à sa place)', r4b);
+  await idle();
+  const swapped = fs.readFileSync(fileA);
+  ok(K.isSealed(swapped) && !K.isLegacyFile(swapped) && swapped.subarray(8, 16).equals(K.markOf(sk, seed.prive)), '… et converti, toujours scellé pour l’espace (jamais en clair)');
+  fs.writeFileSync(fileA, origA);
   await quit();
 
-  // ── 7. Avec accord : converti sur place, ouvert ──
-  await launch({ MARGINALIA_E2E_LEGACY_CONSENT: 'accept' });
+  // ── 5. MGLSPC1 de l'espace dans le dossier d'un élément commun : refusé, jamais en clair ──
+  await launch();
   ok((await st(({ ws, pw }) => window.marginalia.spaces.unlock(ws, pw), { ws: seed.prive, pw: PW })).ok === true, 'espace rouvert');
-  const r7 = await read(seed.a);
-  ok(r7.ok && r7.pk && r7.n === before.n, 'avec accord : le fichier s’ouvre', r7);
-  const nowA = fs.readFileSync(fileA);
-  ok(K.isSealed(nowA) && !K.isLegacyFile(nowA) && K.open(sk, seed.prive, nowA, `${seed.a}/document.docx`).equals(plainA), '… converti au format lié à sa place, contenu identique');
-
-  // ── 8. Même avec accord : fichier de l'espace dans le dossier d'un élément commun → refusé ──
+  await idle();
   const fileC = path.join(UD, 'library', seed.c, 'document.docx');
   const origC = fs.readFileSync(fileC);
   ok(!K.isSealed(origC), 'préparation : C est commun (fichier non scellé par l’espace)');
   const foreign = K.seal(sk, seed.prive, plainB);
   fs.writeFileSync(fileC, foreign);
-  const r8 = await read(seed.c);
-  ok(!r8.ok, 'fichier MGLSPC1 de l’espace dans un élément commun : refusé même avec accord', r8.ok ? r8 : r8.error.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
-  ok(fs.readFileSync(fileC).equals(foreign), '… et pas réécrit');
+  const r5 = await read(seed.c);
+  ok(!r5.ok, 'fichier MGLSPC1 de l’espace dans un élément commun : refusé', r5.ok ? r5 : r5.error.replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+  await st(() => window.__store.getState().createWorkspace('Un enregistrement de plus'));
+  await flush();
+  await flush();
+  await idle();
+  ok(fs.readFileSync(fileC).equals(foreign), '… pas réécrit, pas mis en clair (après un enregistrement et l’entretien)');
   fs.writeFileSync(fileC, origC);
   await quit();
   capInfo.bytes.fill(0);

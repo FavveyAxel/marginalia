@@ -7,23 +7,46 @@
 //   3. cette version rouvre : contenu de la version précédente intact, tous les écrits lisibles (le
 //      fichier écrit par la version précédente aussi : elle écrit déjà du MGLSPC2) ; l'écart avec le
 //      repère est signalé avec la bonne explication (version précédente, ou copie plus ancienne), une
-//      fois ; capsule rescellée au-dessus du repère, conversion des fichiers notée de nouveau ;
+//      fois ; capsule rescellée au-dessus du repère, fichiers toujours MGLSPC2 (le drapeau FILES_V2
+//      n'a plus d'effet : un fichier de l'ancien format qui s'ouvre avec la clé de son espace est lu et
+//      converti sur-le-champ, quel que soit ce drapeau) ;
 //   4. ouverture suivante : sans avertissement.
-// MARGINALIA_OLD_ROOT : dossier d'une version précédente construite (electron/, dist/, node_modules/),
-// par exemple une extraction de bd0055e. Absent : test sauté.
-// Prérequis : npx vite build ; Xvfb. Lancer : MARGINALIA_OLD_ROOT=… xvfb-run -a node scripts/test-electron-spaces-downgrade.mjs
+// MARGINALIA_OLD_ROOT : dossier d'une version précédente construite (electron/, dist/, node_modules/).
+// Absent : le test la construit lui-même (git archive de MARGINALIA_OLD_REF, bd0055e par défaut, dans un
+// dossier temporaire, node_modules lié, npx vite build). Impossible à construire : ÉCHEC (jamais sauté).
+// Prérequis : npx vite build ; Xvfb ; git. Lancer : xvfb-run -a node scripts/test-electron-spaces-downgrade.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-const OLD = process.env.MARGINALIA_OLD_ROOT ? path.resolve(process.env.MARGINALIA_OLD_ROOT) : '';
-if (!OLD || !fs.existsSync(path.join(OLD, 'dist', 'index.html'))) {
-  console.log('SAUTÉ : MARGINALIA_OLD_ROOT ne désigne pas une version précédente construite.');
-  process.exit(0);
+let OLD = process.env.MARGINALIA_OLD_ROOT ? path.resolve(process.env.MARGINALIA_OLD_ROOT) : '';
+let builtOld = '';
+if (!OLD) {
+  const ref = process.env.MARGINALIA_OLD_REF || 'bd0055e';
+  builtOld = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-old-'));
+  try {
+    const tar = path.join(builtOld, 'src.tar');
+    execFileSync('git', ['archive', '-o', tar, ref], { cwd: ROOT, stdio: 'ignore' });
+    execFileSync('tar', ['-xf', tar, '-C', builtOld], { stdio: 'ignore' });
+    fs.rmSync(tar);
+    fs.symlinkSync(fs.realpathSync(path.join(ROOT, 'node_modules')), path.join(builtOld, 'node_modules'));
+    console.log(`Version précédente (${ref}) construite dans ${builtOld}…`);
+    execFileSync('npx', ['vite', 'build'], { cwd: builtOld, stdio: 'ignore', timeout: 600000 });
+    OLD = builtOld;
+  } catch (e) {
+    console.log(`ÉCHEC version précédente (${ref}) impossible à construire — ${e && e.message}`);
+    fs.rmSync(builtOld, { recursive: true, force: true });
+    process.exit(1);
+  }
+}
+if (!fs.existsSync(path.join(OLD, 'dist', 'index.html'))) {
+  console.log(`ÉCHEC MARGINALIA_OLD_ROOT (${OLD}) ne désigne pas une version précédente construite (dist/index.html absent).`);
+  process.exit(1);
 }
 const K = require(path.join(ROOT, 'electron/spaces.cjs'));
 const ok = (c, m, extra = '') => {
@@ -143,7 +166,8 @@ try {
   const r3 = await readAll([...seed.drafts, added]);
   ok(r3.every((x) => x === true), 'tous les écrits se lisent, celui écrit par la version précédente aussi', r3);
   const i3 = info();
-  ok(!i3.legacy && i3.gen > i1.gen && (i3.flags & K.FILES_V2) && JSON.parse(fs.readFileSync(ANCHOR, 'utf8')).gens[seed.prive].n === i3.gen, 'capsule rescellée au-dessus du repère, conversion notée de nouveau, repère à jour', { gen: i3.gen, flags: i3.flags });
+  ok(!i3.legacy && i3.gen > i1.gen && JSON.parse(fs.readFileSync(ANCHOR, 'utf8')).gens[seed.prive].n === i3.gen, 'capsule rescellée au-dessus du repère, repère à jour', { gen: i3.gen, flags: i3.flags });
+  ok(fmt(added) === 'v2' && seed.drafts.every((id) => fmt(id) === 'v2'), 'fichiers toujours MGLSPC2', [added, ...seed.drafts].map(fmt));
   await quit();
 
   // ── 4. Ouverture suivante ──
@@ -166,5 +190,6 @@ try {
 } finally {
   await quit();
   fs.rmSync(home, { recursive: true, force: true });
+  if (builtOld) fs.rmSync(builtOld, { recursive: true, force: true });
 }
 console.log(process.exitCode ? '\nDes vérifications ont échoué.' : '\nToutes les vérifications sont passées.');

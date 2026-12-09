@@ -1,9 +1,9 @@
 // Espaces chiffrés : un fichier qu'on ne peut pas lire n'arrête que son élément (Electron, de bout en bout).
 // Pannes d'entrée-sortie simulées (MARGINALIA_E2E_FAULT : lecture refusée, EBUSY), pas des arrêts :
 //   1. un écrit sort de l'espace alors que son fichier est illisible : l'enregistrement se fait quand même
-//      (le reste est écrit), l'écrit reste scellé dans l'espace et lisible tant qu'il est ouvert, la
-//      personne est prévenue avec le titre de l'écrit ; panne passagère : l'enregistrement suivant le
-//      fait sortir ;
+//      (le reste est écrit), l'écrit n'a plus de propriétaire mais reste noté « à déplacer » dans la base
+//      (spacePending) et son fichier reste scellé, lisible depuis l'interface ; la personne est prévenue
+//      avec le titre de l'écrit ; panne passagère : l'enregistrement suivant finit le déplacement ;
 //   2. panne qui dure jusqu'à la fermeture : au lancement suivant, le déverrouillage le fait sortir ;
 //   3. retrait du chiffrement avec un fichier illisible : refusé AVANT toute écriture (l'espace reste
 //      chiffré, la base n'a pas changé), la personne sait quel écrit bloque ; sans panne : retiré.
@@ -112,10 +112,10 @@ try {
   await st(() => window.__store.getState().createWorkspace('Travail commun après la panne'));
   await flush();
   await flush();
-  ok(await bodyHas(/pas pu changer d’espace : « Alpha »/), 'la personne est prévenue, avec le titre de l’écrit', await st(() => document.body.innerText.match(/[^\n]*changer d’espace[^\n]*/g)));
+  ok(await bodyHas(/pas encore pu changer de place : « Alpha »\. Un de ses fichiers ne peut pas être lu pour l’instant \(EBUSY\)\. Rien n’est perdu/), 'la personne est prévenue, avec le titre de l’écrit et la vraie cause', await st(() => document.body.innerText.match(/[^\n]*changer de place[^\n]*/g)));
   ok(!(await bodyHas(/Enregistrement impossible/)), 'pas d’« Enregistrement impossible » : l’enregistrement s’est fait');
   ok(db().workspaces.some((w) => w.name === 'Travail commun après la panne'), 'le reste de l’enregistrement est sur le disque');
-  ok(sealedFor(seed.a, seed.prive) && db().spaceOwners[seed.a] === seed.prive, 'l’écrit qui n’a pas pu sortir : toujours scellé, toujours noté à l’espace');
+  ok(sealedFor(seed.a, seed.prive) && !db().spaceOwners[seed.a] && (db().spacePending || []).includes(seed.a), 'l’écrit qui n’a pas pu sortir : fichier toujours scellé, l’écrit commun et noté « en cours » dans la base (reprise après un arrêt)', { owner: db().spaceOwners[seed.a], pending: db().spacePending });
   const r1 = await read(seed.a);
   ok(r1.ok && r1.pk, 'il reste lisible pendant que l’espace est ouvert', r1);
   // Enregistrement suivant : la panne est passée, l'écrit sort.
@@ -134,7 +134,7 @@ try {
   await leave(seed.prive, seed.b);
   await flush();
   await flush();
-  ok(await bodyHas(/pas pu changer d’espace : « Beta modifié »/), 'prévenue, avec le titre', await st(() => document.body.innerText.match(/[^\n]*changer d’espace[^\n]*/g)));
+  ok(await bodyHas(/pas encore pu changer de place : « Beta modifié »/), 'prévenue, avec le titre', await st(() => document.body.innerText.match(/[^\n]*changer de place[^\n]*/g)));
   ok(sealedFor(seed.b, seed.prive), 'l’écrit reste scellé dans l’espace');
   await quit();
   await launch();
@@ -155,7 +155,7 @@ try {
   await page.fill('[data-testid="space-decrypt-dialog"] [data-testid="space-password"]', PW);
   await page.click('[data-testid="space-decrypt-go"]');
   await page.waitForSelector('[data-testid="space-error"]', { timeout: 20000 });
-  ok(await bodyHas(/n’a pas été retiré : un fichier ne peut pas être lu : « Gamma »/), 'retrait refusé, la personne sait quel écrit bloque', await st(() => document.body.innerText.match(/[^\n]*pas été retiré[^\n]*/g)));
+  ok(await bodyHas(/n’a pas été retiré : un fichier ne peut pas être rendu lisible : « Gamma » \(EBUSY\)/), 'retrait refusé, la personne sait quel écrit bloque', await st(() => document.body.innerText.match(/[^\n]*pas été retiré[^\n]*/g)));
   await wait(500);
   ok(db().sealedSpaces && db().sealedSpaces[seed.prive] && JSON.parse(dbBefore).sealedSpaces[seed.prive] && sealedFor(seed.c, seed.prive), 'l’espace reste chiffré : capsule dans la base, écrit scellé');
   ok(!JSON.stringify(db().drafts || []).includes('Gamma'), 'rien du contenu de l’espace n’est passé en clair dans la base');

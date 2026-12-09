@@ -128,20 +128,70 @@ function trackConnections(server, { perAddress = 24, total = 96 } = {}) {
  * délais (muette ou en-têtes inachevés depuis 250 ms, requête de plus de 500 ms, ouverte depuis plus de
  * 3 s) et que les provenances plus chargées n'offrent pas de victime d'abord ; le client réessaie.
  * Délais courts : des attaquants qui se reconnectent dès qu'on les coupe gardent leurs connexions jeunes.
- * Mesuré aux réglages par défaut (scripts de revue, connexions renouvelées toutes les 2,5 s) : en-têtes
- * inachevés, 32 adresses × 16 : 8 essais sur 8 (1 s au lieu de 250 ms : 5 sur 8) ; corps jamais envoyé,
- * 17 × 16 et 32 × 16 : 8 sur 8 (busyMs 1 s : 5 sur 6 à 32 × 16). Risque résiduel : plusieurs de ces
- * attaques à la fois (≈ 40 adresses, 670 connexions pour 256 places, renouvelées en 100 ms) gardent toutes
- * les places assez jeunes pour qu'aucune ne soit évinçable, et les nouveaux appareils sont refusés tant
- * que cela dure ; au-delà d'environ un millier d'adresses, c'est le processeur qui cède. Flux iroh (Internet, relais possible, pertes QUIC) : délais `iroh`.
+ * Débit d'ouverture par adresse du réseau local (`connectRate`, CONNECT_RATE) : 16 connexions d'un coup,
+ * puis 2 par seconde. Au-delà, la nouvelle connexion est refusée tout de suite : elle ne prend pas de
+ * place, n'évince personne et ne coûte pas de jeton. Un appareil honnête en ouvre quelques-unes par essai
+ * (bonjour, ouverture, preuve, réessais, données, reprise et canal toutes les 2 s au pire) : il n'atteint
+ * jamais ce débit. Les connexions déjà authentifiées n'y sont pas soumises, ni cet ordinateur lui-même
+ * (127.0.0.1, ::1), ni les flux iroh (identités jetables, bornés par collab-iroh.cjs). Table de 4096
+ * adresses au plus ; une entrée dont le seau est de nouveau plein est retirée en passant.
+ * Sans ce débit, une seule attaque suffisait : 17 adresses × 16 connexions (272 pour 256 places) rouvertes
+ * avant 250 ms (connexions muettes, environ 1 400 par seconde), ou requêtes enchaînées sur des connexions
+ * gardées ouvertes moins de 3 s, gardaient toutes les places jeunes : 0 essai honnête sur 5.
+ * Mesuré aux réglages par défaut avec ce débit (scripts de revue, 5 essais par cas, envoi et travail à
+ * plusieurs) : connexions muettes ou corps jamais envoyé rouverts toutes les 200 ms, 17 × 16 et 24 × 16,
+ * 5 sur 5 ; les trois sortes mêlées, 42 × 16 (100 et 200 ms), 5 sur 5 ; chacune des trois, et les trois
+ * mêlées, à 200 adresses × 16 : 5 sur 5 (souvent en 1 à 5 s : retransmissions TCP, file d'attente du noyau
+ * pleine) ; requêtes enchaînées, 43 × 16 : 5 sur 5. Risque résiduel : chaque adresse garde jusqu'à
+ * 2 × 3 s = 6 connexions qui enchaînent les requêtes sans être évinçables (âge < `keepMs`) ; vers
+ * 48 adresses (≈ 290 connexions jeunes pour 256 places), des essais honnêtes échouent (48 adresses : 4 sur 5
+ * pour l'envoi, 5 sur 5 pour le travail à plusieurs ; 64 adresses : 3 sur 5) ; le client dit alors « trouvé,
+ * mais n'a pas pu répondre, réessayez » (ou, adresse saisie, « ne répond pas »). Connexions muettes ou
+ * corps jamais envoyé : il faudrait environ 512 et 256 adresses (2 par seconde × 250 ou 500 ms), à l'échelle
+ * où le processeur cède de toute façon (vers un millier d'adresses).
+ * Flux iroh (Internet, relais possible, pertes QUIC) : délais `iroh`.
  * Plusieurs appareils derrière une même adresse (box, NAT) ont `perAddress` places à eux tous.
  * Renvoie l'ensemble des connexions ouvertes, avec grant(sock) et stats().
  */
 const GUARD_LAN = { quietMs: 250, partialMs: 250, busyMs: 500, keepMs: 3000, headersMs: 2000, bodyMs: 5000 };
 const GUARD_IROH = { quietMs: 1000, partialMs: 1000, busyMs: 2000, keepMs: 5000, headersMs: 10000, bodyMs: 15000 };
-function guardConnections(server, { perAddress = 16, preTotal = 256, total = 1024, iroh = {}, ...lan } = {}) {
+// Débit d'ouverture par adresse du réseau local : `burst` connexions d'un coup, puis `perSec` par seconde ;
+// `table` adresses suivies au plus.
+const CONNECT_RATE = { burst: 16, perSec: 2, table: 4096 };
+// Cet ordinateur lui-même : hors débit (un programme local a de toute façon accès aux fichiers).
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+function guardConnections(server, { perAddress = 16, preTotal = 256, total = 1024, iroh = {}, connectRate = {}, ...lan } = {}) {
   const LAN = { ...GUARD_LAN, ...lan };
   const IROH = { ...GUARD_IROH, ...iroh };
+  const rate = connectRate ? { ...CONNECT_RATE, ...connectRate } : null;
+  // Seaux de jetons par adresse ; ordre de la Map : la moins récemment vue d'abord.
+  const buckets = new Map();
+  let rateRefused = 0;
+  const refill = (b, now) => {
+    b.tokens = Math.min(rate.burst, b.tokens + (Math.max(0, now - b.t) * rate.perSec) / 1000);
+    b.t = now;
+  };
+  /** Nouvelle connexion de l'adresse `a` : dans son débit (un jeton pris), ou refusée (aucun jeton pris). */
+  const admit = (a, now) => {
+    if (!rate || LOOPBACK.has(a)) return true;
+    let b = buckets.get(a);
+    if (b) {
+      buckets.delete(a);
+      refill(b, now);
+    } else b = { tokens: rate.burst, t: now };
+    buckets.set(a, b);
+    // Entrées périmées (seau de nouveau plein : comme une adresse jamais vue) retirées en passant ; table
+    // pleine : la moins récemment vue sort (il faudrait plus de `table` adresses pour en profiter).
+    for (let k = 0; k < 2 && buckets.size > 1; k++) {
+      const [oa, ob] = buckets.entries().next().value;
+      if (oa === a || ob.tokens + ((now - ob.t) * rate.perSec) / 1000 < rate.burst) break;
+      buckets.delete(oa);
+    }
+    if (buckets.size > rate.table) buckets.delete(buckets.keys().next().value);
+    if (b.tokens < 1) return false;
+    b.tokens -= 1;
+    return true;
+  };
   const sockets = new Set();
   const info = new Map(); // connexion → { a, at (début de l'état), opened, granted, busy, base, d, timer }
   const pre = new Map(); // provenance → connexions d'avant l'accès
@@ -192,6 +242,11 @@ function guardConnections(server, { perAddress = 16, preTotal = 256, total = 102
     // Flux iroh (Internet, pair à pair) : compté par pair distant, il n'a pas d'adresse IP.
     const a = sock.mgInternet ? `iroh:${sock.mgInternet}` : String(sock.remoteAddress || '');
     const now = Date.now();
+    // Au-delà de son débit, une adresse est refusée tout de suite : ni place prise, ni éviction.
+    if (!sock.mgInternet && !admit(a, now)) {
+      rateRefused++;
+      return void sock.destroy();
+    }
     const mine = pre.get(a)?.size || 0;
     let victim = null;
     if (mine >= perAddress) victim = victimOf(a, now);
@@ -244,7 +299,7 @@ function guardConnections(server, { perAddress = 16, preTotal = 256, total = 102
     unPre(sock, i);
     sock.mgGrant?.(); // flux iroh : le pair est authentifié (collab-iroh.cjs ne le coupe plus)
   };
-  sockets.stats = () => ({ total: sockets.size, pre: preCount, sources: pre.size });
+  sockets.stats = () => ({ total: sockets.size, pre: preCount, sources: pre.size, rateRefused, rateTable: buckets.size });
   return sockets;
 }
 
@@ -926,4 +981,4 @@ function createSender(o) {
   return { start, stop, info, isOpen: () => !!s };
 }
 
-module.exports = { createReceiver, createSender, isLocalAddress, hostHeaderOk, trackConnections, guardConnections, GUARD_LAN, GUARD_IROH, lanAddresses, cleanName, ACCEPT_EXT };
+module.exports = { createReceiver, createSender, isLocalAddress, hostHeaderOk, trackConnections, guardConnections, GUARD_LAN, GUARD_IROH, CONNECT_RATE, lanAddresses, cleanName, ACCEPT_EXT };

@@ -6,16 +6,22 @@
 //  C. connexions (wifi.cjs, guardConnections) : délai des en-têtes, éviction des connexions muettes puis
 //     aux en-têtes inachevés (un octet n'achète pas la place), client lent servi, plafond par adresse ;
 //     une connexion authentifiée sort du compte ;
+//  C bis. débit d'ouverture par adresse : un appareil honnête n'est jamais refusé ; au-delà du débit, refus
+//     immédiat sans place ni éviction ni jeton pris ; 127.0.0.1 et connexions authentifiées hors débit ;
+//     table bornée, entrées périmées retirées ;
+//  C ter. côté client : « trouvé, mais n'a pas pu répondre » seulement si l'indice correspondait (preuve
+//     coupée) ; ouverture coupée ou offre morte avec un code faux → « introuvable », délai de 10 s gardé ;
 //  D. de bout en bout, réglages de production (aucun délai raccourci) : un vrai destinataire et un vrai
 //     invité réussissent du premier coup pendant qu'un attaquant renouvelle sans cesse des /open (16
 //     adresses), des connexions muettes (4 adresses × 16) et des preuves fausses (64 adresses), avec, tour
 //     à tour, des connexions qui envoient un octet (16 × 16, renouvelées toutes les 2,5 s) puis des requêtes
-//     au corps jamais envoyé (17 × 16, idem) ;
+//     au corps jamais envoyé (17 × 16, idem), puis les deux à la fois ;
 //  E. seau global VIDÉ (débit réduit à 10 par seconde pour le vider avec 200 adresses) : débit vérifié
 //     mesuré, code jamais fermé, et un vrai destinataire passe dès que l'attaque cesse (risque résiduel).
 // Ports 6136 à 6139. Lancer : node scripts/test-net-dos.mjs
 import path from 'node:path';
 import net from 'node:net';
+import dgram from 'node:dgram';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -260,6 +266,195 @@ const get = (port, src, p = '/') =>
   await new Promise((r) => srv.close(r));
 }
 
+// ═════════════ C bis. Débit d'ouverture par adresse ═════════════
+{
+  const mk = (opts) => {
+    const box = {};
+    box.srv = http.createServer((req, res) => {
+      if (req.url === '/grant') box.sockets.grant(req.socket);
+      res.writeHead(200, { connection: 'keep-alive' });
+      res.end('ok');
+    });
+    box.sockets = W.guardConnections(box.srv, opts);
+    return box;
+  };
+  const listen = (b) => new Promise((r) => b.srv.listen(6136, '127.0.0.1', r));
+  const close = (b) => new Promise((r) => (b.srv.closeAllConnections?.(), b.srv.close(r)));
+  ok(W.CONNECT_RATE.burst === 16 && W.CONNECT_RATE.perSec === 2 && W.CONNECT_RATE.table === 4096, 'débit par défaut : 16 d’un coup, puis 2 par seconde ; 4096 adresses suivies au plus', W.CONNECT_RATE);
+
+  // Appareil honnête, réglages de production : recherche (bonjour, ouverture, preuve, réessais, données),
+  // puis reconnexions d'un invité (reprise + canal toutes les secondes, 8 s), puis nouvelle recherche.
+  {
+    const b = mk();
+    await listen(b);
+    const codes = [];
+    for (let i = 0; i < 8; i++) codes.push(await get(6136, '127.0.0.40'));
+    for (let s = 0; s < 8; s++) {
+      codes.push(await get(6136, '127.0.0.40'), await get(6136, '127.0.0.40'));
+      await wait(1000);
+    }
+    for (let i = 0; i < 8; i++) codes.push(await get(6136, '127.0.0.40'));
+    ok(codes.length === 32 && codes.every((c) => c === 200) && b.sockets.stats().rateRefused === 0, 'appareil honnête (8 requêtes, 8 s de reconnexions à 2 par seconde, 8 requêtes) : jamais refusé', { codes: codes.filter((c) => c !== 200).length, st: b.sockets.stats() });
+    await close(b);
+  }
+
+  // Au-delà de son débit : refusée tout de suite, sans place ni éviction, sans jeton pris ; les autres
+  // adresses, cet ordinateur (127.0.0.1) et les connexions authentifiées n'en souffrent pas.
+  {
+    const b = mk({ perAddress: 16, preTotal: 20, total: 64, quietMs: 100 });
+    await listen(b);
+    const y = await idle(6136, '127.0.0.31', 4);
+    const x = await idle(6136, '127.0.0.30', 16);
+    await wait(150); // toutes muettes depuis plus de quietMs : évinçables
+    const r0 = b.sockets.stats().rateRefused;
+    const over = await idle(6136, '127.0.0.30', 5);
+    await wait(50);
+    ok(alive(over).length === 0 && b.sockets.stats().rateRefused - r0 === 5, 'au-delà de 16 d’un coup : les 5 suivantes refusées tout de suite', b.sockets.stats());
+    ok(alive(x).length === 16 && alive(y).length === 4 && b.sockets.stats().pre === 20, 'connexions refusées pour débit : aucune place prise, aucune connexion évincée (ni de l’adresse, ni d’une autre)', { x: alive(x).length, y: alive(y).length, st: b.sockets.stats() });
+    for (const s of x) s.destroy();
+    const z = await idle(6136, '127.0.0.32', 4);
+    await wait(50);
+    ok(alive(z).length === 4, 'une autre adresse n’en souffre pas', alive(z).length);
+    for (const s of [...y, ...z]) s.destroy();
+    // Refus répétés : ils ne coûtent pas de jeton ; 600 ms plus tard (2 par seconde), une connexion passe.
+    await wait(50);
+    for (let i = 0; i < 6; i++) await idle(6136, '127.0.0.30', 5);
+    await wait(600);
+    const again = await idle(6136, '127.0.0.30', 1);
+    await wait(50);
+    ok(alive(again).length === 1, 'après une rafale de refus, une connexion passe au rythme du débit (un refus ne coûte rien)', b.sockets.stats());
+    for (const s of again) s.destroy();
+    const r1 = b.sockets.stats().rateRefused;
+    const lo = [];
+    for (let i = 0; i < 30; i++) lo.push(await get(6136, '127.0.0.1'));
+    const loRefused = b.sockets.stats().rateRefused;
+    ok(lo.every((c) => c === 200) && loRefused === r1, 'cet ordinateur (127.0.0.1) : hors débit (30 requêtes d’affilée servies)', { lo: lo.filter((c) => c !== 200).length, st: b.sockets.stats() });
+    // Connexion authentifiée d'une adresse ensuite au-delà de son débit : elle continue de servir.
+    const ka = new http.Agent({ keepAlive: true, maxSockets: 1, localAddress: '127.0.0.33' });
+    const ask = () => new Promise((res) => http.get({ host: '127.0.0.1', port: 6136, path: '/grant', agent: ka }, (x2) => (x2.resume(), x2.on('end', () => res(x2.statusCode)))).on('error', () => res(0)));
+    const g1 = await ask();
+    const flood = [];
+    for (let i = 0; i < 3; i++) flood.push(...(await idle(6136, '127.0.0.33', 8)));
+    await wait(100);
+    const flooded = b.sockets.stats().rateRefused - loRefused;
+    const g2 = await ask();
+    ok(g1 === 200 && g2 === 200 && flooded > 0, 'connexion authentifiée : jamais touchée par le débit de son adresse', { g1, g2, flooded });
+    for (const s2 of flood) s2.destroy();
+    ka.destroy();
+    await close(b);
+  }
+
+  // Table bornée : au plus `table` adresses ; les entrées périmées (seau de nouveau plein) sont retirées.
+  {
+    const b = mk({ perAddress: 4, preTotal: 64, total: 128, connectRate: { table: 8 } });
+    await listen(b);
+    const many = [];
+    for (let i = 0; i < 20; i++) many.push(...(await idle(6136, `127.0.1.${i + 1}`, 1)));
+    ok(b.sockets.stats().rateTable === 8, '20 adresses, table de 8 : 8 suivies au plus', b.sockets.stats());
+    for (const s of many) s.destroy();
+    await close(b);
+    const e = mk({ perAddress: 4, preTotal: 64, total: 128, connectRate: { burst: 2, perSec: 20 } });
+    await listen(e);
+    const old = [];
+    for (let i = 0; i < 5; i++) old.push(...(await idle(6136, `127.0.2.${i + 1}`, 1)));
+    const before = e.sockets.stats().rateTable;
+    await wait(200); // seaux de nouveau pleins (2 jetons à 20 par seconde : 100 ms)
+    for (let i = 0; i < 3; i++) old.push(...(await idle(6136, `127.0.3.${i + 1}`, 1)));
+    ok(before === 5 && e.sockets.stats().rateTable <= 4, 'entrées périmées retirées en passant (5 anciennes adresses, 3 nouvelles : 4 suivies au plus)', { before, after: e.sockets.stats().rateTable });
+    for (const s of old) s.destroy();
+    await close(e);
+  }
+}
+
+// ═════════════ C ter. Connexion refusée ou coupée ≠ « aucun envoi avec ce code » ═════════════
+// « Trouvé » seulement si l'indice correspondait au code (étape de la preuve) ; une ouverture sans réponse ne
+// dit rien du code : « introuvable pour l'instant, vérifiez le code ou réessayez », délai de 10 s gardé.
+for (const [kind, mg, prefix] of [['envoi', 'share!', '/mg-share/v2/'], ['session', 'collab!', '/mg-collab/v2/']]) {
+  for (const mode of ['ouverture coupée', 'ouverture inconnue (404)', 'preuve coupée (indice juste)']) {
+    const code = S.code.newCode();
+    const id = crypto.randomBytes(12);
+    const salt = crypto.randomBytes(16);
+    const keys = await H.codeKeys(code, salt, COST);
+    const srv = http.createServer((req, res) => {
+      const reply = (st, o) => (res.writeHead(st, { 'content-type': 'application/json' }), res.end(JSON.stringify(o)));
+      if (req.url === prefix + 'hello') return void reply(200, { mg, v: 2, id: H.b64(id), port: 6136, salt: H.b64(salt) });
+      if (mode === 'ouverture coupée') return void req.socket.destroy();
+      if (mode === 'ouverture inconnue (404)') return void reply(404, { error: 'route' });
+      if (req.url === prefix + 'open') return void (req.resume(), req.on('end', () => reply(200, { state: 'open', hs: 'x', challenge: H.b64(crypto.randomBytes(32)), eph: H.b64(H.x25519().pub), hint: H.hintOf(keys, id, H.canonicalN(id)) })));
+      req.socket.destroy();
+    });
+    await new Promise((r) => srv.listen(6136, '127.0.0.1', r));
+    let e, wl = 0;
+    if (mg === 'share!') e = await errOf(S.createShareReceiver({ scrypt: COST, udpPort: 6138, targets: () => ['127.0.0.1'] }).findShare(code, { manualAddress: '127.0.0.1:6136' }));
+    else {
+      const g = C.createCollabGuest({ emit: () => {}, scrypt: COST });
+      e = await errOf(g.find(code, { manualAddress: '127.0.0.1:6136', profile: { name: 'L' } }));
+      wl = g.waitLeft();
+    }
+    const tenS = mg === 'collab!' ? wl === 10 : true;
+    if (mode === 'ouverture coupée') ok(e && e.code === 'not-found' && /pour l’instant.*Vérifiez le code, ou réessayez/.test(e.message) && !/trouvée?, mais/.test(e.message) && tenS, `${kind}, ${mode} : « introuvable pour l’instant, vérifiez le code ou réessayez », jamais « trouvé »${mg === 'collab!' ? ' (délai de 10 s gardé)' : ''}`, e && [e.code, e.message, wl]);
+    else if (mode === 'ouverture inconnue (404)') ok(e && e.code === 'not-found' && !/pour l’instant/.test(e.message) && tenS, `${kind}, ${mode} : toujours « introuvable »`, e && [e.code, e.message, wl]);
+    else ok(e && e.code === 'refused' && /a été trouvée?, mais/.test(e.message) && wl === 0, `${kind}, ${mode} : « trouvé, mais n’a pas pu répondre, réessayez »${mg === 'collab!' ? ' (sans délai de 10 s)' : ''}`, e && [e.code, e.message, wl]);
+    await new Promise((r) => (srv.closeAllConnections?.(), srv.close(r)));
+  }
+}
+// Code mal saisi, et un autre ordinateur du réseau qui annonce une offre mais coupe toute connexion (scripts
+// de revue, mask.mjs) : jamais « trouvé » ; le bon code passe toujours.
+{
+  const dead = net.createServer((s) => s.destroy());
+  await new Promise((r) => dead.listen(6136, '127.0.0.9', r));
+  const send0 = dgram.Socket.prototype.send;
+  dgram.Socket.prototype.send = function (buf, ...rest) {
+    try {
+      const q = JSON.parse(Buffer.from(buf).toString());
+      if ((q.mg === 'share?' || q.mg === 'collab?') && q.v === 2) {
+        const mg = q.mg === 'share?' ? 'share!' : 'collab!';
+        setTimeout(() => this.emit('message', Buffer.from(JSON.stringify({ mg, v: 2, id: H.b64(crypto.randomBytes(12)), salt: H.b64(crypto.randomBytes(16)), port: 6136 })), { address: '127.0.0.9', port: 6135 }), 5);
+      }
+    } catch {
+      /* pas une demande de découverte */
+    }
+    return send0.call(this, buf, ...rest);
+  };
+  // Code faux dont l'indice (4 bits) diffère de celui du bon code : sinon la preuve répondrait « code incorrect ».
+  const wrongFor = async (port, prefix, right) => {
+    const h = await new Promise((res) => http.get({ host: '127.0.0.1', port, path: prefix + 'hello' }, (x) => { let d = ''; x.on('data', (c) => (d += c)); x.on('end', () => res(JSON.parse(d))); }));
+    const id = Buffer.from(h.id, 'base64url');
+    const salt = Buffer.from(h.salt, 'base64url');
+    const hintFor = async (c) => H.hintOf(await H.codeKeys(c, salt, COST), id, H.canonicalN(id));
+    const good = await hintFor(right);
+    for (;;) {
+      const c = S.code.newCode();
+      if (c !== right && (await hintFor(c)) !== good) return c;
+    }
+  };
+  const snd = S.createShareSender({ emit: () => {}, port: 6137, udpPort: 6138, scrypt: COST });
+  const st = await snd.start({ bytes: Buffer.from('x'), meta: { title: 't' } });
+  const wrong = await wrongFor(st.port, '/mg-share/v2/', st.code);
+  const rcv = S.createShareReceiver({ scrypt: COST, udpPort: 6138, targets: () => ['127.0.0.1'] });
+  const e1 = await errOf(rcv.findShare(wrong));
+  ok(e1 && e1.code === 'not-found' && !/trouvée?, mais/.test(e1.message), 'envoi, code mal saisi + offre morte sur le réseau : « introuvable » (jamais « trouvé, mais n’a pas pu répondre »)', e1 && [e1.code, e1.message]);
+  const r1 = await errOf(rcv.findShare(st.code));
+  ok(r1 === null, 'envoi, bon code malgré l’offre morte : trouvé', r1 && [r1.code, r1.message]);
+  snd.stop();
+  await wait(200);
+  const host = C.createCollabHost({ emit: () => {}, port: 6139, udpPort: 6138, scrypt: COST });
+  const hs = await host.start({ meta: { title: 't' }, profile: { name: 'H' } });
+  const w2 = await wrongFor(hs.port, '/mg-collab/v2/', hs.code);
+  const g = C.createCollabGuest({ emit: () => {}, scrypt: COST, udpPort: 6138, targets: () => ['127.0.0.1'] });
+  const e2 = await errOf(g.find(w2, { profile: { name: 'L' } }));
+  ok(e2 && e2.code === 'not-found' && !/trouvée?, mais/.test(e2.message) && g.waitLeft() === 10, 'session, code mal saisi + offre morte : « introuvable », délai de 10 s gardé', e2 && [e2.code, e2.message, g.waitLeft()]);
+  const g2 = C.createCollabGuest({ emit: () => {}, scrypt: COST, udpPort: 6138, targets: () => ['127.0.0.1'] });
+  const r2 = await errOf(g2.find(hs.code, { profile: { name: 'M' } }));
+  ok(r2 === null, 'session, bon code malgré l’offre morte : trouvée', r2 && [r2.code, r2.message]);
+  for (const q of host.info().requests) host.reject(q.reqId);
+  g2.leave();
+  host.stop();
+  dgram.Socket.prototype.send = send0;
+  await new Promise((r) => dead.close(r));
+  await wait(200);
+}
+
 // ═════════════ D. De bout en bout, réglages de production ═════════════
 async function attack(port, prefix, { opens = true, conns = true, proofs = true, talk = false, held = false } = {}) {
   let stop = false;
@@ -346,15 +541,15 @@ async function attack(port, prefix, { opens = true, conns = true, proofs = true,
   return { stats, stop: async () => ((stop = true), await Promise.all(loops)) };
 }
 // Chaque attaque qui garde des places (un octet ; corps jamais envoyé) à l'échelle des scripts de revue,
-// en plus des /open, connexions muettes et preuves fausses. Toutes ensemble (≈ 670 connexions d'avant
-// l'accès pour 256 places, renouvelées en 100 ms, dans le même processus que le serveur) dépassent ce que
-// les délais peuvent départager : voir le risque résiduel de guardConnections.
-const HOLDERS = { talk: 'connexions à un octet (16 × 16)', held: 'requêtes au corps jamais envoyé (17 × 16)' };
+// en plus des /open, connexions muettes et preuves fausses ; puis toutes à la fois (≈ 670 connexions
+// d'avant l'accès voulues pour 256 places : le débit par adresse les borne, voir guardConnections).
+const HOLDERS = { talk: 'connexions à un octet (16 × 16)', held: 'requêtes au corps jamais envoyé (17 × 16)', both: 'les deux à la fois (16 × 16 et 17 × 16)' };
+const holderOpts = (h) => (h === 'both' ? { talk: true, held: true } : { [h]: true });
 for (const holder of Object.keys(HOLDERS)) {
   const sev = [];
   const snd = S.createShareSender({ emit: (e) => sev.push(e), port: 6137, udpPort: 6138, scrypt: COST });
   const st = await snd.start({ bytes: Buffer.from('à recevoir'), meta: { title: 't' } });
-  const atk = await attack(st.port, '/mg-share/v2/', { [holder]: true });
+  const atk = await attack(st.port, '/mg-share/v2/', holderOpts(holder));
   const res = [];
   for (let i = 0; i < 5; i++) {
     const rcv = S.createShareReceiver({ scrypt: COST, udpPort: 6138, targets: () => ['127.0.0.1'] }); // délais de production
@@ -368,14 +563,14 @@ for (const holder of Object.keys(HOLDERS)) {
     await wait(1000);
   }
   await atk.stop();
-  ok(res.every((r) => r.ok && r.ms < 3000), `envoi, ${HOLDERS[holder]} : 5 destinataires sur 5 réussissent du premier coup (${atk.stats.opens} /open, ${atk.stats.conns} connexions muettes, ${atk.stats.talk || atk.stats.held} connexions qui gardent une place, ${atk.stats.proofs} preuves fausses)`, res);
+  ok(res.every((r) => r.ok && r.ms < 3000), `envoi, ${HOLDERS[holder]} : 5 destinataires sur 5 réussissent du premier coup (${atk.stats.opens} /open, ${atk.stats.conns} connexions muettes, ${(atk.stats.talk || 0) + (atk.stats.held || 0)} connexions qui gardent une place, ${atk.stats.proofs} preuves fausses)`, res);
   ok(atk.stats.proofs > 50 + 5 * 10, 'envoi : plus de preuves fausses vérifiées que l’ancien seau global n’en admettait (il aurait bloqué les codes justes)', atk.stats.proofs);
   ok(snd.isOpen() && !sev.some((e) => e.type === 'stopped'), 'envoi : jamais fermé par les preuves fausses');
   snd.stop();
   await wait(300);
   const host = C.createCollabHost({ emit: () => {}, port: 6139, udpPort: 6138, scrypt: COST });
   const hst = await host.start({ meta: { title: 't' }, profile: { name: 'H' } });
-  const atk2 = await attack(hst.port, '/mg-collab/v2/', { [holder]: true });
+  const atk2 = await attack(hst.port, '/mg-collab/v2/', holderOpts(holder));
   const res2 = [];
   for (let i = 0; i < 5; i++) {
     const g = C.createCollabGuest({ emit: () => {}, scrypt: COST });
@@ -387,7 +582,7 @@ for (const holder of Object.keys(HOLDERS)) {
     await wait(1000);
   }
   await atk2.stop();
-  ok(res2.every((r) => r.ok && r.ms < 3000), `travail à plusieurs, ${HOLDERS[holder]} : 5 invités sur 5 trouvent la session du premier coup (${atk2.stats.opens} /open, ${atk2.stats.conns} connexions muettes, ${atk2.stats.talk || atk2.stats.held} connexions qui gardent une place, ${atk2.stats.proofs} preuves fausses)`, res2);
+  ok(res2.every((r) => r.ok && r.ms < 3000), `travail à plusieurs, ${HOLDERS[holder]} : 5 invités sur 5 trouvent la session du premier coup (${atk2.stats.opens} /open, ${atk2.stats.conns} connexions muettes, ${(atk2.stats.talk || 0) + (atk2.stats.held || 0)} connexions qui gardent une place, ${atk2.stats.proofs} preuves fausses)`, res2);
   ok(atk2.stats.proofs >= 64, 'travail à plusieurs : 64 adresses de preuves fausses vérifiées', atk2.stats.proofs);
   ok(host.info().codeState === 'open', 'travail à plusieurs : code jamais fermé par les preuves fausses');
   host.stop();

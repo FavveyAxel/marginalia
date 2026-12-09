@@ -441,6 +441,33 @@ function releasePainterListeners() {
   painterListeners.clear();
 }
 
+// Autre rétention de SuperDoc, bornée mais lourde : des variables de son module gardent le DERNIER
+// éditeur jusqu'à l'ouverture suivante (cache de greffons de prosemirror-history, délégué
+// « lists.restartAt » de l'API documentaire, magasin Pinia actif — relevés sur instantané de tas). Par
+// lui, après sa destruction, restaient en mémoire le DOM caché de ProseMirror, les pages peintes et,
+// via le conteneur de défilement que garde l'éditeur de présentation, tout l'écran d'édition détaché
+// (≈ 4 600 nœuds). On ne peut pas atteindre ces variables ; on défait donc ces arbres détachés : chaque
+// nœud encore référencé ne retient plus que lui-même, ni ses enfants ni ses parents.
+function cutTree(root: Element) {
+  for (const el of Array.from(root.querySelectorAll('*'))) el.replaceChildren();
+  root.replaceChildren();
+}
+function releaseDetachedDom(host: HTMLElement, pmDom: Element | null) {
+  try {
+    if (pmDom && !pmDom.isConnected) cutTree(pmDom);
+    // Contenu du moteur détruit (l'hôte peut resservir pour un autre écrit dans le même écran).
+    cutTree(host);
+    // Écran démonté (React l'a déjà retiré du document) : tout son arbre détaché.
+    if (!host.isConnected) {
+      let top: Element = host;
+      while (top.parentElement) top = top.parentElement;
+      if (!top.isConnected) cutTree(top);
+    }
+  } catch (e) {
+    console.warn(e);
+  }
+}
+
 export function loadSuperDoc(): Promise<Any> {
   const w = window as Any;
   if (w.SuperDoc) return Promise.resolve(w.SuperDoc);
@@ -2566,6 +2593,12 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
       destroyed = true;
       for (const ev of INPUT_EVENTS) document.removeEventListener(ev, onUserInput, true);
       dropPick();
+      let pmDom: Element | null = null;
+      try {
+        pmDom = body()?.view?.dom ?? null;
+      } catch {
+        /* éditeur déjà défait */
+      }
       try {
         sd.destroy();
       } catch (e) {
@@ -2575,6 +2608,7 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
       dropStray();
       if (counted) liveEngines--;
       counted = false;
+      releaseDetachedDom(host, pmDom);
     },
     isLive() {
       return collabActive();

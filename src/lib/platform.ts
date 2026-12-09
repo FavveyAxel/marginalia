@@ -485,6 +485,10 @@ export interface SpacesStatus {
   touchId: { available: boolean; enabled: boolean };
   /** Attente imposée après des mots de passe faux (ms). */
   waitMs: number;
+  /** Dossiers en quarantaine chiffrée (retrouvés en clair, cités nulle part, scellés par précaution). */
+  quarantine?: number;
+  /** Entretien en cours après un déverrouillage (conversion des fichiers, quarantaine). */
+  busy?: boolean;
 }
 /** Un seul mot de passe pour tous les espaces chiffrés ; chacun se verrouille séparément. */
 export interface SpacesApi {
@@ -492,10 +496,10 @@ export interface SpacesApi {
   /** Choisit le mot de passe commun ; la clé de secours n'est rendue que cette fois. */
   setup(password: string): Promise<{ ok: true; recoveryKey: string } | { ok: false; error: string }>;
   /** Mot de passe ou clé de secours ; rend le contenu de l'espace (capsule JSON), null s'il est encore vide. */
-  unlock(wsId: string, secret: string): Promise<{ ok: true; capsule: string | null } | { ok: false; error: string; waitMs?: number }>;
-  unlockTouchId(wsId: string): Promise<{ ok: true; capsule: string | null } | { ok: false; error: string }>;
+  unlock(wsId: string, secret: string): Promise<{ ok: true; capsule: string | null; alsoIn?: Record<string, string[]>; unsure?: Record<string, string> } | { ok: false; error: string; waitMs?: number }>;
+  unlockTouchId(wsId: string): Promise<{ ok: true; capsule: string | null; alsoIn?: Record<string, string[]>; unsure?: Record<string, string> } | { ok: false; error: string }>;
   /** Rendu neuf : contenu d'un espace resté déverrouillé pendant le verrouillage d'un autre. */
-  reopen?(wsId: string): Promise<{ ok: true; capsule: string | null } | { ok: false; error: string }>;
+  reopen?(wsId: string): Promise<{ ok: true; capsule: string | null; alsoIn?: Record<string, string[]>; unsure?: Record<string, string> } | { ok: false; error: string }>;
   /**
    * Verrouille ; le rendu est ensuite remplacé par un processus neuf (sa mémoire, qui a tenu le contenu,
    * disparaît), qui reprend à `route`.
@@ -509,6 +513,9 @@ export interface SpacesApi {
   changePassword(current: string, password: string): Promise<SpaceResult>;
   newRecoveryKey(secret: string): Promise<{ ok: true; recoveryKey: string } | { ok: false; error: string; waitMs?: number }>;
   setTouchId(on: boolean, secret?: string): Promise<SpaceResult>;
+  /** Dossiers en quarantaine cités par la base ou par un espace ouvert : rendus lisibles. */
+  recover?(secret?: string): Promise<{ ok: true; recovered: number; left: number } | { ok: false; error: string; waitMs?: number }>;
+  setAsideQuarantine?(): Promise<{ ok: true; moved: number; dir: string | null } | { ok: false; error: string; dir?: string }>;
   /** Verrouillage automatique demandé par le processus principal (veille, écran verrouillé, inactivité). */
   onAutoLock?(cb: (why: string) => void): () => void;
 }
@@ -534,7 +541,7 @@ export interface HostApi {
    */
   clipboardGuard?: { mark(kind: 'space' | 'secret'): Promise<void>; wipe(kind?: 'secret'): Promise<void> };
   /** Avis du processus principal (base restaurée automatiquement, sauvegarde exportée…). */
-  onNotice?(cb: (n: { message: string; tone: 'info' | 'error' | 'success' }) => void): () => void;
+  onNotice?(cb: (n: { message: string; tone: 'info' | 'error' | 'success'; items?: string[] }) => void): () => void;
   /** Fermeture de la fenêtre, export ou restauration : écrire immédiatement ce qui attend. */
   onFlushRequest?(cb: () => Promise<void>): () => void;
   /** Ouvre le sélecteur de fichiers natif (multi-sélection, formats acceptés). */

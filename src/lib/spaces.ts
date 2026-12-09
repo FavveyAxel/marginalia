@@ -9,7 +9,8 @@
 //
 // Verrouillé, ce contenu n'est pas dans la mémoire de l'interface : la recherche, la révision et le
 // journal ne peuvent pas le montrer. Fonctions pures : tout se teste sans l'app.
-import type { ArgumentMap, Database, PlanNode } from './types';
+import { kindKey, type SpaceExits } from './spaceExits';
+import type { ArgumentMap, Database, PlanNode, WorkspaceItem } from './types';
 
 export interface Capsule {
   v: 1;
@@ -35,6 +36,31 @@ export interface Capsule {
    * Absent des capsules écrites avant la version qui l'a introduit.
    */
   dictionary?: string[];
+  /**
+   * Écrits et livres que l'espace range mais ne contient pas, parce que la personne les a aussi rangés
+   * dans un espace ordinaire (ils sont communs) : liste authentifiée (dans la capsule scellée), seule à
+   * pouvoir lever la protection « rangé dans un espace chiffré » de leurs fichiers (processus des secrets).
+   * Absent des capsules écrites avant la version qui l'a introduit.
+   */
+  shared?: string[];
+  /**
+   * Éléments que la capsule contient alors que la base commune les relie à du contenu hors de l'espace
+   * (voir SpaceSticky) : gardés tels quels, notés pour ne prévenir la personne qu'une fois (à l'ouverture
+   * qui suit, seul ce qui n'est pas dans cette liste est signalé).
+   */
+  stuck?: string[];
+  /**
+   * Cartes communes absorbées parce qu'elles copient le texte d'un élément de l'espace (carte-concept,
+   * carte d'extrait, carte-document) : chiffrées avec lui, sans être « tenues » (elles redeviennent
+   * communes quand elles ne le citent plus).
+   */
+  absorbed?: string[];
+  /**
+   * Éléments que la personne a retirés de l'espace alors qu'un autre espace chiffré, verrouillé, les
+   * cite (épinglés : gardés ici) : leur retrait est un geste noté, authentifié, qui vaut encore aux
+   * ouvertures suivantes (l'élément sort dès que plus rien ne l'épingle, ou passe à l'autre espace).
+   */
+  left?: string[];
 }
 /** Mots du dictionnaire d'une capsule : bornés (texte venu du disque). */
 export const MAX_SPACE_WORDS = 5000;
@@ -59,6 +85,21 @@ const mapBooks = (key: string, m: ArgumentMap): string[] => {
   for (const b of m.bookIds ?? []) out.push(b);
   return out;
 };
+/**
+ * Un enregistrement d'une entrée de corbeille ou de journal (avant, après) désigne un élément de `ids`, à
+ * n'importe quelle profondeur raisonnable (rangement, extrait étiqueté d'un concept, carte qui le pose…) :
+ * l'entrée peut porter son titre ou son nom (« Concept « … » associé ») et le suit dans la capsule.
+ */
+const refersDeep = (changes: unknown, ids: Set<string>): boolean => {
+  if (!Array.isArray(changes) || !ids.size) return false;
+  const seen = (x: unknown, depth: number): boolean => {
+    if (typeof x === 'string') return ids.has(x);
+    if (!x || typeof x !== 'object' || depth > 5) return false;
+    for (const v of Array.isArray(x) ? x : Object.values(x as Record<string, unknown>)) if (seen(v, depth + 1)) return true;
+    return false;
+  };
+  return changes.some((c) => !!c && typeof c === 'object' && (seen((c as { before?: unknown }).before, 0) || seen((c as { after?: unknown }).after, 0)));
+};
 /** Mentionne l'espace (rangement ou groupe de cet espace) : entrée de corbeille ou de journal. */
 const mentions = (changes: unknown, wsId: string): boolean =>
   Array.isArray(changes) &&
@@ -72,6 +113,123 @@ const mentions = (changes: unknown, wsId: string): boolean =>
 export interface SpaceMemory {
   ids: Set<string>;
   entries: Set<string>;
+  /** Espace ouvert : voir SpaceSticky. */
+  sticky?: SpaceSticky;
+}
+/**
+ * Ce qu'une capsule authentifiée contient (`held`, à l'ouverture) RESTE dans l'espace — fichier, titre,
+ * extraits, notes, traces — quelles que soient les relations de la base commune (en clair sur le disque,
+ * modifiable sans mot de passe) : rangement dans un espace ordinaire, fiche, reconstruction ou carte qui
+ * cite un livre, plan qui cite un écrit, extrait ou carte qui cite un concept, enregistrement remis par la
+ * corbeille, « Annuler » ou « Rétablir ». Il n'en sort que par un geste de sortie de la personne, l'espace
+ * ouvert (`exits` : voir src/lib/spaceExits.ts, liste fermée) : ranger CET élément dans un espace
+ * ordinaire, le retirer de l'espace chiffré, ou retirer le chiffrement de l'espace. Il emporte alors ce
+ * qui lui appartient (extraits, carte, fiches d'un livre…), parmi ce que la capsule contient aussi.
+ * Une relation de la base commune vers un élément tenu reste dans la base : elle ne se voit que l'espace
+ * ouvert (verrouillé, l'élément n'est pas dans l'interface). `stuck` (sortie) : éléments tenus que ces
+ * relations auraient fait sortir. `shared` : partages authentifiés (capsule) à l'ouverture.
+ * `alsoIn` : élément de la capsule qu'un AUTRE espace chiffré cite (d'après sa capsule, ou capsule
+ * illisible ou invérifiable : elle est supposée tout citer) ; tant que cet espace est verrouillé (`open` :
+ * espaces ouverts), l'élément reste dans celui-ci, même retiré par la personne.
+ */
+export interface SpaceSticky {
+  /** Éléments tenus, par nature : « draft:x », « book:x », « study:x »… (voir capsuleHeldKeys). */
+  held: Set<string>;
+  shared: Set<string>;
+  exits: () => SpaceExits;
+  /** Rangements que la capsule authentifie (identifiants) : seul leur retrait vaut geste (avec ceux de la session). */
+  ranged?: Set<string>;
+  /** Cartes absorbées d'après la capsule (voir Capsule.absorbed). */
+  absorbed?: Set<string>;
+  alsoIn?: Record<string, string[]>;
+  open?: Set<string>;
+  /** Retraits notés dans la capsule (« nature:id », voir Capsule.left). */
+  left?: Set<string>;
+}
+const HELD_KINDS = [
+  ['books', 'book'],
+  ['highlights', 'highlight'],
+  ['concepts', 'concept'],
+  ['arguments', 'argument'],
+  ['studies', 'study'],
+  ['plans', 'plan'],
+  ['drafts', 'draft'],
+  ['cards', 'card'],
+] as const;
+/** Éléments que contient une capsule, par nature (« book:x »…), sans les cartes absorbées. */
+export function capsuleHeldKeys(c: Capsule): Set<string> {
+  const out = new Set<string>();
+  for (const [k, kind] of HELD_KINDS) for (const x of c[k] as { id: string }[]) out.add(kindKey(kind, x.id));
+  const absorbed = new Set(c.absorbed ?? []);
+  for (const k of Object.keys(c.maps)) if (!absorbed.has(k)) out.add(kindKey('map', k));
+  return out;
+}
+const idOf = (key: string) => key.slice(key.indexOf(':') + 1);
+/** Éléments que contient une capsule (identifiants), sans les cartes absorbées. */
+export function capsuleHeld(c: Capsule): Set<string> {
+  const out = new Set<string>();
+  for (const k of ['books', 'highlights', 'concepts', 'arguments', 'studies', 'plans', 'drafts', 'cards'] as const) for (const x of c[k] as { id: string }[]) out.add(x.id);
+  for (const k of Object.keys(c.maps)) out.add(k);
+  for (const k of c.absorbed ?? []) out.delete(k);
+  return out;
+}
+/** Éléments gardés dans l'espace parce qu'un autre espace chiffré, verrouillé, les cite (voir SpaceSticky). */
+export function pinnedOf(g: SpaceSticky | undefined): Set<string> {
+  const out = new Set<string>();
+  if (!g?.alsoIn) return out;
+  for (const [id, ws] of Object.entries(g.alsoIn)) if (ws.some((w) => !g.open?.has(w))) out.add(id);
+  return out;
+}
+/**
+ * Ce qu'emportent les éléments que la personne fait sortir (`gestures`) : eux, s'ils sont tenus, et ce qui
+ * leur appartient parmi les éléments tenus (relations lues dans la capsule, pas dans la base commune :
+ * un élément commun nommé par un geste n'emporte rien).
+ */
+function exitClosure(db: Database, held: Set<string>, gestures: Set<string>): Set<string> {
+  const out = new Set<string>();
+  const queue: string[] = [];
+  const addKey = (k: string) => {
+    if (held.has(k) && !out.has(k)) {
+      out.add(k);
+      queue.push(k);
+    }
+  };
+  const add = (kind: string, id: string | null | undefined) => {
+    if (id) addKey(kindKey(kind, id));
+  };
+  // La carte d'un livre tenu fait partie du livre : un geste sur elle seule n'emporte rien.
+  for (const g of gestures) if (!(g.startsWith('map:') && held.has(kindKey('book', idOf(g))))) addKey(g);
+  while (queue.length) {
+    const key = queue.pop()!;
+    const kind = key.slice(0, key.indexOf(':'));
+    const id = idOf(key);
+    if (kind === 'book') {
+      for (const h of db.highlights) if (h.bookId === id) add('highlight', h.id);
+      if (db.maps[id]) add('map', id);
+      for (const st of db.studies) if (st.bookId === id) add('study', st.id);
+      for (const a of db.arguments) if (a.bookId === id) add('argument', a.id);
+      for (const c of db.cards) if (c.bookId === id) add('card', c.id);
+    } else if (kind === 'highlight') {
+      const h = db.highlights.find((x) => x.id === id);
+      for (const c of h?.conceptIds ?? []) add('concept', c);
+      for (const c of db.cards) if (c.highlightId === id) add('card', c.id);
+    } else if (kind === 'study') {
+      for (const [k, m] of Object.entries(db.maps)) if (m.kind === 'movement' && m.studyId === id) add('map', k);
+    } else if (kind === 'plan') {
+      const p = db.plans.find((x) => x.id === id);
+      if (p) {
+        add('draft', p.draftId);
+        const r = { highlight: new Set<string>(), concept: new Set<string>(), argument: new Set<string>() };
+        planRefs(p.parts, r);
+        for (const c of r.concept) add('concept', c);
+      }
+    } else if (kind === 'map') {
+      for (const n of db.maps[id]?.nodes ?? []) add('concept', n.conceptId);
+    } else if (kind === 'concept') {
+      for (const c of db.cards) if (c.conceptId === id) add('card', c.id);
+    }
+  }
+  return out;
 }
 export function rememberCapsule(c: Capsule, into: SpaceMemory = { ids: new Set(), entries: new Set() }): SpaceMemory {
   for (const k of ['books', 'highlights', 'concepts', 'arguments', 'studies', 'plans', 'drafts', 'cards', 'groups', 'wsItems'] as const) for (const x of c[k] as { id: string }[]) into.ids.add(x.id);
@@ -94,6 +252,7 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
   // verrouillé, il est invisible, et l'appartenance ne doit pas dépendre de ce qui est déverrouillé
   // (sinon un contenu scellé reviendrait en clair dès que deux espaces chiffrés sont ouverts ensemble).
   const sealed = new Set(db.workspaces.filter((w) => w.encrypted).map((w) => w.id));
+  const g = memory?.sticky;
   const plainItems = db.wsItems.filter((i) => i.workspaceId !== wsId && !sealed.has(i.workspaceId));
   const elsewhere = new Set(plainItems.map((i) => `${i.kind}:${i.refId}`));
   const mine = (kind: string) => new Set(wsItems.filter((i) => i.kind === kind && !elsewhere.has(`${kind}:${i.refId}`)).map((i) => i.refId));
@@ -104,10 +263,13 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
   const studies = mine('study');
   const maps = mine('map');
   const books = mine('book');
-  // L'écrit d'un plan de l'espace le suit, s'il n'est rangé nulle part ailleurs.
-  for (const p of db.plans) if (plans.has(p.id) && p.draftId && !elsewhere.has(`draft:${p.draftId}`) && !db.plans.some((q) => q.id !== p.id && !plans.has(q.id) && q.draftId === p.draftId)) drafts.add(p.draftId);
+  const pinned = pinnedOf(g);
+  for (const id of pinned) {
+    if (db.drafts.some((d) => d.id === id)) drafts.add(id);
+    if (db.books.some((b) => b.id === id)) books.add(id);
+  }
 
-  // Un livre dont dépend un élément rangé dans un autre espace reste commun.
+  // Un livre dont dépend un élément rangé dans un autre espace reste commun (s'il n'est pas tenu).
   const neededElsewhere = new Set<string>();
   for (const i of plainItems) {
     if (i.kind === 'study') {
@@ -121,15 +283,67 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
       if (m) for (const b of mapBooks(i.refId, m)) neededElsewhere.add(b);
     }
   }
-  for (const b of [...books]) if (neededElsewhere.has(b)) books.delete(b);
+  for (const b of [...books]) if (neededElsewhere.has(b) && !pinned.has(b)) books.delete(b);
+
+  // Tenu par la capsule : reste, sauf geste de sortie (voir SpaceSticky).
+  const stuck = new Set<string>();
+  const left = new Set<string>();
+  let exits = new Set<string>();
+  let shares = new Set<string>();
+  let released = new Set<string>();
+  const stick = (set: Set<string>, kind: string, exists: (id: string) => boolean) => {
+    if (!g) return;
+    for (const key of g.held) {
+      if (!key.startsWith(kind + ':')) continue;
+      const id = idOf(key);
+      if (set.has(id) || exits.has(key) || !exists(id)) continue;
+      set.add(id);
+      stuck.add(id);
+    }
+  };
+  const inList = <T extends { id: string }>(list: T[]) => {
+    const ids = new Set(list.map((y) => y.id));
+    return (id: string) => ids.has(id);
+  };
+  if (g) {
+    const x = g.exits();
+    // Partage : vaut tant que l'élément reste rangé (sous cette nature) dans un espace ordinaire ; retiré
+    // de cet espace (ou « Annuler »), il revient dans la capsule.
+    shares = new Set([...x.shares].filter((k) => elsewhere.has(k)));
+    released = new Set([...(x.released ?? [])].filter((k) => shares.has(kindKey('map', k))));
+    // Retrait : vaut pour un rangement que la capsule authentifie ou que la personne a fait pendant la
+    // session, tant qu'il reste retiré de l'espace (« Annuler » le remet : le geste ne vaut plus) et que
+    // le même élément n'y est pas rangé de nouveau. Retraits notés dans la capsule : de même.
+    const here = new Set(wsItems.map((i) => i.id));
+    const hereKeys = new Set(wsItems.map((i) => kindKey(i.kind, i.refId)));
+    const removed = [...x.removals].filter(([item, key]) => (!!g.ranged?.has(item) || x.entries.has(item)) && !here.has(item) && !hereKeys.has(key)).map(([, key]) => key);
+    const noted = [...(g.left ?? [])].filter((key) => !hereKeys.has(key));
+    for (const key of [...removed, ...noted]) if (pinned.has(idOf(key)) && g.held.has(key)) left.add(key);
+    exits = exitClosure(db, g.held, new Set([...shares, ...removed, ...noted]));
+    for (const id of pinned) {
+      exits.delete(kindKey('draft', id));
+      exits.delete(kindKey('book', id));
+    }
+    stick(plans, 'plan', inList(db.plans));
+  }
+  // L'écrit d'un plan de l'espace le suit, s'il n'est rangé nulle part ailleurs.
+  for (const p of db.plans) if (plans.has(p.id) && p.draftId && !elsewhere.has(`draft:${p.draftId}`) && !db.plans.some((q) => q.id !== p.id && !plans.has(q.id) && q.draftId === p.draftId)) drafts.add(p.draftId);
+  // Chaque élément tenu est ajouté (et noté « stuck ») seulement après ce que l'espace en tire de lui-même :
+  // n'est signalé que ce qui serait sorti par les seules relations de la base.
+  stick(drafts, 'draft', inList(db.drafts));
+  stick(books, 'book', inList(db.books));
 
   // Ce qui part avec un livre de l'espace : sa carte, ses fiches et reconstructions non rangées ailleurs.
   for (const b of books) if (db.maps[b]) maps.add(b);
   for (const s of db.studies) if (books.has(s.bookId) && !elsewhere.has(`study:${s.id}`)) studies.add(s.id);
   for (const a of db.arguments) if (a.bookId && books.has(a.bookId) && !elsewhere.has(`argument:${a.id}`)) args.add(a.id);
+  stick(studies, 'study', inList(db.studies));
+  stick(args, 'argument', inList(db.arguments));
   for (const [k, m] of Object.entries(db.maps)) if (m.kind === 'movement' && m.studyId && studies.has(m.studyId) && !elsewhere.has(`map:${k}`)) maps.add(k);
+  stick(maps, 'map', (id) => !!db.maps[id]);
 
   const highlights = new Set(db.highlights.filter((h) => books.has(h.bookId)).map((h) => h.id));
+  stick(highlights, 'highlight', inList(db.highlights));
 
   // Concepts : ceux que le contenu de l'espace utilise et que rien d'autre n'utilise.
   const used = new Set<string>();
@@ -149,8 +363,39 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
     if ((c.links ?? []).some((l) => usedOutside.has(l.conceptId))) continue;
     concepts.add(c.id);
   }
+  stick(concepts, 'concept', inList(db.concepts));
 
   const cards = new Set(db.cards.filter((c) => (c.bookId && books.has(c.bookId)) || (c.highlightId && highlights.has(c.highlightId)) || (c.conceptId && concepts.has(c.conceptId))).map((c) => c.id));
+  stick(cards, 'card', inList(db.cards));
+  // Carte commune qui RECOPIE le texte d'un élément de l'espace (carte-concept, carte d'extrait,
+  // carte-document dont le texte est le nom, l'extrait ou le titre, lus ici dans le contenu de l'espace) :
+  // absorbée, chiffrée avec lui. Une carte qui désigne seulement un élément (sans en recopier le texte, ce
+  // que la base commune seule peut fabriquer) n'est pas cachée. Absorbée une fois (capsule), elle le reste,
+  // même si l'élément est supprimé depuis (le texte recopié, lui, reste) : elle ne redevient commune que
+  // rangée par la personne dans un espace ordinaire (geste sur la carte elle-même).
+  const absorbed = new Set<string>();
+  if (g) {
+    const inside = new Set<string>([...books, ...drafts, ...plans, ...highlights, ...concepts]);
+    const labelOf = (id: string): string =>
+      db.concepts.find((c) => c.id === id)?.name ?? db.highlights.find((h) => h.id === id)?.text ?? db.drafts.find((d) => d.id === id)?.title ?? db.books.find((b) => b.id === id)?.title ?? db.plans.find((p) => p.id === id)?.title ?? '';
+    const copies = (n: { conceptId?: string | null; highlightId?: string | null; doc?: { id: string } | null; text?: string }) => {
+      const ref = n.conceptId || n.highlightId || n.doc?.id;
+      if (!ref || !inside.has(ref)) return false;
+      const t = (n.text ?? '').trim();
+      const l = labelOf(ref).trim();
+      return !!t && !!l && (t.includes(l) || l.includes(t));
+    };
+    for (const [k, m] of Object.entries(db.maps)) {
+      // Carte de l'espace partagée par la personne (geste de sortie) : commune. Carte absorbée : ne le
+      // redevient que rangée par la personne dans un espace ordinaire APRÈS son absorption (le rangement
+      // qui l'a créée, antérieur, ne compte pas : voir noteAbsorbed).
+      if (maps.has(k) || exits.has(kindKey('map', k)) || released.has(k)) continue;
+      if (g.absorbed?.has(k) || (m.nodes ?? []).some(copies)) {
+        maps.add(k);
+        absorbed.add(k);
+      }
+    }
+  }
   const owned = new Set<string>([...plans, ...drafts, ...args, ...studies, ...maps, ...books, ...highlights, ...concepts, ...cards, ...wsItems.map((i) => i.id), ...groups.map((g) => g.id)]);
   // Pour les traces seulement : ce qui a été dans l'espace compte encore, même supprimé depuis.
   const was = memory ? new Set<string>([...owned, ...memory.ids]) : owned;
@@ -160,7 +405,9 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
     (e.refIds ?? []).some((r) => was.has(r)) ||
     (!!e.bookId && (books.has(e.bookId) || was.has(e.bookId))) ||
     mentions(e.changes, wsId) ||
-    (Array.isArray(e.changes) && e.changes.some((c) => c && typeof c.id === 'string' && was.has(c.id)));
+    (Array.isArray(e.changes) && e.changes.some((c) => c && typeof c.id === 'string' && was.has(c.id))) ||
+    // Enregistrement (même commun) qui désigne un élément de l'espace : l'entrée peut porter son nom.
+    refersDeep(e.changes, was);
 
   const mapsOut: Database['maps'] = {};
   for (const k of maps) if (db.maps[k]) mapsOut[k] = db.maps[k];
@@ -182,6 +429,16 @@ export function spaceScope(db: Database, wsId: string, memory?: SpaceMemory): Ca
     trash: db.trash.filter(about),
     activity: db.activity.filter(about),
     mapVersions: (db.mapVersions ?? []).filter((v) => maps.has(v.mapKey) || (!!memory && (memory.entries.has(v.id) || memory.ids.has(v.mapKey)))),
+    // Partages : authentifiés (capsule) ou décidés par un geste de cette session ; sans mémoire d'espace
+    // (fonction appelée seule), d'après les rangements.
+    shared: [
+      ...new Set(
+        wsItems
+          .filter((i) => (i.kind === 'draft' || i.kind === 'book') && !drafts.has(i.refId) && !books.has(i.refId) && (g ? g.shared.has(i.refId) || shares.has(kindKey(i.kind, i.refId)) : elsewhere.has(`${i.kind}:${i.refId}`)))
+          .map((i) => i.refId),
+      ),
+    ].sort(),
+    ...(g ? { stuck: [...stuck].sort(), absorbed: [...absorbed].sort(), ...(left.size ? { left: [...left].sort() } : {}) } : {}),
   };
 }
 
@@ -246,6 +503,10 @@ export function parseCapsule(json: string, wsId: string): Capsule | null {
   // Rien d'étranger : ce qui est rangé dans un espace l'est dans celui-ci.
   out.wsItems = out.wsItems.filter((i) => i.workspaceId === wsId);
   out.groups = out.groups.filter((g) => g.workspaceId === wsId);
+  if (Array.isArray(raw.shared)) out.shared = raw.shared.filter((x): x is string => typeof x === 'string');
+  if (Array.isArray(raw.stuck)) out.stuck = raw.stuck.filter((x): x is string => typeof x === 'string');
+  if (Array.isArray(raw.absorbed)) out.absorbed = raw.absorbed.filter((x): x is string => typeof x === 'string');
+  if (Array.isArray(raw.left)) out.left = raw.left.filter((x): x is string => typeof x === 'string');
   if (Array.isArray(raw.dictionary)) out.dictionary = [...new Set(raw.dictionary.filter(isSpaceWord))].slice(0, MAX_SPACE_WORDS);
   return out;
 }
@@ -254,6 +515,15 @@ export function parseCapsule(json: string, wsId: string): Capsule | null {
 export function mergeCapsule(db: Database, c: Capsule): Database {
   const out = { ...db } as Database;
   const rec = out as unknown as Record<string, unknown>;
+  // Rangements et groupes de l'espace : ceux de la capsule seulement. Ceux que la base commune (en clair)
+  // attribue à l'espace sans que la capsule les authentifie ne sont pas repris (voir foreignEntries).
+  const mineOnly = <T extends { id: string; workspaceId: string }>(list: T[], keep: { id: string }[]) => {
+    const ok = new Set(keep.map((x) => x.id));
+    return list.some((x) => x.workspaceId === c.wsId && !ok.has(x.id)) ? list.filter((x) => x.workspaceId !== c.wsId || ok.has(x.id)) : list;
+  };
+  out.wsItems = mineOnly(db.wsItems, c.wsItems);
+  out.groups = mineOnly(db.groups, c.groups);
+  db = out;
   for (const k of ARRAYS) {
     const list = c[k] as { id: string }[];
     if (!list.length) continue;
@@ -264,6 +534,12 @@ export function mergeCapsule(db: Database, c: Capsule): Database {
   if (Object.keys(c.maps).length) out.maps = { ...db.maps, ...c.maps };
   return out;
 }
+
+/** Rangements que la base commune attribue à l'espace sans que sa capsule les authentifie. */
+export const foreignEntries = (db: Database, c: Capsule): WorkspaceItem[] => {
+  const ok = new Set(c.wsItems.map((i) => i.id));
+  return db.wsItems.filter((i) => i.workspaceId === c.wsId && !ok.has(i.id));
+};
 
 /** Nombre d'éléments visibles d'une capsule (résumé dans l'interface). */
 export const capsuleCount = (c: Capsule): number => c.books.length + c.drafts.length + c.plans.length + c.arguments.length + c.studies.length + Object.keys(c.maps).length;

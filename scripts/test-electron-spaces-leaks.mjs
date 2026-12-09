@@ -10,8 +10,12 @@
 //      redevient commun (lisible l'espace verrouillé : rien de perdu).
 //   4. Mémoire de travail à plusieurs d'un espace chiffré (library/collab/memoire-*.json) : retirée du disque.
 //   6. Élément nouveau réclamé par un espace, rangé dans la base commune après le verrouillage de l'espace :
-//      il redevient commun (clé encore là : tout de suite ; sinon au déverrouillage suivant), lisible après
-//      un redémarrage sans le mot de passe ; une écriture échouée ne laisse pas de propriétaire fantôme.
+//      une sortie se note dans la capsule de l'espace, ouvert ; il reste donc scellé tant que l'espace est
+//      verrouillé (jamais en clair, même la clé maîtresse encore là), puis redevient commun à l'enregistrement
+//      qui suit le déverrouillage, dans la même session. Après un redémarrage (plus rien ne dit, sinon la
+//      base en clair, qu'il est sorti), il reste scellé, lisible avec l'espace, la personne est prévenue, et
+//      l'issue annoncée (remettre dans l'espace, retirer) le rend commun. Une écriture échouée ne laisse
+//      pas de propriétaire fantôme.
 //   7. Transcription d'une vidéo ajoutée à l'espace (premier fichier de l'élément) : demandée scellée dès sa
 //      première écriture (faux serveur des plateformes sur le port 5981, jamais le vrai réseau).
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-leaks.mjs
@@ -335,18 +339,27 @@ try {
   await page.waitForSelector('[data-testid="space-encrypt-dialog"]', { state: 'detached', timeout: 30000 });
   await flush();
   ok((await st(() => window.__store.getState().unlockedSpaces.length)) === 2, 'élément réclamé : deux espaces chiffrés ouverts');
-  // 6a. Clé encore là (second espace ouvert) : il redevient commun à l'enregistrement qui le montre.
+  // 6a. Clé encore là (second espace ouvert) : l'élément reste scellé tant que son espace est verrouillé,
+  // puis redevient commun à l'enregistrement qui suit le déverrouillage (même session).
   const x1 = 'zzreclame1' + Date.now().toString(36);
   ok((await claim(x1)) === 'ok' && plainLib(x1).length === 0 && libFiles(x1).length === 1, 'élément réclamé par l’espace : scellé dès sa première écriture');
   await lockOne(seed.prive, 1);
   await putCommon(x1);
   await flush();
-  ok(libFiles(x1).length === 1 && plainLib(x1).length === 1 && !ownersOnDisk()[x1], 'rangé dans la base commune après le verrouillage (clé encore là) : redevenu commun', { plain: plainLib(x1).length, owner: ownersOnDisk()[x1] || null });
+  ok(libFiles(x1).length === 1 && plainLib(x1).length === 0, 'rangé dans la base commune, son espace verrouillé (clé maîtresse encore là) : reste scellé, jamais en clair', { plain: plainLib(x1).length, owner: ownersOnDisk()[x1] || null });
+  ok(/verrouillé/.test(await readDraft(x1)), '… et la lecture nomme l’espace à ouvrir', await readDraft(x1));
+  await unlock(seed.prive);
+  await st(() => window.__store.getState().updateSettings({}));
+  await flush();
+  await flush();
+  ok(plainLib(x1).length === 1 && !ownersOnDisk()[x1], 'espace rouvert, enregistrement suivant : redevenu commun', { plain: plainLib(x1).length, owner: ownersOnDisk()[x1] || null });
+  await lockOne(seed.prive, 1);
   await lockOne(second, 0);
   await quit();
   await launch();
   ok((await readDraft(x1)) === 'ok', 'après redémarrage : l’écrit commun est lisible sans le mot de passe', await readDraft(x1));
-  // 6b. Plus aucune clé (seul espace ouvert verrouillé) : scellé jusqu'au déverrouillage suivant, qui le rend commun.
+  // 6b. Plus aucune clé, puis redémarrage avant le déverrouillage : la sortie n'est notée nulle part
+  // d'authentifié ; l'élément reste scellé (lisible avec l'espace), la personne est prévenue, l'issue marche.
   await unlock(seed.prive);
   const x2 = 'zzreclame2' + Date.now().toString(36);
   ok((await claim(x2)) === 'ok' && plainLib(x2).length === 0, 'second élément réclamé : scellé');
@@ -355,9 +368,20 @@ try {
   await flush();
   await quit();
   await launch();
+  await st(() => { window.__said = []; window.__store.subscribe((s) => { for (const t of s.toasts) if (!window.__said.includes(t.message)) window.__said.push(t.message); }); });
   await unlock(seed.prive);
   await flush();
-  ok(plainLib(x2).length === 1 && !ownersOnDisk()[x2], 'clé absente à l’enregistrement : redevenu commun au déverrouillage suivant', { plain: plainLib(x2).length, owner: ownersOnDisk()[x2] || null });
+  ok(plainLib(x2).length === 0 && libFiles(x2).length === 1, 'après redémarrage : la base commune seule ne le fait pas sortir, il reste scellé', { plain: plainLib(x2).length, owner: ownersOnDisk()[x2] || null });
+  ok((await readDraft(x2)) === 'ok', '… lisible avec l’espace ouvert', await readDraft(x2));
+  const said6 = await page.waitForFunction(() => (window.__said || []).find((m) => /reste chiffré/.test(m)), null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
+  ok(!!said6 && /remettez-le dans cet espace/.test(said6), '… la personne est prévenue, avec l’issue', said6);
+  await st(({ ws, id }) => window.__store.getState().addToWorkspace(ws, null, 'draft', id), { ws: seed.prive, id: x2 });
+  await flush();
+  await flush();
+  await st(({ ws, id }) => { const s = window.__store.getState(); for (const it of s.wsItems.filter((i) => i.workspaceId === ws && i.refId === id)) s.removeFromWorkspace(it.id); }, { ws: seed.prive, id: x2 });
+  await flush();
+  await flush();
+  ok(plainLib(x2).length === 1 && !ownersOnDisk()[x2], 'issue : remis dans l’espace puis retiré, il redevient commun', { plain: plainLib(x2).length, owner: ownersOnDisk()[x2] || null });
   await lockSpace(seed.prive);
   await quit();
   await launch();

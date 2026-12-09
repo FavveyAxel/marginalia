@@ -16,16 +16,17 @@ export type SpaceDialog =
   | { t: 'password' }
   | null;
 /** Fenêtre ouverte (une à la fois) ; `configured` / `touchId` : état lu au processus principal. */
-export const useSpaceUi = create<{ dialog: SpaceDialog; configured: boolean | null; keysLost: boolean; touchId: { available: boolean; enabled: boolean } }>(() => ({
+export const useSpaceUi = create<{ dialog: SpaceDialog; configured: boolean | null; keysLost: boolean; touchId: { available: boolean; enabled: boolean }; quarantine: number }>(() => ({
   dialog: null,
   configured: null,
   keysLost: false,
   touchId: { available: false, enabled: false },
+  quarantine: 0,
 }));
 export async function refreshSpaceStatus() {
   if (!host.spaces) return;
   const st = await host.spaces.status();
-  useSpaceUi.setState({ configured: st.configured, keysLost: !!st.keysLost, touchId: st.touchId });
+  useSpaceUi.setState({ configured: st.configured, keysLost: !!st.keysLost, touchId: st.touchId, quarantine: st.quarantine ?? 0 });
   // Un espace qui a un contenu scellé EST chiffré, quoi qu'en dise la base (marque retirée à la main) :
   // sinon il s'afficherait comme un espace ordinaire et vide.
   const sealed = new Set(st.encrypted);
@@ -37,7 +38,7 @@ export const openSpaceDialog = (dialog: SpaceDialog) => {
   useSpaceUi.setState({ dialog });
 };
 
-type Result = { ok: true } | { ok: false; error: string; waitMs?: number };
+type Result = { ok: true } | { ok: false; error: string; waitMs?: number; refused?: true };
 const fail = (e: unknown): Result => ({ ok: false, error: String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') });
 
 /** Déverrouille un espace : mot de passe, clé de secours, ou Touch ID (`secret` null). */
@@ -54,7 +55,7 @@ export async function unlockSpace(wsId: string, secret: string | null): Promise<
         return { ok: false, error: 'Le contenu de cet espace est illisible.' };
       }
     }
-    spaceOpened(wsId, capsule);
+    spaceOpened(wsId, capsule, r.alsoIn, r.unsure);
     return { ok: true };
   } catch (e) {
     return fail(e);
@@ -174,8 +175,11 @@ export async function decryptSpace(wsId: string, secret: string): Promise<Result
     if (!v.ok) return v;
     await flushPendingSave();
     useStore.getState().applyExternal((s) => ({ workspaces: s.workspaces.map((w) => (w.id === wsId ? { ...w, encrypted: false } : w)) }));
-    if (!(await spaceUnsealed(wsId))) {
+    const done = await spaceUnsealed(wsId);
+    if (done !== true) {
       useStore.getState().applyExternal((s) => ({ workspaces: s.workspaces.map((w) => (w.id === wsId ? { ...w, encrypted: true } : w)) }));
+      // Refus (un autre espace chiffré range aussi un document…) : le message affiché dit pourquoi, seul.
+      if (done === 'refused') return { ok: false, error: '', refused: true };
       return { ok: false, error: 'Enregistrement impossible : l’espace reste chiffré.' };
     }
     return { ok: true };

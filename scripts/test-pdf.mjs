@@ -308,6 +308,12 @@ await withApp(PORT, async (page, errors) => {
   // 12. Persistance après rechargement
   await page.evaluate(() => document.querySelector('.pdf-page[data-page="2"]').scrollIntoView());
   await sleep(2200);
+  // Position seule : écrite au plus tard 20 s après, ou tout de suite quand la fenêtre perd le focus, est
+  // cachée, fermée ou quittée. page.reload() du navigateur n'est pas un chemin de l'app (l'écriture
+  // IndexedDB lancée dans « pagehide » n'a pas le temps de finir) : focus perdu d'abord, comme en passant
+  // à une autre fenêtre, puis l'écriture se termine.
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await sleep(300);
   await page.reload();
   await page.waitForFunction(() => window.__store && window.__store.getState().ready, null, { timeout: 30000 });
   const persisted = await store(page, () => ({ h: window.__store.getState().highlights.length, m: window.__store.getState().studies.flatMap((s) => s.movements).length }));

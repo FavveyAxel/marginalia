@@ -266,7 +266,15 @@ const chapterTexts = (page, pane = 'a') =>
   page.evaluate((pane) => [...document.querySelectorAll(`.reader-page[data-pane="${pane}"] .html-chapter-text`)].map((r) => r.textContent), pane);
 
 async function reload(page, bookId) {
+  // La position de lecture seule n'est écrite qu'au plus tard 20 s après, ou tout de suite quand la
+  // fenêtre perd le focus, est cachée, fermée ou quittée (Electron : écriture confirmée avant de fermer).
+  // Ici, page.reload() du navigateur (banc de test, pas un chemin de l'app) : l'écriture IndexedDB
+  // lancée dans « pagehide » n'a pas le temps de finir. On fait donc d'abord ce que ferait la personne
+  // en passant à une autre fenêtre (focus perdu), juste avant de recharger (après l'attente, pour que la
+  // position que le lecteur vient de donner au store soit comprise), puis on laisse l'écriture se terminer.
   await page.waitForTimeout(900); // persistance différée (350 ms)
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await page.waitForTimeout(300);
   await page.reload();
   await page.waitForFunction(() => window.__store && window.__store.getState().ready, null, { timeout: 30000 });
   await page.evaluate((id) => window.__store.getState().openBook(id), bookId);

@@ -652,6 +652,29 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
     return e;
   };
   attachLineBreakKeys(body()); // Retour arrière / Suppr à côté d'un ↵ (src/features/editor/lineBreaks.ts)
+  // Curseur déplacé par le navigateur (Fin, Ctrl+Fin, Début, flèches…) : ProseMirror ne l'apprend qu'à
+  // « selectionchange ». Fil de l'interface occupé (tâche longue), la touche suivante arrive AVANT cet
+  // événement : Entrée coupait alors le paragraphe à l'ancienne position du curseur, et la frappe qui
+  // suit partait au mauvais endroit. Avant chaque touche, la sélection du DOM est relue si elle a changé
+  // (la lecture que fait selectionchange ; rien ne change si elle est à jour).
+  const onKeySync = (e: KeyboardEvent) => {
+    if (destroyed || e.isComposing || e.keyCode === 229) return;
+    const t = e.target as Element | null;
+    const pm = t && typeof t.closest === 'function' ? t.closest('.ProseMirror') : null;
+    if (!pm) return;
+    try {
+      for (const ed of [body(), sd?.activeEditor]) {
+        const obs = ed?.view?.dom === pm ? ed.view.domObserver : null;
+        if (!obs) continue;
+        obs.forceFlush?.();
+        obs.flush?.();
+        return;
+      }
+    } catch (err) {
+      console.warn('sélection', err);
+    }
+  };
+  document.addEventListener('keydown', onKeySync, true);
   const pres = (): Any => {
     const docs = sd.superdocStore?.documents;
     return docs?.[0]?.getPresentationEditor?.() ?? body()?.presentationEditor ?? null;
@@ -2565,6 +2588,7 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
     destroy() {
       destroyed = true;
       for (const ev of INPUT_EVENTS) document.removeEventListener(ev, onUserInput, true);
+      document.removeEventListener('keydown', onKeySync, true);
       dropPick();
       try {
         sd.destroy();

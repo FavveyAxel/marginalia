@@ -51,6 +51,30 @@ try {
   };
   const type = async (s, delay = 12) => page.keyboard.type(s, { delay });
 
+  // ── Entrée juste après un déplacement du curseur par le navigateur (Fin, Ctrl+Fin…) ──
+  // Fil de l'interface occupé : la touche suivante peut arriver avant « selectionchange ». Reproduit ici
+  // sans dépendre de la charge : le curseur est mis en fin de document dans le DOM, et Entrée est envoyée
+  // dans la même tâche (avant tout selectionchange). Le paragraphe doit être créé APRÈS « Début ».
+  {
+    await page.evaluate(() => window.__ed.engine().focus());
+    await page.waitForTimeout(200);
+    const r = await page.evaluate(() => {
+      const pm = document.activeElement?.closest?.('.ProseMirror');
+      if (!pm) return 'pas de ProseMirror actif';
+      const w = document.createTreeWalker(pm, NodeFilter.SHOW_TEXT);
+      let last = null;
+      for (let n = w.nextNode(); n; n = w.nextNode()) if (n.data.trim()) last = n;
+      if (!last) return 'pas de texte';
+      getSelection().collapse(last, last.data.length);
+      pm.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      return 'ok';
+    });
+    await page.waitForTimeout(150);
+    await type('Suite');
+    const paras = (await text()).split('\n').filter((x) => x !== '');
+    check('Entrée juste après un déplacement du curseur (selectionchange pas encore reçu) : nouveau paragraphe après le texte, frappe dedans', r === 'ok' && paras[paras.length - 2] === 'Début' && paras[paras.length - 1] === 'Suite', `${r} ${JSON.stringify(paras.slice(-3))}`);
+  }
+
   // ── Typographie ──
   await newPara();
   await type('Bonjour !');

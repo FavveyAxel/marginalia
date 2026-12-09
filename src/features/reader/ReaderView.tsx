@@ -2,7 +2,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { ALargeSmall, Bookmark as BookmarkIcon, ChevronLeft, Columns2, Download, PanelLeft, PanelRight, Search, X } from 'lucide-react';
-import { useStore, selectBook, uid } from '../../lib/store';
+import { useStore, selectBook, uid, flushPositionSave } from '../../lib/store';
 import { host } from '../../lib/platform';
 import type { Book, Bookmark, Highlight, Movement, ReaderPosition, Route, TextStudy, TocItem } from '../../lib/types';
 import type { BookmarkPoint, EngineHandle, EngineProps, NewHighlightInput, NewMovementInput } from './engine';
@@ -274,13 +274,15 @@ export const ReaderPane = memo(function ReaderPane({
     },
     [bookId],
   );
-  // Fermeture du livre : la dernière position n'est pas perdue.
+  // Fermeture du livre : la dernière position n'est pas perdue (et part sur le disque tout de suite,
+  // sans attendre l'écriture espacée des positions).
   useEffect(
     () => () => {
       if (posTimer.current) clearTimeout(posTimer.current);
       const p = pendingPos.current;
       pendingPos.current = null;
       if (p) p();
+      flushPositionSave();
     },
     [bookId],
   );

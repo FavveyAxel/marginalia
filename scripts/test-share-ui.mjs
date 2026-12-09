@@ -228,7 +228,9 @@ try {
   await B.page.waitForSelector('[data-testid="receive-error"]', { timeout: 30000 });
   ok(/L’envoi a été refusé\./.test(await B.page.textContent('[data-testid="receive-error"]')), 'refus : B lit « L’envoi a été refusé. »');
   ok((await B.page.evaluate(() => window.__store.getState().workspaces.length)) === 1, 'refus : rien n’a été ajouté chez B');
-  ok(/Demande refusée/.test(await A.page.textContent('.sh-wifi')) && !(await A.page.isVisible('[data-testid="share-request"]')), 'A : demande refusée, le code reste affiché');
+  // La note de A arrive après le refus (événement asynchrone) : on l'attend au lieu de la lire tout de suite.
+  const noted = await A.page.waitForFunction(() => /Demande refusée/.test(document.querySelector('.sh-wifi')?.textContent || ''), null, { timeout: 10000 }).then(() => true, () => false);
+  ok(noted && !(await A.page.isVisible('[data-testid="share-request"]')), 'A : demande refusée, le code reste affiché');
   await closeDialog(B.page);
   await closeDialog(A.page);
 

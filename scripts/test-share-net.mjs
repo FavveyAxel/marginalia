@@ -254,7 +254,7 @@ const codes = [];
   const R = H.PROOF_RATE;
   const perDay = R.global.cap + R.global.perSec * 86400;
   const bits = Math.log2(perDay) - (12 * Math.log2(31) - 4);
-  ok(R.perSource.cap === 3 && R.perSource.perSec === 0.1 && R.global.cap === 50 && R.global.perSec === 5 && bits < -36.5, `borne par défaut : ≤ ${perDay} preuves vérifiées par jour, réussite ≤ 2^${bits.toFixed(1)} par jour`, R);
+  ok(R.perSource.cap === 3 && R.perSource.perSec === 0.1 && R.global.cap === 200 && R.global.perSec === 100 && bits < -32.3, `borne par défaut (mesurée dans test-net-dos) : ≤ ${perDay} preuves vérifiées par jour, réussite ≤ 2^${bits.toFixed(1)} par jour`, R);
 }
 
 // ── 5. Code expiré (validité raccourcie), trouvé par diffusion ──

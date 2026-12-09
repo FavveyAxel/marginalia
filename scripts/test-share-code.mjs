@@ -98,14 +98,17 @@ ok(T.readCodeInput('735729').problem === null && T.oldFormat(T.readCodeInput('73
 const withO = c0.slice(0, 11) + 'O';
 ok(K.parseCode(withO).error === 'chars' && T.readCodeInput(withO).problem === T.BAD_CHARS_MESSAGE, 'un O (ou 0, 1, I, L) → message « jamais 0, 1, O, I ni L »');
 for (const bad of ['', 'ABC', c0.slice(0, 11), c0 + 'A', c0.slice(0, 11) + '!', '1234567']) ok(K.parseCode(bad).error === 'format', `parseCode « ${bad} » → refusé (format)`);
-// Rien n'est retiré en silence ni tronqué : texte autour, signe en trop, pleine chasse, espace invisible.
+// Rien n'est retiré en silence ni tronqué : texte autour, signe en trop, pleine chasse, lettres hors ASCII
+// que la mise en majuscules changerait (« ſ » → S, « ﬀ » → FF, « ı » → I).
 const flagged = [
   [c0 + 'A', T.tooLongMessage(13)],
   ['A' + g0, T.tooLongMessage(13)],
   [`Code : ${g0}`, T.OTHER_CHARS_MESSAGE],
   [`Le code est ${g0}`, T.tooLongMessage(9 + 12)],
   [`${c0.slice(0, 4)}/${c0.slice(4, 8)}/${c0.slice(8)}`, T.OTHER_CHARS_MESSAGE],
-  [`${c0.slice(0, 4)}\u200b${c0.slice(4, 8)}\u200b${c0.slice(8)}`, T.OTHER_CHARS_MESSAGE],
+  ['\u017f' + c0.slice(1), T.OTHER_CHARS_MESSAGE],
+  ['\ufb00' + c0.slice(2), T.OTHER_CHARS_MESSAGE],
+  ['\u0131' + c0.slice(1), T.OTHER_CHARS_MESSAGE],
   [[...g0].map((ch) => (ch === '-' ? '-' : String.fromCharCode(ch.charCodeAt(0) + 0xfee0))).join(''), T.WIDE_CHARS_MESSAGE],
 ];
 for (const [x, msg] of flagged) {
@@ -113,10 +116,17 @@ for (const [x, msg] of flagged) {
   ok(!r.ok && r.problem === msg && r.shown === x && !K.parseCode(x).code, `« ${x} » : signalé tel quel (${msg.slice(0, 40)}…), jamais cherché ; refusé aussi par parseCode`, { chars: r.chars, problem: r.problem });
 }
 
+// Invisibles d'un copier-coller (espace sans chasse, trait d'union conditionnel, liants) : retirés sans
+// message (l'utilisateur ne peut pas les voir), le code est lu tel quel.
+for (const x of [`${c0.slice(0, 4)}\u200b${c0.slice(4, 8)}\u200b${c0.slice(8)}`, `${g0.slice(0, 5)}\u00ad${g0.slice(5)}`, `\u200d${g0}\u2060`, `\ufeff${c0}`]) {
+  const r = T.readCodeInput(x);
+  ok(r.ok && r.chars === c0 && r.shown === g0 && K.parseCode(x).code === c0, `invisibles retirés sans message : ${JSON.stringify(x)} → ${g0}`, { problem: r.problem, chars: r.chars });
+}
+
 // ── 4. Concordance au hasard : tout ce que le champ déclare complet, parseCode l'accepte à l'identique ──
 // Le champ ne cherche (ok) QUE si parseCode accepte la même saisie brute, et alors au même code ; il ne
 // cherche jamais un code différent de ce qui a été saisi (ses signes retenus sont la saisie, séparateurs ôtés).
-const pool = K.CODE_ALPHABET + K.CODE_ALPHABET.toLowerCase() + '01OIL -.' + '  --' + ':/,Ａ２\u200b\u00a0\u3000ßé';
+const pool = K.CODE_ALPHABET + K.CODE_ALPHABET.toLowerCase() + '01OIL -.' + '  --' + ':/,Ａ２\u200b\u00a0\u3000ßé\u00ad\u200d\u2060\u017f\ufb00\u0131';
 let agree = 0;
 const disagree = [];
 for (let i = 0; i < 100000; i++) {
@@ -129,7 +139,8 @@ for (let i = 0; i < 100000; i++) {
   else if (r.ok) {
     agree++;
     if (r.chars !== p.code || K.parseCode(r.chars).code !== r.chars) disagree.push(['code', s]);
-    if (s.toUpperCase().replace(/[\s\-_.·–—]/g, '') !== r.chars) disagree.push(['autre code que la saisie', s]);
+    if (s.replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, '').replace(/[\s\-_.·–—]/g, '').toUpperCase() !== r.chars) disagree.push(['autre code que la saisie', s]);
+    if (/[^\x00-\x7f\u00a0\u3000\u00AD\u200B-\u200D\u2060\uFEFF]/.test(s)) disagree.push(['lettre hors ASCII acceptée', s]);
   }
 }
 ok(disagree.length === 0 && agree > 100, `100 000 saisies au hasard : le champ cherche exactement quand parseCode accepte, au même code (${agree} codes)`, disagree.slice(0, 5));

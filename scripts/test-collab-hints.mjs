@@ -96,11 +96,28 @@ ok(p1b.status === 400 && ev.filter((e) => e.type === 'attempt').length === 1, 'c
 const forged = o1.hs.slice(0, -4) + (o1.hs.endsWith('AAAA') ? 'BBBB' : 'AAAA');
 const p1c = await call('POST', 'prove', badProof(forged), '127.0.0.20');
 ok(p1c.status === 400 && ev.filter((e) => e.type === 'attempt').length === 1, 'collab : défi falsifié → refusé (400), aucun essai', p1c.json);
+// Défi NEUF (jamais servi) falsifié : nonce, heure ou étiquette modifiés → refusés sans vérification ;
+// le défi d'origine sert encore ensuite (une fois).
+{
+  const o2 = (await call('POST', 'open', { id: hello.id, n: canon }, '127.0.0.19')).json;
+  const raw = Buffer.from(o2.hs, 'base64url');
+  const flip = (i) => {
+    const b = Buffer.from(raw);
+    b[i] ^= 0x40;
+    return b.toString('base64url');
+  };
+  const fr = [];
+  for (const i of [0, 15, 16, 23, 24, 39]) fr.push((await call('POST', 'prove', badProof(flip(i)), '127.0.0.19')).status);
+  ok(fr.every((x) => x === 400) && ev.filter((e) => e.type === 'attempt').length === 1, 'collab : défi neuf falsifié (nonce, heure, étiquette) → refusé (400), aucun essai', fr);
+  const ok2 = await call('POST', 'prove', badProof(o2.hs), '127.0.0.19');
+  const re2 = await call('POST', 'prove', badProof(o2.hs), '127.0.0.19');
+  ok(ok2.status === 403 && re2.status === 400 && ev.filter((e) => e.type === 'attempt').length === 2, 'collab : le défi d’origine sert ensuite une fois (403), puis est refusé (400)', [ok2.status, re2.status]);
+}
 for (let i = 0; i < 9; i++) {
   const o = (await call('POST', 'open', { id: hello.id, n: canon }, `127.0.0.${21 + i}`)).json;
   await call('POST', 'prove', badProof(o.hs), `127.0.0.${21 + i}`);
 }
-ok(host.info().codeState === 'open' && !ev.some((e) => e.type === 'code-closed') && ev.filter((e) => e.type === 'attempt').length === 10, 'collab : 10 preuves fausses → toutes comptées, code toujours ouvert (plus de fermeture par n’importe qui)', host.info().codeState);
+ok(host.info().codeState === 'open' && !ev.some((e) => e.type === 'code-closed') && ev.filter((e) => e.type === 'attempt').length === 11, 'collab : 11 preuves fausses → toutes comptées, code toujours ouvert (plus de fermeture par n’importe qui)', host.info().codeState);
 const c1 = await call('POST', 'open', { id: hello.id, n: canon }, '127.0.0.30');
 const c2 = await call('POST', 'open', { id: hello.id, n: randN() }, '127.0.0.30');
 ok(c1.status === 200 && c1.json.state === 'open' && c1.json.hint === canonHints.values().next().value && typeof c1.json.hs === 'string', 'collab : après des preuves fausses, toujours le même indice canonique', c1.json.hint);
@@ -170,6 +187,16 @@ host.stop();
   for (let i = 0; i < 200; i++) await scall('POST', 'open', { id: sh.id, n: scan }, `127.0.2.${(i % 50) + 1}`);
   const spv = await scall('POST', 'prove', badProof(sv.hs), '127.0.0.1');
   ok(spv.status === 403 && spv.json.error === 'bad-code' && sev.filter((e) => e.type === 'attempt').length === 1, 'partage : défi toujours bon après 200 /open d’autres provenances ; seule la preuve fausse compte', spv.json);
+  // Rejeu de bout en bout côté partage : le même défi, depuis une autre provenance, est refusé sans vérification.
+  const rp = await scall('POST', 'prove', badProof(sv.hs), '127.0.0.2');
+  ok(rp.status === 400 && rp.json.error === 'handshake' && sev.filter((e) => e.type === 'attempt').length === 1, 'partage : défi déjà servi, rejoué d’une autre provenance → refusé (400), aucun essai', rp.json);
+  // Défi neuf falsifié côté partage : refusé ; le défi d'origine sert encore.
+  const sv2 = (await scall('POST', 'open', { id: sh.id, n: scan }, '127.0.0.3')).json;
+  const b2 = Buffer.from(sv2.hs, 'base64url');
+  b2[39] ^= 1;
+  const fp = await scall('POST', 'prove', badProof(b2.toString('base64url')), '127.0.0.3');
+  const gp = await scall('POST', 'prove', badProof(sv2.hs), '127.0.0.3');
+  ok(fp.status === 400 && gp.status === 403 && sev.filter((e) => e.type === 'attempt').length === 2, 'partage : défi neuf falsifié → refusé (400) ; l’original est ensuite vérifié (403)', [fp.status, gp.status]);
   snd.stop();
   // Anciens destinataires (3.62, d'avant la 3.57) : jamais de réception, l'émetteur est prévenu ;
   // nouveau destinataire face à un ancien émetteur : message clair.

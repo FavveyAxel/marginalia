@@ -128,12 +128,14 @@ await host.newCode();
 const h3 = (await call('GET', 'hello')).json;
 const can3 = H.b64(H.canonicalN(Buffer.from(h3.id, 'base64url')));
 const victim = (await call('POST', 'open', { id: h3.id, n: can3 }, '127.0.0.1')).json;
-for (let i = 0; i < 40; i++) await call('POST', 'open', { id: h3.id, n: can3 }, '127.0.0.2');
+// 40 /open d'une même adresse : au-delà de son débit d'ouverture (wifi.cjs), les suivants sont refusés.
+let cut3 = 0;
+for (let i = 0; i < 40; i++) await call('POST', 'open', { id: h3.id, n: can3 }, '127.0.0.2').catch(() => cut3++);
 const opens = [];
 for (let i = 0; i < 200; i++) opens.push(call('POST', 'open', { id: h3.id, n: can3 }, `127.0.1.${(i % 50) + 1}`));
 await Promise.all(opens);
 const pv = await call('POST', 'prove', badProof(victim.hs), '127.0.0.1');
-ok(pv.status === 403 && pv.json.error === 'bad-code', 'collab : défi d’un invité gardé après 240 /open d’autres provenances', pv);
+ok(pv.status === 403 && pv.json.error === 'bad-code', `collab : défi d’un invité gardé après 240 /open d’autres provenances (${cut3} refusés au débit d’une adresse)`, pv);
 ok(host.info().codeState === 'open', 'collab : code toujours ouvert après l’inondation');
 
 // ── 4. Ancien protocole : jamais de connexion, l'hôte est prévenu ──

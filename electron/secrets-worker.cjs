@@ -90,6 +90,10 @@ function needSk() {
 function keepSk(k) {
   if (sk && sk !== k) sk.fill(0);
   sk = k;
+  for (const c of caps.values()) {
+    c.info = null; // relues avec cette clé
+    c.err = null;
+  }
 }
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
 /**
@@ -129,8 +133,137 @@ function openFile(k, wsId, b, ctx) {
 }
 const listOf = (set) => [...set];
 const ctxOf = (c) => (typeof c === 'string' ? c : undefined);
+const relKey = (rel) => String(rel).split(/[\\/]+/).filter(Boolean).join('/');
+const macEq = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
-/** Fichier MGLSPC1 (3.59) refusé : l'espace a été converti, un tel fichier a été mis là par quelqu'un d'autre. */
+// ── Capsules de TOUS les espaces chiffrés (verrouillés compris) ──
+// Le processus principal tient ici une copie des capsules chiffrées de la base (spCapsules, à chaque
+// changement). Avec la clé maîtresse, elles s'ouvrent toutes : seuls leur génération, la liste des
+// éléments qu'elles citent et leurs sorties notées en sont gardés (jamais le contenu), pour la règle de
+// sortie ci-dessous. Un espace « verrouillé » dans l'interface n'est pas déverrouillé pour autant : rien
+// de son contenu n'est rendu.
+const caps = new Map(); // espace → { blob, info: { gen, legacy, holds: Set, ranges: Set, released } | null, err }
+/**
+ * La capsule cite l'élément : elle le contient, ou l'espace le range — sauf s'il est aussi rangé dans un
+ * espace ordinaire (`plain`, d'après la base commune) : il est alors commun (partage de la base, voir
+ * src/lib/spaces.ts), et seule la capsule qui le contient compte.
+ */
+const citesId = (info, id, plain) => info.holds.has(id) || (info.ranges.has(id) && !(plain && plain.has(id)));
+function capInfo(ws) {
+  const c = caps.get(ws);
+  if (!c) return null;
+  if (!c.info && !c.err) {
+    try {
+      const o = spacesKit.openCapsuleInfo(needSk(), ws, c.blob);
+      let parsed;
+      try {
+        parsed = JSON.parse(o.bytes.toString('utf8'));
+      } finally {
+        o.bytes.fill(0);
+      }
+      c.info = { gen: o.gen, legacy: !!o.legacy, holds: spacesKit.capsuleFileOwners(parsed || {}), ranges: spacesKit.capsuleRanged(parsed || {}), released: spacesKit.cleanReleased(o.released || {}) };
+    } catch (e) {
+      if (e && e.code === 'MG_SPACE_LOCKED') throw e;
+      c.err = String((e && e.message) || e);
+    }
+  }
+  return c;
+}
+/**
+ * Capsule dont rien ne garantit qu'elle est la dernière écrite (null : rien à redire). `anchors` : repère
+ * des générations (spaces-anchor.json, hors de la base), dont chaque entrée porte un HMAC de la clé
+ * maîtresse. Suspecte : repère invalide, repère plus récent que la capsule, ou repère absent alors qu'une
+ * capsule de la base a une génération (une capsule sans génération et sans repère : base d'avant la 3.63).
+ */
+function suspectOf(ws, anchors) {
+  const c = capInfo(ws);
+  if (!c || c.err) return 'illisible';
+  const a = anchors && typeof anchors === 'object' ? anchors[ws] : null;
+  if (a) {
+    if (!spacesKit.isGen(a.n) || !macEq(spacesKit.genMac(needSk(), ws, a.n), a.mac)) return 'repère invalide';
+    return a.n > c.info.gen ? 'plus ancienne' : null;
+  }
+  for (const w of caps.keys()) {
+    const o = capInfo(w);
+    if (o && o.info && o.info.gen > 0) return 'repère absent';
+  }
+  return null;
+}
+/**
+ * LA règle de sortie d'un fichier scellé, en un seul endroit : rien d'autre, dans ce processus, ne rend à
+ * qui que ce soit le contenu en clair d'un fichier pour qu'il soit écrit en clair, ni ne le rescelle pour
+ * un autre espace. Fichier `buf` scellé par `from` (vérifié ici d'après son en-tête), à l'emplacement `ctx`
+ * de l'élément `id` :
+ *   • vers un autre espace `to` : la capsule de `to` cite l'élément et n'est pas suspecte ; celle de `from`
+ *     n'est pas suspecte et ne cite plus l'élément (sauf retrait du chiffrement de `from`, `drop`) ;
+ *   • en clair (`to` null) : AUCUNE capsule ne cite l'élément (pas même celle d'un espace verrouillé ;
+ *     retrait du chiffrement : la sienne exceptée), `from` est ouvert et sa capsule n'est pas suspecte, et
+ *     elle note la sortie de CE fichier (chemin et empreinte du chiffré) — sauf retrait du chiffrement ;
+ *   • fichier MGLSPC1 (rien ne le lie à sa place) : seulement si la capsule de `from` cite l'élément, ou
+ *     si l'élément vient de quitter `from` dans cette session (`left`) ; jamais rendu en clair sans retrait.
+ * « Cite » : voir citesId (contient, ou range sans que l'élément soit aussi dans un espace ordinaire).
+ * Une capsule qui cite l'élément le garde scellé, même suspecte : ce refus est dit en premier.
+ * Une capsule illisible : refus. La quarantaine (`from` = QUARANTINE) n'a pas de capsule : elle passe à un
+ * espace qui cite l'élément, ou en clair si aucune capsule ne le cite.
+ * Rend { ok: false, code, ws } (refus, sans rien ouvrir), { ok: true } (`check`), ou le résultat.
+ */
+function exitRule(a) {
+  const k = needSk();
+  const b = asBuffer(a.buf);
+  const id = a.id;
+  const refuse = (code, ws) => ({ ok: false, code, ws: ws || null });
+  if (!spacesKit.isSpaceId(id) || typeof a.ctx !== 'string' || !a.ctx.startsWith(id + '/')) throw new Error('Sortie : élément ou emplacement invalide');
+  const from = spacesKit.ownerOf(k, b, [...caps.keys(), QUARANTINE]);
+  if (!from || from !== a.from) return refuse('MG_BADKEY');
+  const to = a.to || null;
+  if (to !== null && (!caps.has(to) || to === from)) return refuse('MG_BADKEY', to);
+  for (const w of caps.keys()) if (capInfo(w).err) return refuse('MG_CAPSULE', w);
+  const common = new Set(Array.isArray(a.plain) ? a.plain : []);
+  const citing = [...caps.keys()].filter((w) => citesId(capInfo(w).info, id, common));
+  const legacy = spacesKit.isLegacyFile(b);
+  const drop = a.drop === true && from !== QUARANTINE;
+  // Une capsule qui cite l'élément le garde scellé, même suspecte (« citer pour sceller ») : dit d'abord.
+  if (from !== QUARANTINE && to && citing.includes(from) && !drop) return refuse('MG_CITED', from);
+  if (!to) {
+    const others = citing.filter((w) => !(drop && w === from));
+    if (others.length) return refuse('MG_CITED', others[0]);
+  }
+  if (from !== QUARANTINE) {
+    if (suspectOf(from, a.anchors)) return refuse('MG_SUSPECT', from);
+    if (legacy && !citing.includes(from) && a.left !== from) return refuse('MG_V1_FOREIGN', from);
+  }
+  if (to) {
+    if (!citesId(capInfo(to).info, id, common)) return refuse('MG_NOT_CITED', to);
+    if (suspectOf(to, a.anchors)) return refuse('MG_SUSPECT', to);
+  } else {
+    if (from !== QUARANTINE) {
+      const unlocked = new Set(Array.isArray(a.unlocked) ? a.unlocked : []);
+      if (!unlocked.has(from)) return refuse('MG_SPACE_LOCKED', from);
+      if (!drop) {
+        if (legacy) return refuse('MG_NO_RELEASE', from);
+        const rec = capInfo(from).info.released[id];
+        const r = relKey(a.rel);
+        const h = sha256(b);
+        if (!Array.isArray(rec) || !rec.some(([x, y]) => x === r && y === h)) return refuse('MG_NO_RELEASE', from);
+      }
+    }
+  }
+  if (a.check) return { ok: true };
+  const plain = openFile(k, from, b, a.ctx);
+  try {
+    if (!to) return { ok: true, buf: exact(plain) };
+    const hash = sha256(plain);
+    const out = spacesKit.seal(k, to, plain, a.ctx);
+    const back = spacesKit.open(k, to, out, a.ctx);
+    const same = sha256(back) === hash;
+    back.fill(0);
+    if (!same) throw new Error('Transfert : vérification échouée');
+    return { ok: true, buf: exact(out), hash };
+  } finally {
+    plain.fill(0);
+  }
+}
+
 function checkNew(pw) {
   try {
     vault.checkNewPassword(pw);
@@ -145,6 +278,7 @@ const ops = {
   forget() {
     if (sk) sk.fill(0);
     sk = null;
+    caps.clear();
     return true;
   },
   counts() {
@@ -276,14 +410,42 @@ const ops = {
     return spacesKit.ownerOf(needSk(), asBuffer(head), Array.isArray(wsIds) ? wsIds : []);
   },
   /**
-   * Fichier ouvert pour le rendu (retrait par poignée) ; `toMain` : fichier qui QUITTE l'espace (redevient
-   * commun). Un fichier MGLSPC1 (sans emplacement) est accepté s'il s'ouvre avec la clé de l'espace :
-   * main.cjs le convertit aussitôt (voir reconcileItem).
+   * Fichier ouvert pour le rendu (retrait par poignée), pour être LU. Un fichier qui quitte son espace
+   * (en clair ou vers un autre espace) ne sort que par spExit.
    */
-  spOpenFile({ wsId, buf, ctx, toMain }) {
+  spOpenFile({ wsId, buf, ctx }) {
     const plain = openFile(needSk(), wsId, asBuffer(buf), ctxOf(ctx));
-    if (toMain) return exact(plain);
     return { rh: putReveal(plain) };
+  },
+  /** Capsules chiffrées de la base : `set` (espace → capsule) remplacées, `gone` retirées. */
+  spCapsules({ set, gone }) {
+    for (const ws of Array.isArray(gone) ? gone : []) caps.delete(ws);
+    for (const [ws, blob] of Object.entries(set && typeof set === 'object' ? set : {})) {
+      if (spacesKit.isSpaceId(ws) && typeof blob === 'string') caps.set(ws, { blob, info: null, err: null });
+    }
+    return caps.size;
+  },
+  /** Espaces dont la capsule cite chacun des éléments `ids` (verrouillés compris) ; capsule illisible : `bad`. */
+  spCiting({ ids, plain }) {
+    const pl = new Set(Array.isArray(plain) ? plain : []);
+    const out = {};
+    const bad = [];
+    for (const w of caps.keys()) if (capInfo(w).err) bad.push(w);
+    for (const id of Array.isArray(ids) ? ids : []) out[id] = [...caps.keys()].filter((w) => !bad.includes(w) && citesId(capInfo(w).info, id, pl));
+    return { citing: out, bad };
+  },
+  /** État de chaque capsule (génération, suspecte ou non : voir suspectOf), sans rien de son contenu. */
+  spCapsuleStates({ anchors }) {
+    const out = {};
+    for (const w of caps.keys()) {
+      const c = capInfo(w);
+      out[w] = c.err ? { err: true, suspect: 'illisible' } : { gen: c.info.gen, legacy: c.info.legacy, suspect: suspectOf(w, anchors) };
+    }
+    return out;
+  },
+  /** Sortie d'un fichier scellé (en clair, ou vers un autre espace) : voir exitRule, seul chemin. */
+  spExit(a) {
+    return exitRule(a && typeof a === 'object' ? a : {});
   },
   /** Scelle un contenu déposé par le rendu (`h`) ou confié par le processus principal (`buf` : contenu qui ENTRE dans l'espace). */
   spSealFile({ wsId, h, buf, ctx }) {
@@ -295,35 +457,23 @@ const ops = {
     }
   },
   /**
-   * Fichier qui passe d'un espace (ou de la quarantaine) à un autre, sans jamais être en clair hors d'ici :
-   * rescellé pour `to` avec son emplacement, rouvert et comparé avant d'être rendu. `hash` : empreinte du
-   * contenu en clair, que le processus principal compare à celle du fichier relu sur le disque.
-   */
-  spTransferFile({ from, to, buf, ctx }) {
-    const k = needSk();
-    if (typeof ctx !== 'string') throw new Error('Transfert : emplacement manquant');
-    const plain = openFile(k, from, asBuffer(buf), ctx);
-    try {
-      const hash = sha256(plain);
-      const out = spacesKit.seal(k, to, plain, ctx);
-      const back = spacesKit.open(k, to, out, ctx);
-      const same = sha256(back) === hash;
-      back.fill(0);
-      if (!same) throw new Error('Transfert : vérification échouée');
-      return { buf: exact(out), hash };
-    } finally {
-      plain.fill(0);
-    }
-  },
-  /**
    * Conversion d'un fichier MGLSPC1 (3.59) en MGLSPC2 (emplacement `ctx` authentifié) : le fichier
    * converti est rouvert et comparé à l'original avant d'être rendu. `hash` : empreinte du contenu en
    * clair, que le processus principal compare à celle du fichier relu sur le disque (spFileHash).
+   * Rien ne lie un MGLSPC1 à sa place : converti (lié à cette place) seulement si la capsule de l'espace
+   * cite l'élément, ou s'il vient d'en sortir dans cette session (`left`).
    */
-  spUpgradeFile({ wsId, buf, ctx }) {
+  spUpgradeFile({ wsId, buf, ctx, left }) {
     const k = needSk();
     const b = asBuffer(buf);
     if (!spacesKit.isLegacyFile(b) || typeof ctx !== 'string') throw new Error('Conversion : fichier inattendu');
+    const id = ctx.slice(0, ctx.indexOf('/'));
+    const c = capInfo(wsId);
+    if (!c || c.err || (!citesId(c.info, id, null) && left !== wsId)) {
+      const e = new Error('Ancien fichier chiffré (format d’avant la 3.63) d’un autre document : pas converti.');
+      e.code = 'MG_V1_FOREIGN';
+      throw e;
+    }
     const plain = openFile(k, wsId, b);
     try {
       const hash = sha256(plain);

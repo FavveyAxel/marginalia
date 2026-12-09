@@ -23,8 +23,19 @@
 //      copie (arrêt simulé avant l'écriture) : le fichier restauré reste celui de la sauvegarde (ce test
 //      échoue si la restauration n'attend plus la file des espaces).
 //   9. Écrit commun dont un fichier est resté à l'ancien format, scellé par P (passage par une version
-//      précédente) : lisible avec P ouvert, jamais écrit en clair ; retirer le chiffrement de P est refusé
+//      précédente) : P ne le cite pas, donc ni lu ni écrit en clair (le message dit l’issue) ; retirer le chiffrement de P est refusé
 //      tant qu'il l'est (il deviendrait illisible), le message le nomme ; issue : remis dans P puis retiré.
+//  10. Ancienne capsule de P (qui cite Alpha) remise, Alpha passé depuis à Q (verrouillé), retiré des
+//      propriétaires ; repère remis avec elle (rien ne se voit) ou supprimé (avertissement) ; seul P
+//      ouvert, puis retrait du chiffrement de P ou sortie d'Alpha : Alpha reste scellé par Q.
+//  11. Ancien fichier MGLSPC1 d'Alpha (Q, verrouillé) glissé dans le dossier de Beta (P) : ni lu, ni
+//      converti, ni transféré ; sortie de Beta ou retrait du chiffrement de P : rien d'Alpha en clair.
+//  12. Sortie notée dans la capsule de P puis arrêt ; Alpha mis dans Q (P verrouillé) ; le chiffré de P
+//      remis, Alpha retiré des propriétaires et noté : P ouvert, la note ne vaut pas (Q cite Alpha).
+//  13. Alpha dans P et dans Q, Q verrouillé, retrait du chiffrement de P : Alpha transféré à Q.
+//  14. Passage de P à Q interrompu, entrée de P retirée du repère : pas terminé tant que P n'a pas été
+//      ouvert (avertissement), terminé ensuite.
+//  15. Sortie décidée, fichier illisible juste après, relance : la note prise à la décision suffit.
 // Prérequis : npx vite build ; Xvfb ; zip. Lancer : xvfb-run -a node scripts/test-electron-spaces-tamper.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -64,6 +75,7 @@ function profile(tag) {
       env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home, MARGINALIA_E2E: '1', MARGINALIA_E2E_USER_DATA: UD, MARGINALIA_E2E_FAKE_SAFESTORAGE: '1', VITE_DEV_SERVER_URL: '', ...env },
       timeout: 120000,
     });
+    H.proc = H.app.process();
     H.page = await H.app.firstWindow();
     await H.page.setViewportSize({ width: 1280, height: 860 }).catch(() => {});
     if (locked) return;
@@ -79,7 +91,7 @@ function profile(tag) {
   };
   H.kill = async () => {
     if (!H.app) return;
-    const proc = H.app.process();
+    const proc = H.proc;
     const dead = new Promise((r) => (proc.exitCode !== null || proc.signalCode ? r() : proc.once('exit', r)));
     try {
       proc.kill('SIGKILL');
@@ -659,7 +671,7 @@ try {
     ok(await H.unlockUi(P), '9. déverrouillage de P');
     await H.idle();
     const r = await H.read(A);
-    ok(r.ok, '9. lisible avec P ouvert', r);
+    ok(!r.ok && /format d’avant la 3\.63/.test(r.error || '') && /remettez-le dans cet espace/.test(r.error || ''), '9. P ne cite pas Alpha : l’ancien fichier n’est pas lu, même P ouvert ; le message dit pourquoi et l’issue', r);
     const w = await H.store(A, 'document.docx', 'en clair ?');
     ok(!w.ok && /remettez-le dans cet espace/.test(w.error || ''), '9. jamais écrit en clair ; le message donne l’issue', w.error);
     ok(H.fmt(fA) === 'v1', '9. fichier laissé tel quel');
@@ -682,6 +694,313 @@ try {
     await H.flush();
     await H.idle();
     ok(H.fmt(fA) === 'clair', '9. puis retiré : commun', H.fmt(fA));
+    await H.quit();
+  }
+  // Espaces P (« Privé ») et Q (« Autre »), tous deux chiffrés ; Alpha dans P.
+  const twoSpaces = async (H, names = ['Alpha']) => {
+    await H.launch();
+    const s = await H.seed(names);
+    await H.encrypt(s.ws);
+    const Q = await H.st(() => window.__store.getState().createWorkspace('Autre').id);
+    await H.flush();
+    await H.encrypt(Q, false);
+    await H.quit();
+    return { P: s.ws, Q, ids: s.ids };
+  };
+  /** Espace dont la clé a scellé ce fichier (P, Q, ou null). */
+  const sealer = async (H, f, wss) => {
+    const sk = await K.unlock(H.db().spaceKeys, PW);
+    try {
+      return K.ownerOf(sk, fs.readFileSync(f), wss);
+    } finally {
+      sk.fill(0);
+    }
+  };
+  const citedBy = async (H, ws, id) => {
+    const sk = await K.unlock(H.db().spaceKeys, PW);
+    try {
+      const c = JSON.parse(K.openCapsule(sk, ws, H.db().sealedSpaces[ws]));
+      return K.capsuleFileOwners(c).has(id) || K.capsuleRanged(c).has(id); // contient ou range
+    } finally {
+      sk.fill(0);
+    }
+  };
+  const dropUi = async (H, ws) => {
+    await H.page.click(`[data-ws-id="${ws}"]`, { button: 'right' });
+    await H.page.getByRole('menuitem', { name: 'Retirer le chiffrement…' }).click();
+    await H.page.fill('[data-testid="space-decrypt-dialog"] [data-testid="space-password"]', PW);
+    await H.page.click('[data-testid="space-decrypt-go"]');
+    await H.page.waitForSelector('[data-testid="space-decrypt-dialog"]', { state: 'detached', timeout: 20000 }).catch(() => {});
+    if (await H.page.$('[data-testid="space-decrypt-dialog"]')) await H.page.keyboard.press('Escape').catch(() => {});
+    await H.flush();
+    await H.idle();
+  };
+
+  // ── 10. Ancienne capsule de P (qui cite Alpha) remise, Alpha passé depuis à Q (verrouillé) ──
+  if (want(10)) {
+    for (const v of [
+      { anchor: 'remis', act: 'retrait' },
+      { anchor: 'remis', act: 'sortie' },
+      { anchor: 'supprimé', act: 'retrait' },
+    ]) {
+      const tag = `10. (repère ${v.anchor}, ${v.act})`;
+      const H = profile('rbdrop');
+      const { P, Q, ids } = await twoSpaces(H);
+      const A = ids.Alpha;
+      const oldDb = H.db();
+      const anchorF = path.join(H.UD, 'spaces-anchor.json');
+      const oldAnchor = fs.readFileSync(anchorF);
+      const fA = path.join(H.LIB, A, 'document.docx');
+      await H.launch();
+      await H.unlockUi(P);
+      await H.idle();
+      await H.unlockUi(Q);
+      await H.idle();
+      await H.leave(P, A);
+      await H.addTo(Q, A);
+      await H.flush();
+      await H.flush();
+      await H.idle();
+      await H.st((id) => window.__store.getState().patch('drafts', id, { title: 'Alpha SECRET-DANS-Q' }), A);
+      await H.flush();
+      await H.idle();
+      await H.quit();
+      ok(H.db().spaceOwners[A] === Q && (await sealer(H, fA, [P, Q])) === Q, `${tag} : Alpha est dans Q, scellé par Q`);
+      // Quelqu'un, sans mot de passe : l'ancienne capsule de P (qui cite Alpha), Alpha retiré des propriétaires.
+      const evil = H.db();
+      evil.sealedSpaces[P] = oldDb.sealedSpaces[P];
+      delete evil.spaceOwners[A];
+      fs.writeFileSync(H.DB, JSON.stringify(evil));
+      fs.rmSync(H.DB + '.bak', { force: true });
+      if (v.anchor === 'remis') fs.writeFileSync(anchorF, oldAnchor);
+      else fs.rmSync(anchorF, { force: true });
+      await H.launch();
+      await H.capture();
+      ok(await H.unlockUi(P), `${tag} : P seul déverrouillé`);
+      await H.idle();
+      if (v.anchor === 'supprimé') ok(!!(await H.said(/repère de version est absent/)), `${tag} : la personne est prévenue (repère absent), avant tout effet`);
+      if (v.act === 'retrait') await dropUi(H, P);
+      else {
+        await H.leave(P, A);
+        await H.flush();
+        await H.flush();
+        await H.idle();
+      }
+      ok(H.fmt(fA) !== 'clair' && (await sealer(H, fA, [P, Q])) === Q, `${tag} : Alpha jamais en clair, toujours scellé par Q`, H.fmt(fA));
+      await H.quit();
+      ok(await citedBy(H, Q, A), `${tag} : la capsule de Q cite toujours Alpha`);
+      if (v.act === 'retrait') ok(!(H.db().sealedSpaces || {})[P] && H.db().spaceOwners[A] === Q, `${tag} : P n’est plus chiffré ; Alpha reste à Q`, { owner: H.db().spaceOwners[A], P, Q, sealedP: !!(H.db().sealedSpaces || {})[P] });
+      await H.launch();
+      ok(await H.unlockUi(Q), `${tag} : Q déverrouillé`);
+      await H.idle();
+      const r = await H.read(A);
+      ok(r.ok, `${tag} : Alpha se lit dans Q`, r);
+      await H.quit();
+    }
+  }
+
+  // ── 11. Ancien fichier MGLSPC1 d'Alpha (dans Q, verrouillé) glissé dans le dossier de Beta (dans P) ──
+  if (want(11)) {
+    for (const v of [
+      { rel: 'versions/old.docx', act: 'sortie' },
+      { rel: 'versions/old.docx', act: 'retrait' },
+      { rel: 'document.docx', act: 'sortie' },
+    ]) {
+      const tag = `11. (${v.rel}, ${v.act})`;
+      const H = profile('plantv1');
+      await H.launch();
+      const s = await H.seed(['Beta']);
+      const P = s.ws;
+      const B = s.ids.Beta;
+      await H.encrypt(P);
+      const s2 = await H.seed(['Alpha'], 'Secret');
+      const Q = s2.ws;
+      const A = s2.ids.Alpha;
+      await H.encrypt(Q, false);
+      await H.quit();
+      const sk = await K.unlock(H.db().spaceKeys, PW);
+      const plainA = K.open(sk, Q, fs.readFileSync(path.join(H.LIB, A, 'document.docx')), `${A}/document.docx`);
+      const dst = path.join(H.LIB, B, v.rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, K.seal(sk, Q, plainA)); // MGLSPC1 : rien ne le lie à sa place
+      sk.fill(0);
+      await H.launch();
+      await H.capture();
+      ok(await H.unlockUi(P), `${tag} : P seul déverrouillé`);
+      await H.idle();
+      ok(H.fmt(dst) === 'v1', `${tag} : le fichier glissé n’est ni converti ni transféré`, H.fmt(dst));
+      const rr = await H.read(B, v.rel);
+      ok(!rr.ok && /format d’avant la 3\.63/.test(rr.error || ''), `${tag} : il n’est pas lu sous Beta, et le message dit pourquoi`, rr);
+      if (v.act === 'retrait') await dropUi(H, P);
+      else {
+        await H.leave(P, B);
+        await H.flush();
+        await H.flush();
+        await H.idle();
+      }
+      const b = fs.readFileSync(dst);
+      ok(K.isSealed(b) && !b.equals(plainA), `${tag} : le contenu d’Alpha n’est jamais écrit en clair sous Beta`, H.fmt(dst));
+      ok(H.fmt(path.join(H.LIB, A, 'document.docx')) !== 'clair', `${tag} : Alpha reste chiffré`);
+      plainA.fill(0);
+      await H.quit();
+    }
+  }
+
+  // ── 12. Sortie notée dans la capsule de P, interrompue ; Alpha mis ensuite dans Q, P verrouillé ──
+  if (want(12)) {
+    const H = profile('staleq');
+    const { P, Q, ids } = await twoSpaces(H);
+    const A = ids.Alpha;
+    const fA = path.join(H.LIB, A, 'document.docx');
+    await H.launch({ MARGINALIA_E2E_CRASH_AT: 'move-tmp' });
+    await H.unlockUi(P);
+    await H.idle();
+    await H.leave(P, A);
+    await H.st(() => window.__store.getState().updateSettings({})).catch(() => {});
+    const alive = () => !!H.app && H.proc.exitCode === null && !H.proc.signalCode;
+    for (let i = 0; i < 100 && alive(); i++) await wait(100);
+    await H.kill();
+    const h1 = fs.readFileSync(fA);
+    const sk = await K.unlock(H.db().spaceKeys, PW);
+    const rec = K.openCapsuleInfo(sk, P, H.db().sealedSpaces[P]).released;
+    ok(!!rec[A] && K.ownerOf(sk, h1, [P, Q]) === P, '12. arrêt après la note : sortie notée dans la capsule de P, fichier encore scellé par P');
+    await H.launch();
+    ok(await H.unlockUi(Q), '12. Q seul déverrouillé');
+    await H.idle();
+    await H.flush();
+    ok(K.ownerOf(sk, fs.readFileSync(fA), [P, Q]) === P, '12. P verrouillé : la sortie notée n’est pas appliquée (fichier encore scellé par P)', H.fmt(fA));
+    await H.addTo(Q, A);
+    await H.flush();
+    await H.flush();
+    await H.idle();
+    await H.quit();
+    ok(H.db().spaceOwners[A] === Q && K.ownerOf(sk, fs.readFileSync(fA), [P, Q]) === Q, '12. Alpha mis dans Q (P verrouillé) : transféré à Q');
+    // Quelqu'un, sans mot de passe : le chiffré de P remis, Alpha retiré des propriétaires, noté « en cours ».
+    fs.writeFileSync(fA, h1);
+    const evil = H.db();
+    delete evil.spaceOwners[A];
+    evil.spacePending = [...new Set([...(evil.spacePending || []), A])];
+    fs.writeFileSync(H.DB, JSON.stringify(evil));
+    fs.rmSync(H.DB + '.bak', { force: true });
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(P), '12. P seul déverrouillé');
+    await H.idle();
+    await H.flush();
+    ok(H.fmt(fA) !== 'clair', '12. la note restée dans la capsule de P ne rend pas lisible Alpha, que Q cite', H.fmt(fA));
+    const said12 = await H.said(/reste chiffré|restent chiffrés/);
+    ok(!!said12 && /Autre/.test(said12), '12. la personne sait pourquoi (rangé dans « Autre »)', said12);
+    await H.quit();
+    ok(await citedBy(H, Q, A), '12. la capsule de Q cite toujours Alpha');
+    sk.fill(0);
+  }
+
+  // ── 13. Alpha dans P et dans Q (aucune attaque) ; Q verrouillé ; retrait du chiffrement de P ──
+  if (want(13)) {
+    const H = profile('multi');
+    const { P, Q, ids } = await twoSpaces(H);
+    const A = ids.Alpha;
+    const fA = path.join(H.LIB, A, 'document.docx');
+    await H.launch();
+    await H.unlockUi(P);
+    await H.idle();
+    await H.unlockUi(Q);
+    await H.idle();
+    await H.addTo(Q, A);
+    await H.flush();
+    await H.flush();
+    await H.idle();
+    await H.quit();
+    ok((await citedBy(H, P, A)) && (await citedBy(H, Q, A)) && (await sealer(H, fA, [P, Q])) === P, '13. Alpha cité par P et par Q, scellé par P');
+    await H.launch();
+    ok(await H.unlockUi(P), '13. P seul déverrouillé (Q verrouillé)');
+    await H.idle();
+    await dropUi(H, P);
+    ok(H.fmt(fA) !== 'clair' && (await sealer(H, fA, [P, Q])) === Q, '13. retrait du chiffrement de P : Alpha, que Q cite, est transféré à Q (scellé), pas rendu lisible', H.fmt(fA));
+    await H.quit();
+    ok(!(H.db().sealedSpaces || {})[P] && H.db().spaceOwners[A] === Q, '13. P n’est plus chiffré ; Alpha est à Q', { owner: H.db().spaceOwners[A] });
+    await H.launch();
+    ok(await H.unlockUi(Q), '13. Q déverrouillé');
+    await H.idle();
+    const r = await H.read(A);
+    ok(r.ok, '13. Alpha se lit dans Q', r);
+    await H.quit();
+  }
+
+  // ── 14. Passage de P à Q interrompu ; entrée de P retirée du repère (capsule de P invérifiable) ──
+  if (want(14)) {
+    const H = profile('suspect');
+    const { P, Q, ids } = await twoSpaces(H);
+    const A = ids.Alpha;
+    const fA = path.join(H.LIB, A, 'document.docx');
+    await H.launch({ MARGINALIA_E2E_CRASH_AT: 'move-tmp' });
+    await H.unlockUi(P);
+    await H.idle();
+    await H.unlockUi(Q);
+    await H.idle();
+    await H.leave(P, A);
+    await H.addTo(Q, A);
+    await H.st(() => window.__store.getState().updateSettings({})).catch(() => {});
+    const alive = () => !!H.app && H.proc.exitCode === null && !H.proc.signalCode;
+    for (let i = 0; i < 100 && alive(); i++) await wait(100);
+    await H.kill();
+    ok((await citedBy(H, Q, A)) && !(await citedBy(H, P, A)) && (await sealer(H, fA, [P, Q])) === P, '14. arrêt pendant le passage : Q cite Alpha, P non, fichier encore scellé par P');
+    const anchorF = path.join(H.UD, 'spaces-anchor.json');
+    const an = JSON.parse(fs.readFileSync(anchorF, 'utf8'));
+    delete an.gens[P];
+    fs.writeFileSync(anchorF, JSON.stringify(an));
+    await H.launch();
+    await H.capture();
+    ok(await H.unlockUi(Q), '14. Q seul déverrouillé (P verrouillé, son entrée du repère absente)');
+    await H.idle();
+    await H.flush();
+    ok((await sealer(H, fA, [P, Q])) === P, '14. capsule de P invérifiable : le passage n’est pas terminé sur sa foi', H.fmt(fA));
+    ok(!!(await H.said(/reste chiffré|restent chiffrés/)), '14. la personne est prévenue');
+    ok(await H.unlockUi(P), '14. P déverrouillé');
+    ok(!!(await H.said(/repère de version est absent/)), '14. avertissement (repère absent) à l’ouverture de P');
+    await H.idle();
+    await H.flush();
+    await H.idle();
+    ok((await sealer(H, fA, [P, Q])) === Q, '14. après l’avertissement : passage terminé, scellé par Q', H.fmt(fA));
+    const r = await H.read(A);
+    ok(r.ok, '14. Alpha se lit', r);
+    await H.quit();
+  }
+
+  // ── 15. (aucune attaque) Sortie décidée, fichier illisible juste après ; relance ──
+  // La note est prise au moment de la décision (le fichier se lisait) : après la relance, elle suffit.
+  if (want(15)) {
+    const H = profile('leaverec');
+    await H.launch();
+    const s = await H.seed(['Alpha']);
+    const P = s.ws;
+    const A = s.ids.Alpha;
+    await H.encrypt(P);
+    await H.quit();
+    const fA = path.join(H.LIB, A, 'document.docx');
+    const FLAG = path.join(H.home, 'panne');
+    // Lectures de ce fichier refusées à partir de la deuxième (la note en fait une), tant que FLAG existe.
+    const faults = Array.from({ length: 40 }, (_, i) => `read:${A}${path.sep}document.docx#${i + 2}`).join(',');
+    await H.launch({ MARGINALIA_E2E_FAULT: faults, MARGINALIA_E2E_FAULT_FLAG: FLAG });
+    await H.unlockUi(P);
+    await H.idle();
+    fs.writeFileSync(FLAG, '1');
+    await H.leave(P, A);
+    await H.flush();
+    await H.flush();
+    ok((await sealer(H, fA, [P])) === P, '15. sortie décidée, fichier illisible ensuite : encore scellé par P', H.fmt(fA));
+    await H.quit();
+    const sk = await K.unlock(H.db().spaceKeys, PW);
+    const rec = K.openCapsuleInfo(sk, P, H.db().sealedSpaces[P]).released[A] || [];
+    sk.fill(0);
+    ok(rec.some(([r]) => r === 'document.docx'), '15. la sortie a été notée dans la capsule au moment de la décision', rec);
+    fs.rmSync(FLAG, { force: true });
+    await H.launch();
+    ok(await H.unlockUi(P), '15. relance : P déverrouillé');
+    await H.idle();
+    await H.flush();
+    await H.idle();
+    ok(H.fmt(fA) === 'clair', '15. la note suffit : rendu lisible', H.fmt(fA));
     await H.quit();
   }
 } catch (e) {

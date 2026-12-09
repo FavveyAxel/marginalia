@@ -10,7 +10,10 @@
 //      fois ; capsule rescellée au-dessus du repère, fichiers toujours MGLSPC2 (le drapeau FILES_V2
 //      n'a plus d'effet : un fichier de l'ancien format qui s'ouvre avec la clé de son espace est lu et
 //      converti sur-le-champ, quel que soit ce drapeau) ;
-//   4. ouverture suivante : sans avertissement.
+//   4. ouverture suivante : sans avertissement ;
+//   5. de nouveau la version précédente : tout se lit ;
+//   6. une sortie notée dans la capsule (champ « r »), interrompue : la version précédente ouvre l'espace
+//      sans « base endommagée » ; de retour ici, l'écrit sorti finit commun et lisible (issue si besoin).
 // MARGINALIA_OLD_ROOT : dossier d'une version précédente construite (electron/, dist/, node_modules/).
 // Absent : le test la construit lui-même (git archive de MARGINALIA_OLD_REF, bd0055e par défaut, dans un
 // dossier temporaire, node_modules lié, npx vite build). Impossible à construire : ÉCHEC (jamais sauté).
@@ -61,13 +64,16 @@ const LIB = path.join(UD, 'library');
 const ANCHOR = path.join(UD, 'spaces-anchor.json');
 const PW = 'mot de passe des espaces 4471';
 let app, page;
-async function launch(root) {
+let appProc = null;
+const procOf = (a) => (a ? appProc : null);
+async function launch(root, extra = {}) {
   app = await electron.launch({
     executablePath: path.join(root, 'node_modules/electron/dist/electron'),
     args: ['--no-sandbox', root],
-    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home, MARGINALIA_E2E: '1', MARGINALIA_E2E_USER_DATA: UD, VITE_DEV_SERVER_URL: '' },
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: home, MARGINALIA_E2E: '1', MARGINALIA_E2E_USER_DATA: UD, VITE_DEV_SERVER_URL: '', ...extra },
     timeout: 120000,
   });
+  appProc = app.process(); // gardé : après un arrêt brutal, app.process() n'est plus utilisable
   page = await app.firstWindow();
   await page.setViewportSize({ width: 1280, height: 860 }).catch(() => {});
   await page.waitForFunction(() => window.__store && window.__store.getState().ready, null, { timeout: 120000 });
@@ -182,6 +188,54 @@ try {
   ok(u5.open.includes(seed.prive), 'version précédente, deuxième fois : espace ouvert');
   const r5 = await readAll([...seed.drafts, added]);
   ok(r5.every((x) => x === true), 'version précédente : tous les écrits se lisent', r5);
+  await quit();
+
+  // ── 6. Capsule qui porte une sortie notée (champ « r »), puis la version précédente ──
+  const d2 = seed.drafts[1];
+  await launch(ROOT, { MARGINALIA_E2E_CRASH_AT: 'move-tmp' });
+  await uiUnlock(seed.prive);
+  await idle();
+  await st(({ ws, id }) => {
+    const s = window.__store.getState();
+    for (const it of s.wsItems.filter((i) => i.workspaceId === ws && i.refId === id)) s.removeFromWorkspace(it.id);
+  }, { ws: seed.prive, id: d2 });
+  await st(() => window.__store.getState().updateSettings({})).catch(() => {});
+  const proc6 = procOf(app);
+  for (let i = 0; i < 100 && proc6 && proc6.exitCode === null && !proc6.signalCode; i++) await wait(100);
+  try { if (proc6) proc6.kill('SIGKILL'); } catch {}
+  app = null;
+  const raw6 = K.openCapsuleInfo(sk, seed.prive, db().sealedSpaces[seed.prive]);
+  raw6.bytes.fill(0);
+  ok(!!raw6.released[d2] && fmt(d2) === 'v2', 'cette version : sortie notée dans la capsule (champ r), arrêt avant que le fichier ne soit rendu', { r: Object.keys(raw6.released) });
+  await launch(OLD);
+  const u6 = await uiUnlock(seed.prive);
+  ok(u6.open.includes(seed.prive) && !/endommagée|illisible/.test(u6.text), 'version précédente : la capsule qui porte « r » s’ouvre, sans « base endommagée »', u6.open.includes(seed.prive) ? '' : u6.text.slice(0, 300));
+  const r6 = await readAll([seed.drafts[0], added]);
+  ok(r6.every((x) => x === true), 'version précédente : les écrits de l’espace se lisent', r6);
+  await flush();
+  await quit();
+  await launch(ROOT);
+  const u7 = await uiUnlock(seed.prive);
+  ok(u7.open.includes(seed.prive) && !/endommagée/.test(u7.text), 'retour à cette version : espace ouvert', u7.open.includes(seed.prive) ? '' : u7.text.slice(0, 300));
+  await idle();
+  await flush();
+  // La version précédente a réécrit la capsule sans « r » : la note est perdue ; l'écrit sorti reste
+  // scellé (ou elle l'a rendu elle-même). Issue : remis dans l'espace, puis retiré.
+  if (fmt(d2) !== 'clair') {
+    await st(({ ws, id }) => window.__store.getState().addToWorkspace(ws, null, 'draft', id), { ws: seed.prive, id: d2 });
+    await flush();
+    await flush();
+    await idle();
+    await st(({ ws, id }) => {
+      const s = window.__store.getState();
+      for (const it of s.wsItems.filter((i) => i.workspaceId === ws && i.refId === id)) s.removeFromWorkspace(it.id);
+    }, { ws: seed.prive, id: d2 });
+    await flush();
+    await flush();
+    await idle();
+  }
+  const r7 = await readAll([d2]);
+  ok(fmt(d2) === 'clair' && r7[0] === true, 'l’écrit sorti finit commun et lisible (issue si besoin)', { fmt: fmt(d2), r7 });
   await quit();
   sk.fill(0);
 } catch (e) {

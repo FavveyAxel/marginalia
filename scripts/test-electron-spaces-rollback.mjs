@@ -10,9 +10,11 @@
 //      puis entre la base et le repère) : rien de perdu, la conversion reprend ou est déjà faite.
 //      Avec un repère (version précédente utilisée entre-temps, ou ancienne copie) : avertissement qui dit
 //      les deux possibilités, une fois.
-//   5. Une restauration de sauvegarde met le repère de côté : pas de faux avertissement après.
+//   5. Une restauration de sauvegarde met le repère de côté : un avertissement au déverrouillage qui suit
+//      (repère absent, alors que la capsule a une génération), puis plus rien.
 //   6. Base illisible, reprise automatiquement depuis db.json.bak (capsule d'une génération plus
-//      ancienne) : repère mis de côté, pas de faux avertissement.
+//      ancienne) : repère mis de côté, avertissement au déverrouillage, repère refait.
+//   (4, arrêt entre la base et le repère : même avertissement, une fois — indiscernable d'un repère supprimé.)
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-rollback.mjs
 import { _electron as electron } from 'playwright-core';
 import path from 'node:path';
@@ -181,7 +183,9 @@ try {
   ok(g5.v2 && K.openCapsule(sk, seed.prive, db().sealedSpaces[seed.prive]) === legacyJson, 'base : capsule rescellée avec une génération, même contenu', g5);
   await launch();
   const r5 = await unlockApi(seed.prive);
-  ok(r5.ok === true && !r5.warning && r5.capsule === legacyJson, 'reprise : ouverte sans avertissement, contenu identique', r5.warning || '');
+  // Base écrite, repère pas encore : rien ne distingue cet arrêt d'un repère supprimé (capsule avec une
+  // génération, sans repère) ; l'avertissement le dit, une fois, et le repère est posé.
+  ok(r5.ok === true && /repère de version est absent/.test(r5.warning || '') && r5.capsule === legacyJson, 'reprise : ouverte, contenu identique ; avertissement (repère absent), comme pour un repère supprimé', r5.warning || '');
   await idle();
   ok(anchor() && anchor().gens[seed.prive].n === capInfo(db().sealedSpaces[seed.prive]).gen, 'repère posé après la conversion');
   // Une capsule MGLSPC2 (format des fichiers) n'est jamais acceptée comme capsule.
@@ -225,7 +229,12 @@ try {
   await page.waitForFunction(() => window.__store && window.__store.getState().ready, null, { timeout: 60000 });
   ok(moved && fs.readdirSync(path.join(UD, 'backups')).some((n) => n.startsWith('avant-restauration-') && fs.existsSync(path.join(UD, 'backups', n, 'spaces-anchor.json'))), 'restauration : repère mis de côté avec l’état précédent', await app.evaluate(() => globalThis.__restoreError || ''));
   const r6 = await unlockApi(seed.prive);
-  ok(r6.ok === true && !r6.warning && r6.capsule.includes('Version-ANCIENNE'), 'après la restauration : capsule de la sauvegarde ouverte, sans avertissement', r6.ok ? r6.warning || '' : r6);
+  ok(r6.ok === true && /restauration d’une sauvegarde/.test(r6.warning || '') && r6.capsule.includes('Version-ANCIENNE'), 'après la restauration : capsule de la sauvegarde ouverte ; avertissement qui nomme la restauration', r6.ok ? r6.warning || '' : r6);
+  await idle();
+  await quit();
+  await launch();
+  const r6b = await unlockApi(seed.prive);
+  ok(r6b.ok === true && !r6b.warning, 'ensuite : plus d’avertissement', r6b.warning || '');
   await quit();
   // Deux enregistrements de l'espace, ouvert par l'interface : la copie .bak garde l'avant-dernier.
   await launch();
@@ -250,7 +259,9 @@ try {
   const asideAnchor = fs.readdirSync(UD).some((n) => n.startsWith('spaces-anchor.json.avant-reprise-'));
   ok(asideAnchor && !fs.existsSync(ANCHOR), 'reprise depuis .bak : repère mis de côté (gardé, renommé)', fs.readdirSync(UD));
   const r7 = await unlockApi(seed.prive);
-  ok(r7.ok === true && !r7.warning, 'déverrouillage après la reprise automatique : pas de faux avertissement', r7.ok ? r7.warning || '' : r7);
+  // La copie .bak porte une capsule plus ancienne que le repère : c'est un retour en arrière, que rien ne
+  // distingue d'une copie remise par quelqu'un ; l'avertissement le dit, une fois.
+  ok(r7.ok === true && /repère de version est absent/.test(r7.warning || ''), 'déverrouillage après la reprise automatique : ouvert, avertissement (repère mis de côté)', r7.ok ? r7.warning || '' : r7);
   await idle();
   ok(anchor() && anchor().gens[seed.prive].n === capInfo(db().sealedSpaces[seed.prive]).gen, 'repère refait d’après la capsule écrite');
   sk.fill(0);

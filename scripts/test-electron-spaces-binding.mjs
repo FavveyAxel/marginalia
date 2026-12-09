@@ -10,7 +10,8 @@
 //      Risque résiduel accepté (et vérifié tel quel ici) : un AUTRE texte du même espace, à l'ancien
 //      format, mis à cette place par quelqu'un qui a accès au disque, serait lu et converti de même ;
 //   5. dans le dossier d'un élément COMMUN (pas en cours de déplacement ; par exemple après un passage
-//      par une version précédente) : lu seulement l'espace ouvert (c'est du contenu de cet espace), jamais
+//      par une version précédente) : la capsule de l'espace ne cite pas cet élément, et rien ne lie un tel
+//      fichier à sa place : pas lu (même l'espace ouvert ; le message dit pourquoi et l'issue), jamais
 //      réécrit, jamais mis en clair, et rien n'est écrit en clair dans ce dossier tant qu'il y est ;
 //      l'espace verrouillé, la lecture dit de le déverrouiller. Issue : remettre l'élément dans l'espace.
 // Prérequis : npx vite build ; Xvfb. Lancer : xvfb-run -a node scripts/test-electron-spaces-binding.mjs
@@ -162,7 +163,7 @@ try {
   const foreign = K.seal(sk, seed.prive, plainB);
   fs.writeFileSync(fileC, foreign);
   const r5 = await read(seed.c);
-  ok(r5.ok && r5.n === plainB.length, 'fichier MGLSPC1 de l’espace dans un élément commun : lu, l’espace étant ouvert (contenu de l’espace, affiché seulement)', r5);
+  ok(!r5.ok && /format d’avant la 3\.63/.test(r5.error || '') && /remettez-le dans cet espace/.test(r5.error || ''), 'fichier MGLSPC1 de l’espace dans un élément commun (que la capsule ne cite pas) : pas lu, même l’espace ouvert ; le message dit pourquoi et l’issue', r5);
   const w5 = await st(async (id) => {
     try {
       await window.marginalia.storeFile(id, 'apercu.txt', new TextEncoder().encode('tiré du fichier chiffré').buffer);

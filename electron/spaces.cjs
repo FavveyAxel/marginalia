@@ -272,6 +272,17 @@ function capsuleFileOwners(capsule) {
   for (const t of Array.isArray(capsule.trash) ? capsule.trash : []) for (const f of Array.isArray(t && t.files) ? t.files : []) add(f && f.ownerId);
   return ids;
 }
+/**
+ * Éléments à fichiers RANGÉS dans l'espace (wsItems, écrit d'un plan de la capsule) : un élément rangé dans
+ * deux espaces chiffrés n'est contenu que par une des deux capsules (voir splitDb), l'autre le range
+ * seulement. Pour la règle de sortie des fichiers (processus des secrets) : voir citesId.
+ */
+function capsuleRanged(capsule) {
+  const ids = new Set();
+  for (const i of Array.isArray(capsule.wsItems) ? capsule.wsItems : []) if (i && (i.kind === 'draft' || i.kind === 'book') && isSpaceId(i.refId)) ids.add(i.refId);
+  for (const p of Array.isArray(capsule.plans) ? capsule.plans : []) if (p && isSpaceId(p.draftId)) ids.add(p.draftId);
+  return ids;
+}
 /** Éléments d'une capsule : « collection:id » (cartes : « maps:clé »). */
 function capsuleIds(capsule) {
   const out = new Set();
@@ -281,4 +292,4 @@ function capsuleIds(capsule) {
 }
 
 const isLegacyFile = (buf) => hasMagic(buf, MAGIC);
-module.exports = { cleanReleased, MAGIC, MAGIC2, FILES_V2, isLegacyFile, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleIds };
+module.exports = { cleanReleased, MAGIC, MAGIC2, FILES_V2, isLegacyFile, isGen, genMac, isSpaceId, isSealed, seal, open, ownerOf, sealCapsule, openCapsule, openCapsuleBytes, openCapsuleInfo, createKeystore, validKeystore, unlock, rewrapPassword, rewrapRecovery, spaceKey, markOf, CAPSULE_LISTS, capsuleFileOwners, capsuleRanged, capsuleIds };

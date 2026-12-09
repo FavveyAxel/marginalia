@@ -10,7 +10,8 @@
 //   2. sortie vers le commun d'un écrit à deux fichiers, l'un à l'ancien format et illisible pendant
 //      l'enregistrement, puis fermeture : la sortie est notée DANS la capsule de l'espace (fichier et
 //      empreinte du chiffré), pour le fichier lu seulement ; après la relance, le fichier qui n'a pas pu
-//      être noté reste chiffré (lisible avec l'espace, la personne est prévenue), jamais rendu lisible sur
+//      être noté reste chiffré (ancien format, d'un écrit que l'espace ne cite plus : pas lu, même l'espace
+//      ouvert ; la personne est prévenue), jamais rendu lisible sur
 //      la foi de la base ; l'issue annoncée (remettre dans l'espace, retirer de nouveau) le rend commun ;
 //   3. panne passagère pendant une sortie : la personne est prévenue avec le titre de l'écrit, et
 //      l'enregistrement suivant finit la sortie, sans déverrouillage ni relance (ce test échoue si l'on
@@ -234,7 +235,9 @@ try {
   ok(await idle(), '2. entretien terminé');
   ok(where(fV) === 'Q1' && intactA(), '2. sortie non notée : la version reste chiffrée, jamais rendue lisible sur la foi de la base', where(fV));
   const r2b = await read(A, V);
-  ok(r2b.ok && sha(Buffer.from(r2b.b)) === sha(plainV), '2. lisible avec Q ouvert, identique');
+  // Ancien fichier MGLSPC1 (rien ne le lie à sa place) d'un écrit que la capsule de Q ne cite plus : pas
+  // lu, même Q ouvert (il pourrait venir d'un autre écrit) ; le message donne l'issue.
+  ok(!r2b.ok && /format d’avant la 3\.63/.test(r2b.error || '') && /remettez-le dans cet espace/.test(r2b.error || ''), '2. Q ouvert : ancien fichier d’un écrit que Q ne cite plus, pas lu ; le message dit pourquoi et l’issue', r2b.error);
   const said2 = await page.waitForFunction(() => /reste chiffré[^\n]*/.exec(document.body.innerText), null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
   ok(!!said2 && /remettez-le dans cet espace/.test(await bodyText()), '2. la personne est prévenue, avec l’issue', said2 && said2[0]);
   const w2 = await store(A, 'texte écrit en clair ?');

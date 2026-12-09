@@ -1626,7 +1626,7 @@ const sp = {
   gens: new Map(), // id d'espace ouvert → génération de sa dernière capsule (voir le repère, spaces-anchor.json)
   v2: new Set(), // espaces ouverts dont la capsule porte FILES_V2 (drapeau gardé tel quel ; plus aucun effet sur la lecture)
   cites: new Map(), // id d'espace ouvert → fichiers (livres, écrits, corbeille) cités par sa capsule authentifiée
-  released: new Map(), // id d'espace ouvert → { id: [[fichier, empreinte du chiffré], …] } : sorties notées DANS sa capsule authentifiée (seule autorisation de rendre un fichier lisible, voir releaseAllowed)
+  released: new Map(), // id d'espace ouvert → { id: [[fichier, empreinte du chiffré], …] } : sorties notées DANS sa capsule authentifiée (seule autorisation de rendre un fichier lisible, voir exitFile)
   releasedDirty: new Set(), // espaces ouverts dont les sorties notées ont changé : capsule rescellée avant la prochaine écriture de la base
   leaving: new Map(), // id → espace qu'il a quitté pendant cette session (mémoire seulement) : ses fichiers pas encore notés peuvent l'être, cet espace ouvert
   keysLost: false, // des capsules sans clés (base modifiée, ou restauration partielle) : aucun nouveau mot de passe
@@ -1970,7 +1970,7 @@ function absorbSpaces(data) {
   }
   // Éléments notés (fichiers peut-être pas encore à leur place) : avec ou sans espace (un élément qui
   // redevient commun reste noté jusqu'à ce que ses fichiers soient rendus lisibles).
-  // La liste n'autorise rien : elle dit seulement où regarder (voir releaseAllowed). « spaceRelease »
+  // La liste n'autorise rien : elle dit seulement où regarder (voir exitFile). « spaceRelease »
   // (tickets de sortie d'une version précédente de cette branche) n'est plus lu, et disparaît ci-dessous.
   if (Array.isArray(data.spacePending)) for (const id of data.spacePending) if (spacesKit.isSpaceId(id)) sp.pending.add(id);
   if (spacesKit.validKeystore(data.spaceKeys)) sp.ks = data.spaceKeys;
@@ -2198,27 +2198,36 @@ function secretsCallWiping(op, args, bytes, opts) {
 // de replaceVerified (copie écrite à côté, fsync, relue, comparée, renommée, dossier synchronisé) :
 //   • en clair → scellé pour l'espace (seulement si l'élément est noté : un fichier en clair inattendu
 //     n'a pas été écrit par Marginalia ; il n'est ni lu ni scellé, voir decodeFile) ;
-//   • scellé par un autre espace, ou à l'ancien format MGLSPC1 → rescellé pour l'espace, jamais en clair ;
-//   • scellé → en clair (l'élément a quitté l'espace) : SEULEMENT si la capsule authentifiée de l'espace
-//     dont le fichier porte la marque note cette sortie, pour ce fichier exactement (chemin et empreinte
-//     du chiffré), cet espace ouvert et sa capsule ne citant plus l'élément (voir releaseAllowed). Rien de
-//     ce qui est en clair sur le disque (base, listes des propriétaires et des éléments notés, corbeille,
-//     quarantaine.json) ne peut faire écrire en clair un contenu scellé : au pire, ces listes font sceller,
-//     ou laissent scellé.
-// Fichier scellé par un espace dont la capsule ne cite pas l'élément et ne note pas sa sortie : il reste
-// scellé, lisible avec cet espace, quoi que dise la base commune ; s'il est cité par un autre espace, il
-// lui est transféré (scellé), jamais rendu lisible.
-// Résidu accepté : remettre en place TOUT le dossier des données (base, repère, bibliothèque) tel qu'il
-// était à une date passée n'est pas détectable ; une remise en place partielle l'est (voir le repère).
+//   • scellé → autre espace, ou scellé → en clair : seulement par exitFile, c'est-à-dire par LA règle de
+//     sortie, appliquée par le processus des secrets avec les capsules authentifiées de TOUS les espaces
+//     chiffrés, verrouillés compris (voir exitRule dans secrets-worker.cjs) :
+//       – vers un autre espace T : la capsule de T cite l'élément, celle de l'espace d'origine ne le cite
+//         plus (ou la personne retire son chiffrement), aucune des deux n'est suspecte (repère) ;
+//       – en clair : aucune capsule ne cite l'élément, l'espace d'origine est ouvert, sa capsule n'est pas
+//         suspecte et note la sortie de CE fichier (chemin et empreinte du chiffré) — ou la personne retire
+//         son chiffrement ;
+//       – MGLSPC1 (rien ne le lie à sa place) : seulement si la capsule de son espace cite l'élément, ou
+//         s'il vient d'en sortir dans cette session ; jamais rendu en clair sans retrait du chiffrement.
+//     « Cite » : la capsule contient l'élément, OU l'espace le range (un élément rangé dans deux espaces
+//     chiffrés n'est contenu que par une capsule) — sauf s'il est aussi rangé dans un espace ordinaire :
+//     il est alors commun, comme le veut le partage de la base (src/lib/spaces.ts), et seule la capsule
+//     qui le contient compte (voir plainRanged, citesId). Retrait du chiffrement de P : un élément que range
+//     un autre espace chiffré lui est transféré (scellé), jamais rendu lisible ; retiré de P alors que Q
+//     (verrouillé) le range : il reste scellé.
+//     Rien de ce qui est en clair sur le disque (base, listes des propriétaires et des éléments notés,
+//     corbeille, quarantaine.json) ne peut faire écrire en clair un contenu scellé, ni le faire passer à un
+//     autre espace : au pire, ces listes font tenter un scellement, une reprise, ou un message.
+// Fichier que la règle retient : il reste scellé, lisible avec son espace, et la personne sait pourquoi.
+// Résidus acceptés : remettre en place TOUT le dossier des données (base, repère, bibliothèque) tel qu'il
+// était à une date passée n'est pas détectable, ni remettre ensemble la base ET le repère (toutes les
+// capsules d'une date passée) en gardant la bibliothèque d'aujourd'hui ; une remise en place partielle
+// l'est (voir le repère). Un ancien fichier MGLSPC1 d'un élément d'un espace, posé par quelqu'un qui a
+// accès au disque dans le dossier d'un AUTRE élément du même espace, s'y ouvre (rien ne le lie à sa
+// place) : il est converti pour cet élément, et sortirait avec lui si la personne le retire de l'espace.
 // La place voulue change AVANT les fichiers (la base est écrite d'abord) : une panne au milieu laisse les
 // fichiers d'un élément à deux places, tous lisibles, car un fichier se lit d'après son en-tête (voir
-// decodeFile), jamais d'après la seule liste des propriétaires.
-// Fichier MGLSPC1 (sans emplacement) : lu si l'espace dont il porte la marque est ouvert, puis converti
-// (ou transféré, scellé, à l'espace de l'élément) ; jamais rendu lisible tel quel (une sortie ne note que
-// des fichiers MGLSPC2). Risque résiduel, accepté : quelqu'un qui a accès au disque peut remettre à la
-// place d'un fichier un ancien fichier MGLSPC1 d'un espace (rien ne lie un tel fichier à sa place) ; il
-// serait lu, puis converti, et sortirait avec l'élément si celui-ci quitte ensuite l'espace. Un fichier
-// qui ne s'ouvre pas est signalé comme endommagé.
+// decodeFile), jamais d'après la seule liste des propriétaires. Un fichier qui ne s'ouvre pas est signalé
+// comme endommagé.
 const EMPTY = new Set();
 const isV2 = (b) => spacesKit.isSealed(b) && !spacesKit.isLegacyFile(b);
 const markCache = new Map(); // « clé maîtresse/espace » → marque publique (en-tête des fichiers)
@@ -2266,21 +2275,94 @@ function lockedFor(wsId) {
 }
 const itemError = (code, message, extra = {}) => Object.assign(new Error(message), { code }, extra);
 const relKey = (rel) => String(rel).split(/[\\/]+/).filter(Boolean).join('/');
+// ── Sortie d'un fichier scellé : une seule règle, appliquée par le processus des secrets ──
+// Un fichier scellé ne quitte son espace (en clair, ou rescellé pour un autre espace) que par exitFile, qui
+// demande au processus des secrets d'appliquer LA règle (voir exitRule dans secrets-worker.cjs) avec les
+// capsules de TOUS les espaces chiffrés (verrouillés compris : la clé maîtresse les ouvre, rien de leur
+// contenu n'en sort) et le repère des générations. Ce processus-ci ne peut pas obtenir autrement le
+// contenu en clair d'un fichier scellé à écrire, ni son chiffré pour un autre espace : spOpenFile ne sert
+// qu'à la lecture (rendu à l'interface). La base commune, sp.owners, sp.pending ne sont que des indices :
+// ils font tenter un scellement, une reprise, un message ; jamais une sortie.
+const capsSent = { w: null, blobs: new Map() };
+/** Capsules de la base recopiées dans le processus des secrets (seulement celles qui ont changé). */
+async function syncCapsules() {
+  const w = secrets.cur;
+  if (capsSent.w !== w) {
+    capsSent.w = w;
+    capsSent.blobs = new Map();
+  }
+  const set = {};
+  for (const [ws, b] of sp.blobs) if (capsSent.blobs.get(ws) !== b) set[ws] = b;
+  const gone = [...capsSent.blobs.keys()].filter((ws) => !sp.blobs.has(ws));
+  if (!Object.keys(set).length && !gone.length) return;
+  await secretsCall('spCapsules', { set, gone });
+  if (capsSent.w !== w) return;
+  for (const [ws, b] of Object.entries(set)) capsSent.blobs.set(ws, b);
+  for (const ws of gone) capsSent.blobs.delete(ws);
+}
+const anchorsObj = async () => Object.fromEntries(await readAnchor());
+/** Espaces chiffrés dont la capsule cite chacun des éléments `ids` (verrouillés compris). */
+async function citingOf(ids, { raw = false } = {}) {
+  await syncCapsules();
+  return secretsCall('spCiting', { ids: [...ids], plain: raw ? [] : [...plainRanged()] });
+}
 /**
- * Fichier scellé par `from` (octets `buf`, chemin `rel` dans le dossier de l'élément `id`) rendu en clair :
- * seulement si la capsule de `from` (authentifiée, ouverte cette session) note la sortie de cet élément
- * pour CE fichier (même chemin, même empreinte du chiffré), que cet espace est ouvert et que sa capsule ne
- * cite plus l'élément. Rien d'autre ne l'autorise : ni la base commune, ni la liste des éléments notés, ni
- * celle des propriétaires (en clair, modifiables). Un fichier MGLSPC1, jamais (rien ne le lie à sa place).
+ * Éléments à fichiers rangés dans un espace ordinaire (non chiffré), d'après la base commune : communs
+ * d'après le partage de la base, même si un espace chiffré les range aussi (voir citesId, processus des
+ * secrets). La base est en clair : la liste ne peut que retirer la protection « rangé seulement » ; un
+ * élément que la capsule d'un espace CONTIENT reste cité.
  */
-function releaseAllowed(id, from, rel, buf) {
-  if (!sp.skLoaded || !secrets.cur || !sp.unlocked.has(from) || sp.owners.has(id)) return false;
-  if ((sp.cites.get(from) || EMPTY).has(id) || !isV2(buf)) return false;
-  const rec = (sp.released.get(from) || {})[id];
-  if (!Array.isArray(rec)) return false;
-  const r = relKey(rel);
-  const h = sha256hex(buf);
-  return rec.some(([x, y]) => x === r && y === h);
+let plainCache = { base: undefined, ids: new Set() };
+function plainRanged() {
+  if (plainCache.base !== sp.base) {
+    const ids = new Set();
+    try {
+      const db = sp.base == null ? null : JSON.parse(sp.base);
+      const open = new Set((db && Array.isArray(db.workspaces) ? db.workspaces : []).filter((w) => w && !w.encrypted && typeof w.id === 'string').map((w) => w.id));
+      for (const i of db && Array.isArray(db.wsItems) ? db.wsItems : []) if (i && open.has(i.workspaceId) && (i.kind === 'draft' || i.kind === 'book') && spacesKit.isSpaceId(i.refId)) ids.add(i.refId);
+    } catch {
+      /* base illisible : rien n'est commun par rangement */
+    }
+    plainCache = { base: sp.base, ids };
+  }
+  return plainCache.ids;
+}
+/** État des capsules (génération, suspecte) d'après le repère : voir suspectOf (processus des secrets). */
+async function capsuleStates() {
+  await syncCapsules();
+  return secretsCall('spCapsuleStates', { anchors: await anchorsObj() });
+}
+/**
+ * Fichier `buf` de l'élément `id` (chemin `rel`), scellé par `from`, vers `to` (espace, ou null : en
+ * clair). `drop` : `from` est l'espace dont la personne retire le chiffrement à l'instant. `check` :
+ * vérifier seulement. Rend { buf, hash? } ; refus : erreur codée (code, ws), rien n'est ouvert.
+ */
+async function exitFile(id, rel, buf, from, to, { drop = false, check = false } = {}) {
+  if (!sp.skLoaded || !secrets.cur) throw itemError('MG_SPACE_LOCKED', 'clé absente', { ws: from });
+  await syncCapsules();
+  const r = await secretsCall('spExit', { id, rel: relKey(rel), ctx: fileCtx(id, rel), buf, from, to: to || null, anchors: await anchorsObj(), unlocked: [...sp.unlocked], plain: [...plainRanged()], drop, left: sp.leaving.get(id) || null, check });
+  if (!r || !r.ok) throw itemError((r && r.code) || 'MG_BADKEY', 'sortie refusée', { ws: (r && r.ws) || null });
+  return r;
+}
+const EXIT_REFUSED = new Set(['MG_SPACE_LOCKED', 'MG_NO_RELEASE', 'MG_CITED', 'MG_SUSPECT', 'MG_V1_FOREIGN', 'MG_CAPSULE', 'MG_NOT_CITED']);
+/** Ce qui empêche une sortie, dit à la personne (suite de « Ce document est encore chiffré… »). */
+function exitWhy(code, ws) {
+  const name = ws && spaceName(ws);
+  const sp_ = name ? `l’espace « ${name} »` : 'un espace chiffré';
+  switch (code) {
+    case 'MG_CITED':
+      return ` : il est aussi rangé dans ${sp_}, qui le garde chiffré`;
+    case 'MG_SUSPECT':
+      return ` : impossible de vérifier que le contenu de ${sp_} est le plus récent ; déverrouillez cet espace (l’avertissement dira quoi faire), puis réessayez`;
+    case 'MG_V1_FOREIGN':
+      return ` : un de ses fichiers est un ancien fichier chiffré (format d’avant la 3.63) de ${sp_}, qui ne cite pas ce document ; il n’est ni lu ni converti. S’il a bien été rangé dans cet espace (version précédente de Marginalia), remettez-le dans cet espace : il y sera relu`;
+    case 'MG_CAPSULE':
+      return ` : le contenu chiffré de ${sp_} est illisible, impossible de vérifier qu’il ne cite pas ce document`;
+    case 'MG_NO_RELEASE':
+      return name ? ` avec la clé de l’espace « ${name} », qui ne note pas sa sortie ; remettez-le dans cet espace, puis retirez-le de nouveau pour le rendre commun` : '';
+    default:
+      return '';
+  }
 }
 /**
  * Sorties notées qui restent valables pour `wsId` : élément encore noté, sans espace, que la capsule ne cite
@@ -2427,21 +2509,39 @@ async function reconcileFileLocked(id, f, target, { force = null } = {}) {
     if (from === QUARANTINE) return; // dossier en quarantaine : voir recoverQuarantined
     if (!from) throw itemError('MG_BADKEY', 'fichier endommagé ou chiffré avec une autre clé');
     const legacy = spacesKit.isLegacyFile(buf);
-    // Scellé → scellé (autre espace, ou conversion) : jamais en clair hors du processus des secrets.
-    const sealTo = target || (force && from !== force ? force : null);
-    if (sealTo) {
-      if (from === sealTo && !legacy) return;
-      if (from === sealTo) await upgradeFileLocked(sealTo, id, f.rel, f.full, buf);
-      else {
-        const r = await secretsCall('spTransferFile', { from, to: sealTo, buf, ctx });
-        await replaceVerified(f.full, bufOf(r.buf), async (back) => isV2(back) && (await secretsCall('spFileHash', { wsId: sealTo, buf: back, ctx })) === r.hash, MOVE);
-      }
-      if (target) return;
-      return await reconcileFileLocked(id, f, null, { force }); // retrait du chiffrement : transféré, puis rendu
+    // Scellé → scellé (autre espace) : rescellé par le processus des secrets, sous la règle de sortie.
+    const transfer = async (to, drop) => {
+      const r = await exitFile(id, f.rel, buf, from, to, { drop });
+      await replaceVerified(f.full, bufOf(r.buf), async (back) => isV2(back) && (await secretsCall('spFileHash', { wsId: to, buf: back, ctx })) === r.hash, MOVE);
+    };
+    if (target) {
+      if (from !== target) return await transfer(target, false);
+      if (legacy) await upgradeFileLocked(target, id, f.rel, f.full, buf); // conversion (même espace)
+      return;
     }
-    if (!sp.unlocked.has(from)) throw itemError('MG_SPACE_LOCKED', 'espace verrouillé', { ws: from });
-    if (!force && !releaseAllowed(id, from, f.rel, buf)) throw itemError('MG_NO_RELEASE', 'sortie non notée dans la capsule de l’espace', { ws: from });
-    const plain = bufOf(await secretsCall('spOpenFile', { wsId: from, buf, ctx, toMain: true }));
+    let drop = false;
+    if (force) {
+      // Retrait du chiffrement de `force` : un fichier scellé par un AUTRE espace lui est d'abord transféré,
+      // sous la règle (cet autre espace ne cite plus l'élément) ; s'il le cite, le fichier est à lui et
+      // reste où il est. Un fichier de `force` que la capsule d'un autre espace cite lui est transféré
+      // (scellé), jamais rendu lisible.
+      if (from !== force) {
+        try {
+          await transfer(force, false);
+        } catch (e) {
+          // À cet autre espace (il cite l'élément), ou ancien fichier MGLSPC1 qu'il ne cite pas : laissé tel
+          // quel, scellé (jamais rendu lisible par ce retrait) ; le reste de l'élément suit.
+          if (e && ((e.code === 'MG_CITED' && e.ws === from) || e.code === 'MG_V1_FOREIGN')) return;
+          throw e;
+        }
+        return await reconcileFileLocked(id, f, null, { force });
+      }
+      const { citing } = await citingOf([id]);
+      const other = (citing[id] || []).find((w) => w !== force);
+      if (other) return await transfer(other, true);
+      drop = true;
+    }
+    const plain = bufOf((await exitFile(id, f.rel, buf, from, null, { drop })).buf);
     try {
       const digest = sha256hex(plain);
       const out = encodeOut(plain);
@@ -2499,7 +2599,11 @@ async function reconcileItem(id, again = true) {
   }
   // Sortie décidée pendant cette session, un fichier pas encore noté (illisible au moment de la décision,
   // ou réécrit depuis) : noté maintenant, l'espace étant ouvert, puis une seconde passe.
-  if (why && why.code === 'MG_NO_RELEASE' && again && sp.leaving.get(id) === why.ws && (await recordReleases(why.ws, [id]))) return reconcileItem(id, false);
+  // La règle de sortie lit la note dans la capsule SCELLÉE : rescellée et écrite (base, puis repère) avant.
+  if (why && why.code === 'MG_NO_RELEASE' && again && sp.leaving.get(id) === why.ws && sp.base != null && (await recordReleases(why.ws, [id]))) {
+    await saveSpacesDb();
+    return reconcileItem(id, false);
+  }
   return why ? { done: false, why } : { done: true };
 }
 /**
@@ -2521,7 +2625,12 @@ async function reconcilePending() {
     } else {
       // Sortie que la capsule (ouverte) de l'espace ne note pas : rien ne l'autorise, et rien ne le fera
       // plus (seule une nouvelle sortie le peut). L'élément n'attend plus ; ses fichiers restent scellés.
-      if (r.why.code === 'MG_NO_RELEASE') {
+      // De même : cité par un autre espace (il y sera rangé à son ouverture), ancien fichier d'un autre
+      // espace, espace voulu qui ne le cite pas (liste des propriétaires fausse).
+      // Cité par un espace OUVERT (rangé là aussi) : la personne peut l'en retirer à tout moment ; l'élément
+      // attend, et sort dès que plus rien ne le cite (sa sortie de l'espace quitté est déjà notée).
+      const waits = r.why.code === 'MG_CITED' && r.why.ws && sp.unlocked.has(r.why.ws);
+      if (!waits && ['MG_NO_RELEASE', 'MG_CITED', 'MG_V1_FOREIGN', 'MG_NOT_CITED'].includes(r.why.code)) {
         settled(id);
         changed = true;
       }
@@ -2535,12 +2644,14 @@ function reportBlocked(blocked) {
   const io = [];
   const bad = [];
   const kept = new Map(); // espace → éléments qui restent scellés (sortie non notée)
+  const other = new Map(); // « code espace » → éléments que la règle de sortie retient (voir exitWhy)
   let code = '';
   for (const [id, why] of blocked) {
     // Espace verrouillé : rien à dire ici, la lecture du fichier dit quel espace ouvrir.
-    if (['MG_SPACE_LOCKED', 'BUSY', 'CHANGED'].includes(why.code) || blockedSaid.get(id) === why.code) continue;
+    if (['MG_SPACE_LOCKED', 'BUSY', 'CHANGED', 'MG_NOT_CITED'].includes(why.code) || blockedSaid.get(id) === why.code) continue;
     blockedSaid.set(id, why.code);
     if (why.code === 'MG_NO_RELEASE') kept.set(why.ws, [...(kept.get(why.ws) || []), id]);
+    else if (['MG_CITED', 'MG_SUSPECT', 'MG_V1_FOREIGN', 'MG_CAPSULE'].includes(why.code)) other.set(`${why.code} ${why.ws || ''}`, [...(other.get(`${why.code} ${why.ws || ''}`) || []), id]);
     else if (why.code === 'MG_BADKEY' || why.code === 'MG_PLAIN') bad.push(id);
     else {
       io.push(id);
@@ -2568,11 +2679,15 @@ function reportBlocked(blocked) {
     const where = name ? `l’espace « ${name} »` : 'un espace chiffré';
     notify(
       `${ids.length > 1 ? 'Des documents restent chiffrés' : 'Un document reste chiffré'}{éléments} : ${ids.length > 1 ? 'ils sont rangés' : 'il est rangé'} hors de ${where}, mais la sortie n’est pas notée dans le contenu chiffré de cet espace ` +
-        '(liste modifiée sur le disque, copie plus ancienne remise en place, ou version précédente de Marginalia). ' +
+        '(un de ses fichiers ne pouvait pas être lu au moment où il en est sorti, liste modifiée sur le disque, copie plus ancienne remise en place, ou version précédente de Marginalia). ' +
         `Rien n’est perdu : ${ids.length > 1 ? 'ils restent lisibles' : 'il reste lisible'} quand cet espace est déverrouillé. Pour ${ids.length > 1 ? 'les' : 'le'} rendre ${ids.length > 1 ? 'communs' : 'commun'}, remettez-${ids.length > 1 ? 'les' : 'le'} dans cet espace, puis retirez-${ids.length > 1 ? 'les' : 'le'} de nouveau.`,
       'error',
       ids,
     );
+  }
+  for (const [key, ids] of other) {
+    const [c, ws] = key.split(' ');
+    notify(`${ids.length > 1 ? 'Des documents restent chiffrés' : 'Un document reste chiffré'}{éléments}${exitWhy(c, ws || null)}. Rien n’est perdu.`, 'error', ids);
   }
 }
 /**
@@ -2600,7 +2715,7 @@ async function dropSpaceFiles(wsId) {
       const h = await headOf(f.full).catch(() => null);
       if (!h || h.length < 16 || !spacesKit.isSealed(Buffer.concat([h, Buffer.alloc(64)])) || !h.subarray(8, 16).equals(markW)) continue;
       const buf = await ioRead(f.full).catch(() => null);
-      if (buf && releaseAllowed(id, wsId, f.rel, buf)) continue;
+      if (buf && (await exitFile(id, f.rel, buf, wsId, null, { check: true }).then(() => true, () => false))) continue;
       stuck.push(id);
       break;
     }
@@ -2629,16 +2744,19 @@ async function dropSpaceFiles(wsId) {
             await reconcileFileLocked(id, f, null, { force: owned.includes(id) ? wsId : null });
           } catch (e) {
             // Élément sorti : fichier d'un autre espace, ou sortie non notée : pas concerné par ce retrait.
-            if (!(e && (e.code === 'MG_SPACE_LOCKED' || e.code === 'MG_NO_RELEASE') && !owned.includes(id))) throw e;
+            if (!(e && EXIT_REFUSED.has(e.code) && !owned.includes(id))) throw e;
           }
         });
       }
     } catch (e) {
       diag('espaces', 'retrait du chiffrement arrêté', e && (e.code || e.message));
       await reconcilePending().catch(() => {});
+      const why = e && EXIT_REFUSED.has(e.code) ? exitWhy(e.code, e.ws) : '';
       notify(
-        `Le chiffrement de l’espace n’a pas été retiré : un fichier ne peut pas être rendu lisible{éléments} (${(e && e.code) || 'erreur'}). ` +
-          'L’espace reste chiffré et rien n’est perdu ; réessayez quand le fichier sera de nouveau accessible.',
+        why
+          ? `Le chiffrement de l’espace n’a pas été retiré : un document ne peut pas en sortir{éléments}${why}. L’espace reste chiffré et rien n’est perdu.`
+          : `Le chiffrement de l’espace n’a pas été retiré : un fichier ne peut pas être rendu lisible{éléments} (${(e && e.code) || 'erreur'}). ` +
+              'L’espace reste chiffré et rien n’est perdu ; réessayez quand le fichier sera de nouveau accessible.',
         'error',
         [id],
       );
@@ -2888,13 +3006,13 @@ async function recoverQuarantined() {
           const ctx = fileCtx(id, f.rel);
           const digest = await secretsCall('spFileHash', { wsId: QUARANTINE, buf, ctx });
           if (to) {
-            const r = await secretsCall('spTransferFile', { from: QUARANTINE, to, buf, ctx });
+            const r = await exitFile(id, f.rel, buf, QUARANTINE, to);
             if (r.hash !== digest) throw new Error('transfert : empreinte différente');
             await replaceVerified(f.full, bufOf(r.buf), async (back) => isV2(back) && (await secretsCall('spFileHash', { wsId: to, buf: back, ctx })) === digest, {
               suffix: '.mglr.tmp',
             });
           } else {
-            const plain = bufOf(await secretsCall('spOpenFile', { wsId: QUARANTINE, buf, ctx, toMain: true }));
+            const plain = bufOf((await exitFile(id, f.rel, buf, QUARANTINE, null)).buf);
             try {
               const out = encodeOut(plain);
               await replaceVerified(
@@ -2992,7 +3110,8 @@ async function replaceVerified(full, out, verify, { suffix, times, crashTmp, cra
  */
 async function upgradeFileLocked(wsId, id, rel, full, buf) {
   const ctx = fileCtx(id, rel);
-  const r = await secretsCall('spUpgradeFile', { wsId, buf, ctx });
+  await syncCapsules();
+  const r = await secretsCall('spUpgradeFile', { wsId, buf, ctx, left: sp.leaving.get(id) || null });
   await replaceVerified(
     full,
     bufOf(r.buf),
@@ -3082,11 +3201,11 @@ async function runUpkeep() {
   if (!stop()) await inSpaceChain(() => sweepOrphans()).catch(note('dossiers orphelins'));
 }
 /**
- * Élément sans espace dont un fichier est encore scellé (sortie pas finie, ou sortie non notée) : rien
- * n'est écrit en clair dans son dossier tant qu'un de ses fichiers scellés ne pourrait pas lui-même être
- * rendu lisible (releaseAllowed : sortie notée dans la capsule, pour ce fichier exactement). Sinon le
- * contenu écrit (tiré d'un fichier scellé : texte, aperçu…) le serait en clair sans autorisation.
- * L'écriture est refusée, et le message dit quoi faire. Aucun fichier scellé : élément commun.
+ * Élément sans espace (écriture en clair demandée) : refusée si la capsule d'un espace chiffré, même
+ * verrouillé, cite l'élément, ou si un de ses fichiers est encore scellé et ne pourrait pas lui-même sortir
+ * en clair (règle de sortie, vérifiée par le processus des secrets : voir exitFile). Sinon le contenu écrit
+ * (tiré d'un fichier scellé : texte, aperçu…) le serait en clair sans autorisation. Le message dit quoi
+ * faire. Aucun fichier scellé et aucune clé chargée : élément commun (rien de scellé n'y entre).
  */
 async function assertPlainWriteAllowed(id, fileName) {
   const target = libraryPath(id, fileName);
@@ -3095,9 +3214,14 @@ async function assertPlainWriteAllowed(id, fileName) {
     const h = await headOf(f.full, 64).catch(() => null);
     if (h && h.length >= 8 && spacesKit.isSealed(Buffer.concat([h, Buffer.alloc(64)]))) sealed.push(f);
   }
+  const refuse = (why) => itemError('MG_STILL_SEALED', `Ce document est encore chiffré${why} : il n’est pas écrit en clair. Rien n’est perdu.`);
+  if (sp.skLoaded && secrets.cur && sp.blobs.size) {
+    const { citing } = await citingOf([id]);
+    const w = (citing[id] || [])[0];
+    if (w) throw refuse(exitWhy('MG_CITED', w));
+  }
   if (!sealed.length) return;
   sealed.sort((a, b) => (b.full === target) - (a.full === target)); // le fichier visé d'abord (message)
-  const refuse = (why) => itemError('MG_STILL_SEALED', `Ce document est encore chiffré${why} : il n’est pas écrit en clair. Rien n’est perdu.`);
   if (!sp.skLoaded || !secrets.cur) throw refuse(' (il sort d’un espace chiffré) ; déverrouillez un espace chiffré pour finir sa sortie');
   for (const f of sealed) {
     let buf;
@@ -3111,10 +3235,12 @@ async function assertPlainWriteAllowed(id, fileName) {
     const from = await sealOf(buf);
     if (from === QUARANTINE) throw quarantineError();
     if (!from) throw refuse(' avec une clé inconnue (fichier endommagé ?)');
-    if (releaseAllowed(id, from, f.rel, buf)) continue;
-    if (!sp.unlocked.has(from)) throw lockedFor(from);
-    const name = spaceName(from);
-    throw refuse(name ? ` avec la clé de l’espace « ${name} », qui ne note pas sa sortie ; remettez-le dans cet espace, puis retirez-le de nouveau pour le rendre commun` : '');
+    try {
+      await exitFile(id, f.rel, buf, from, null, { check: true });
+    } catch (e) {
+      if (e && e.code === 'MG_SPACE_LOCKED') throw lockedFor(e.ws || from);
+      throw refuse(exitWhy(e && e.code, (e && e.ws) || from));
+    }
   }
 }
 /**
@@ -3194,9 +3320,27 @@ async function decodeFile(id, fileName, buf) {
     throw itemError('MG_BADKEY', 'Fichier d’espace chiffré illisible (fichier endommagé, ou chiffré avec une autre clé).');
   }
   // Lu si l'espace dont il porte la marque est ouvert ; ou, fichier MGLSPC2 (lié à sa place : contenu de
-  // cet élément), si l'élément est à un espace ouvert (déplacement pas terminé). Un MGLSPC1 hors de son
-  // espace (version précédente, déplacement d'avant) se lit avec son espace ouvert, puis est remis à sa place.
-  const open = sp.unlocked.has(from) || (owner && owner !== from && spaceReady(owner) && isV2(buf));
+  // cet élément), si l'élément est à un espace ouvert vers lequel la règle de sortie le laisse passer
+  // (déplacement pas terminé ; voir exitFile). Un MGLSPC1 (rien ne le lie à sa place) seulement si la
+  // capsule de son espace cite l'élément, ou s'il vient d'en sortir dans cette session.
+  const legacy = spacesKit.isLegacyFile(buf);
+  // Espace verrouillé : sa liste de citations se lit tout de même (processus des secrets) ; capsule illisible :
+  // on ne conclut pas (le message « verrouillé » suit).
+  const citesHere = async () => {
+    if (sp.unlocked.has(from)) return (sp.cites.get(from) || EMPTY).has(id);
+    const c = await citingOf([id]).catch(() => null);
+    return !c || (c.bad || []).includes(from) || ((c.citing && c.citing[id]) || []).includes(from);
+  };
+  if (legacy && sp.leaving.get(id) !== from && !(await citesHere())) {
+    const name = spaceName(from);
+    throw itemError(
+      'MG_V1_FOREIGN',
+      `Ancien fichier chiffré (format d’avant la 3.63) ${name ? `de l’espace « ${name} »` : 'd’un espace chiffré'}, qui ne cite pas ce document : il n’est pas lu. S’il a bien été rangé dans cet espace (version précédente de Marginalia), remettez-le dans cet espace : il y sera relu.`,
+    );
+  }
+  const open =
+    sp.unlocked.has(from) ||
+    (owner && owner !== from && spaceReady(owner) && !legacy && (await exitFile(id, fileName, buf, from, owner, { check: true }).then(() => true, () => false)));
   if (!open) throw lockedFor(from);
   const r = await secretsCall('spOpenFile', { wsId: from, buf, ctx: fileCtx(id, fileName) });
   if (from !== (owner || null) || spacesKit.isLegacyFile(buf)) {
@@ -3272,10 +3416,12 @@ async function saveWithSpacesNow(json, meta, extra) {
 
   // 2. Places voulues. Ce qui quitte un espace va dans un autre espace reçu qui le cite, sinon redevient
   // commun ; les fichiers suivent une fois la base écrite (étape 4).
-  const moveTo = (id, ws) => {
+  // `from` : espace quitté à l'instant (noté pour cette session : un ancien fichier MGLSPC1 de l'élément
+  // peut encore le suivre, voir exitRule).
+  const moveTo = (id, ws, from) => {
     sp.owners.set(id, ws);
     sp.pending.add(id);
-    sp.leaving.delete(id);
+    sp.leaving.set(id, from);
     forgetRelease(id);
   };
   const left = new Map(); // espace quitté (ouvert) → éléments : leurs fichiers seront notés dans sa capsule
@@ -3289,7 +3435,7 @@ async function saveWithSpacesNow(json, meta, extra) {
     for (const id of ownedBy(wsId)) {
       if (g.now.has(id)) continue;
       const next = [...got].find(([w, o]) => w !== wsId && o.now.has(id));
-      if (next) moveTo(id, next[0]);
+      if (next) moveTo(id, next[0], wsId);
       // Élément nouveau que rien ne cite encore (la base envoyée précède son arrivée dans le store) :
       // il reste à l'espace, scellé, jusqu'à l'enregistrement qui le montre.
       else if (sp.fresh.has(id) && !fileInMain(id)) continue;
@@ -3311,7 +3457,7 @@ async function saveWithSpacesNow(json, meta, extra) {
     if (!sp.skLoaded) continue;
     const next = [...got].find(([w, o]) => w !== ws && o.now.has(id));
     if (next) {
-      moveTo(id, next[0]);
+      moveTo(id, next[0], ws);
       sp.fresh.delete(id);
     } else if (fileInMain(id) && spaceReady(ws)) {
       leave(id, ws);
@@ -3344,8 +3490,18 @@ async function saveWithSpacesNow(json, meta, extra) {
   const dropped = [];
   for (const wsId of drop) {
     if (!sp.blobs.has(wsId) && !ownedBy(wsId).length) continue;
-    // Fichiers déjà tous rendus lisibles (dropSpaceFiles) : les éléments sont communs.
-    for (const id of ownedBy(wsId)) {
+    // Fichiers déjà tous rendus lisibles (dropSpaceFiles) : les éléments sont communs ; sauf ceux qu'un
+    // autre espace chiffré cite aussi : leurs fichiers lui ont été transférés (scellés), ils sont à lui.
+    const mine = ownedBy(wsId);
+    // Rangement brut : l'espace retiré devient ordinaire, mais c'est l'autre espace qui garde les fichiers.
+    const { citing } = mine.length ? await citingOf(mine, { raw: true }) : { citing: {} };
+    for (const id of mine) {
+      const other = (citing[id] || []).find((w) => w !== wsId);
+      if (other) {
+        sp.owners.set(id, other);
+        sp.pending.add(id);
+        continue;
+      }
       sp.owners.delete(id);
       settled(id);
     }
@@ -3513,11 +3669,12 @@ async function openSpaceContent(wsId) {
       gen = mark.n;
       suspect = true;
     } else anchorOk = mark.n === c.gen;
-  } else if (hasNotes) {
-    // Repère absent (jamais écrit, mis de côté par une restauration, ou supprimé) : rien ne dit que cette
-    // capsule est la dernière ; on ne s'en sert pas pour rendre quoi que ce soit lisible.
+  } else if (hasNotes || Object.values(await capsuleStates().catch(() => ({}))).some((s) => s && s.gen > 0)) {
+    // Repère absent (jamais écrit, mis de côté par une restauration, ou supprimé) alors que la base a des
+    // capsules à génération : rien ne dit que cette capsule est la dernière ; on ne s'en sert pas pour
+    // rendre quoi que ce soit lisible (même règle dans le processus des secrets, voir suspectOf).
     warning = 'Impossible de vérifier que le contenu de cet espace est le plus récent : son repère de version est absent (restauration d’une sauvegarde, ou dossier des données modifié).';
-    diag('espaces', 'repère absent, capsule avec des sorties notées');
+    diag('espaces', 'repère absent', { notes: hasNotes });
     suspect = true;
   }
   if (suspect && hasNotes) {
@@ -6677,7 +6834,8 @@ app.on('web-contents-created', (_e, contents) => {
  * Avant que la clé des espaces ne meure avec l'app : la file des espaces (un pas d'entretien lent, et
  * derrière lui l'enregistrement que le rendu vient d'envoyer) est attendue jusqu'au bout, au plus
  * DRAIN_MS à la fois. À la borne, la personne choisit : attendre encore, ou quitter quand même en sachant
- * que les dernières modifications d'un espace chiffré peuvent être perdues. Jamais en silence.
+ * que les dernières modifications peuvent être perdues — toutes : chaque écriture de la base, bibliothèque
+ * commune comprise, passe par cette file. Jamais en silence.
  */
 async function quitDrain() {
   for (let round = 0; ; round++) {
@@ -6695,8 +6853,10 @@ async function quitDrain() {
             buttons: ['Attendre', 'Quitter quand même'],
             defaultId: 0,
             cancelId: 0,
-            message: 'Un enregistrement d’un espace chiffré n’est pas terminé.',
-            detail: 'Marginalia termine une opération sur les fichiers d’un espace chiffré. Si vous quittez maintenant, les dernières modifications faites dans cet espace peuvent être perdues.',
+            message: 'Un enregistrement n’est pas terminé.',
+            detail:
+              'Marginalia termine une opération sur les fichiers d’un espace chiffré, et vos dernières modifications attendent derrière elle. ' +
+              'Si vous quittez maintenant, les dernières modifications peuvent être perdues : celles des espaces chiffrés comme celles de la bibliothèque commune.',
           })
         ).response;
     if (answer !== 0) {

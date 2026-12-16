@@ -83,7 +83,7 @@ pub extern "C" fn ms_check(ptr: *const u8, len: usize) -> i32 {
     if w.len() > MAX_WORD_BYTES {
         return 0;
     }
-    fault(cfg!(feature = "fault-injection") && w.starts_with("zzcrash"));
+    fault(cfg!(feature = "fault-injection") && w.starts_with("zzcrash")); hang(cfg!(feature = "fault-injection") && w.starts_with("zzboucle"));
     DICT.with(|c| match c.borrow().as_ref() {
         Some(d) => d.check(w) as i32,
         None => -1,
@@ -94,7 +94,7 @@ pub extern "C" fn ms_check(ptr: *const u8, len: usize) -> i32 {
 #[no_mangle]
 pub extern "C" fn ms_suggest(ptr: *const u8, len: usize) -> i32 {
     let Some(w) = str_from(ptr, len) else { return 0 };
-    fault(cfg!(feature = "fault-injection") && w.starts_with("zzpiege"));
+    fault(cfg!(feature = "fault-injection") && w.starts_with("zzpiege")); hang(cfg!(feature = "fault-injection") && w.starts_with("zzsansfin"));
     let mut list = Vec::new();
     let ok = DICT.with(|c| match c.borrow().as_ref() {
         Some(d) => {
@@ -174,3 +174,18 @@ mod tests {
         assert_eq!(ms_check(std::ptr::null(), 0), -1);
     }
 }
+
+// En fin de fichier (et appels sur les lignes existantes) : les numéros de ligne du .wasm livré ne bougent pas.
+/// Boucle sans fin simulée (tests seulement) : le module ne rend plus la main, comme le ferait un bogue du
+/// moteur ; seul l'arrêt du worker par le client (délai sans réponse) en sort.
+#[cfg(feature = "fault-injection")]
+fn hang(hit: bool) {
+    if hit {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+}
+#[cfg(not(feature = "fault-injection"))]
+#[inline(always)]
+fn hang(_: bool) {}

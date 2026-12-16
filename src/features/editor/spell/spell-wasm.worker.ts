@@ -12,6 +12,12 @@
 // dictionnaire) est signalé par « failed » : le client lance alors nspell. Ce worker ne contient pas
 // nspell : tant que le moteur WebAssembly marche, nspell n'est jamais chargé.
 //
+// Boucle sans fin dans le module : le worker ne peut plus rien dire. Chaque suggestion et chaque ajout
+// (et chaque mot d'une vérification `careful`) est donc annoncé au client avant l'appel (message « op »,
+// puis « op » nul) ; le client, sans réponse, arrête ce worker, écarte le mot annoncé (liste `avoid` du
+// worker suivant) et en relance un (client.ts). Les mots écartés après une erreur fatale lui sont aussi
+// signalés (« avoid ») : un worker relancé ne les confie plus au module.
+//
 // Réactivité : les suggestions (≈ 0,15 s avec ce dictionnaire) sont mises en cache et préchargées pour
 // les fautes trouvées, seulement après PREFETCH_IDLE_MS sans requête (jamais pendant la frappe), hors
 // mot en cours de frappe et jetons trop longs. Une longue vérification cède la main entre deux
@@ -57,6 +63,20 @@ const badCheck = new Set<string>();
 /** Mots ayant déjà fait planter le moteur : chacun compte une seule fois pour le retour à nspell. */
 const trapped = new Set<string>();
 let speller: WasmSpeller | null = null;
+/** Vérification en cours en mode `careful` : chaque mot est annoncé au client. */
+let careful = false;
+/** Une annonce « op » est en cours (sa fin est annoncée aussi). */
+let announced = false;
+function announce(op: 'check' | 'suggest' | 'add' | null, word?: string): void {
+  if (op === null) {
+    if (announced) post({ type: 'op', op: null });
+    announced = false;
+    return;
+  }
+  if (op === 'check' && !careful) return;
+  announced = true;
+  post({ type: 'op', op, word });
+}
 let traps = 0;
 let onNspell = false;
 
@@ -83,6 +103,7 @@ async function buildWasm(): Promise<Checker> {
       }
     }
     if (crashed === null) {
+      sp.onCall = announce;
       for (const w of poisoned) sp.addLocal(w);
       for (const w of badCheck) sp.reject(w);
       for (const w of badSuggest) sp.skipSuggest(w);
@@ -90,6 +111,7 @@ async function buildWasm(): Promise<Checker> {
       return new Checker(sp);
     }
     poisoned.add(crashed);
+    post({ type: 'avoid', op: 'add', word: crashed });
     console.warn('[correcteur] mot écarté du moteur WebAssembly (erreur fatale à l’ajout) :', crashed);
   }
   throw new Error('Moteur WebAssembly instable');
@@ -104,8 +126,13 @@ function fallBack(reason: string): void {
   post({ type: 'fallback', reason: failed });
 }
 
-async function load(affUrl: string, dicUrl: string, personal: string[], wasmUrl: string | undefined): Promise<void> {
+async function load(affUrl: string, dicUrl: string, personal: string[], wasmUrl: string | undefined, avoid: Record<'check' | 'suggest' | 'add', string[]> | undefined): Promise<void> {
   if (!wasmUrl) throw new Error('Module WebAssembly non indiqué');
+  // mots qui ont fait planter ou bloquer un worker précédent : retenus comme pour une erreur fatale
+  for (const w of avoid?.check ?? []) badCheck.add(w);
+  for (const w of avoid?.suggest ?? []) badSuggest.add(w);
+  for (const w of avoid?.add ?? []) poisoned.add(w);
+  for (const w of [...badCheck, ...badSuggest, ...poisoned]) trapped.add(w);
   const t0 = performance.now();
   const [aff, dic, wasm] = await Promise.all([bytes(affUrl), bytes(dicUrl), bytes(wasmUrl)]);
   const t1 = performance.now();
@@ -129,7 +156,11 @@ function recover(e: unknown): string {
   else if (last?.op === 'suggest') badSuggest.add(last.word);
   else if (last?.op === 'add') poisoned.add(last.word);
   if (!last || !trapped.has(last.word)) traps++;
-  if (last) trapped.add(last.word);
+  if (last) {
+    trapped.add(last.word);
+    post({ type: 'avoid', op: last.op, word: last.word });
+  }
+  announced = false;
   prefetchQueue = [];
   speller = null;
   checker = null;
@@ -222,7 +253,7 @@ async function check(ck: Checker, segments: { id: string; text: string }[], igno
 self.onmessage = async (ev: MessageEvent<SpellRequest>) => {
   const msg = ev.data;
   if (msg.type === 'init') {
-    loading ??= load(msg.affUrl, msg.dicUrl, msg.personal, msg.wasmUrl).catch((e) => {
+    loading ??= load(msg.affUrl, msg.dicUrl, msg.personal, msg.wasmUrl, msg.avoid).catch((e) => {
       failed = e instanceof Error ? e.message : String(e);
       post({ type: 'failed', error: failed });
     });
@@ -238,7 +269,13 @@ self.onmessage = async (ev: MessageEvent<SpellRequest>) => {
   try {
     if (msg.type === 'check') {
       const t0 = performance.now();
-      const results = await check(ck, msg.segments, msg.ignoreProper);
+      careful = !!msg.careful;
+      let results: { id: string; misses: Miss[] }[];
+      try {
+        results = await check(ck, msg.segments, msg.ignoreProper);
+      } finally {
+        careful = false;
+      }
       post({ type: 'checked', id: msg.id, results, ms: performance.now() - t0, epoch: ck.epoch });
       queuePrefetch(msg.segments, results);
     } else if (msg.type === 'suggest') {

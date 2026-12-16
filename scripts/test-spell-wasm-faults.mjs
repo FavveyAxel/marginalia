@@ -5,7 +5,10 @@
 // relance de session avec ce mot enregistré, panne pendant une suggestion (pas de nouvel essai),
 // panne pendant la vérification d'un mot (mot retenu, signalé, sans nouvelle panne), panne pendant un
 // préchargement (comptée une fois), retour automatique à nspell après des pannes répétées (mots
-// distincts), et quand le module ne se charge pas.
+// distincts), et quand le module ne se charge pas. Boucle sans fin dans le module (chien de garde du
+// client) : pendant une suggestion (mot écarté, moteur WebAssembly gardé), pendant une vérification
+// (lot revérifié paragraphe par paragraphe, mot repéré, puis nspell à la deuxième panne), pendant un
+// préchargement (mot annoncé écarté, requête suivante servie).
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
 import { execFileSync } from 'node:child_process';
@@ -22,7 +25,7 @@ function check(name, ok, detail = '') {
 }
 
 // Variante à pannes : même source, fonction « fault-injection » (zzpoison à l'ajout, zzpiege… en suggestion,
-// zzcrash… en vérification).
+// zzcrash… en vérification ; boucle sans fin : zzsansfin… en suggestion, zzboucle… en vérification).
 const target = path.join(os.tmpdir(), 'marginalia-spell-faults');
 execFileSync('cargo', ['build', '--locked', '--release', '--target', 'wasm32-unknown-unknown', '--features', 'fault-injection'], {
   cwd: path.join(ROOT, 'native/spell'),
@@ -63,7 +66,11 @@ async function session(body) {
         c: spellClient(),
         w: (p) => p.then((x) => x, (e) => 'ERR ' + (e?.message ?? e)),
         words: (r) => (typeof r === 'string' ? r : r.flatMap((x) => x.misses.map((m) => m.word))),
+        // échéance côté test : sans chien de garde, une requête bloquée ne répondrait jamais
+        t: (p, ms = 20000) => Promise.race([p, new Promise((res) => setTimeout(() => res('DÉLAI DU TEST DÉPASSÉ'), ms))]),
       };
+      // chien de garde accéléré pour le test (1,2 s au lieu de 15 s)
+      Object.assign(window.__t.c, { requestTimeoutMs: 800, hangConfirmMs: 400 });
     });
     return page.evaluate(fn);
   };
@@ -169,6 +176,61 @@ try {
     check('3 pannes sur 3 mots distincts : passage au worker nspell, correcteur intact', r.engine === 'nspell' && JSON.stringify(r.chk) === '["consience","philosofie"]' && r.sug[0] === 'philosophie', JSON.stringify(r));
     check('Passage en cours de session : vérification en vol aboutie, mots personnels et d’espace gardés, ajout suivant pris', JSON.stringify(r.inflight) === '["consience"]' && JSON.stringify(r.added) === '["consience"]', JSON.stringify({ inflight: r.inflight, added: r.added }));
     check('Repli non enregistré (le prochain lancement réessaie le moteur WebAssembly)', r.pref === null && !!r.failed, `préférence=${r.pref}`);
+    await s.ctx.close();
+  }
+
+  // ── 5. Boucle sans fin pendant une suggestion : mot écarté, moteur WebAssembly gardé ──
+  {
+    const s = await session(FAULTY);
+    const r = await s.run(async () => {
+      const { c, w, words, t } = window.__t;
+      await c.check([{ id: 'x', text: 'Bonjour.' }]);
+      const t0 = performance.now();
+      const [s1, k] = await Promise.all([t(w(c.suggest('zzsansfin'))), t(w(c.check([{ id: 'k', text: 'Une consience claire.' }])))]);
+      const ms = Math.round(performance.now() - t0);
+      const t1 = performance.now();
+      const s2 = await t(w(c.suggest('zzsansfin')));
+      const s2ms = Math.round(performance.now() - t1);
+      const sug = await t(w(c.suggest('philosofie')));
+      const chk = words(await t(w(c.check([{ id: 'b', text: 'La philosofie.' }]))));
+      return { s1, k: words(k), ms, s2, s2ms, sug, chk, engine: c.timings.engine, deaths: c.wasmDeaths, live: c.liveWorkers, pending: c.pending.size };
+    });
+    check('Boucle sans fin en suggestion : arrêt du worker après le délai, suggestion vide, vérification en attente servie', Array.isArray(r.s1) && r.s1.length === 0 && JSON.stringify(r.k) === '["consience"]' && r.ms >= 1200, JSON.stringify({ s1: r.s1, k: r.k, ms: r.ms }));
+    check('Boucle en suggestion : mot écarté (réponse immédiate ensuite), moteur WebAssembly gardé, un seul worker', Array.isArray(r.s2) && r.s2.length === 0 && r.s2ms < 500 && r.sug?.[0] === 'philosophie' && JSON.stringify(r.chk) === '["philosofie"]' && r.engine === 'wasm' && r.deaths === 1 && r.live === 1 && r.pending === 0, JSON.stringify({ s2ms: r.s2ms, sug: r.sug, engine: r.engine, deaths: r.deaths, live: r.live }));
+    await s.ctx.close();
+  }
+
+  // ── 6. Boucle sans fin pendant une vérification : lot revérifié paragraphe par paragraphe, mot repéré, nspell ──
+  {
+    const s = await session(FAULTY);
+    const r = await s.run(async () => {
+      const { c, w, t } = window.__t;
+      await c.check([{ id: 'x', text: 'Bonjour.' }]);
+      const seg = [{ id: 'p1', text: 'Une consience claire.' }, { id: 'p2', text: 'Un zzboucle ici, la philosofie.' }, { id: 'p3', text: 'La philosofie est belle.' }];
+      const res = await t(w(c.check(seg)), 30000);
+      const flat = typeof res === 'string' ? res : JSON.stringify([...res].sort((a, b) => a.id.localeCompare(b.id)).map((x) => [x.id, x.misses.map((m) => m.word)]));
+      return { flat, engine: c.timings.engine, deaths: c.wasmDeaths, failed: c.wasmFailed, live: c.liveWorkers, pending: c.pending.size, pref: localStorage.getItem('marginalia.ed.spell.engine') };
+    });
+    check('Boucle sans fin en vérification : tous les paragraphes vérifiés (nspell après la 2e panne), rien de perdu', r.flat === JSON.stringify([['p1', ['consience']], ['p2', ['zzboucle', 'philosofie']], ['p3', ['philosofie']]]) && r.engine === 'nspell' && r.deaths === 2 && /zzboucle/.test(r.failed ?? '') && r.live === 1 && r.pending === 0 && r.pref === null, JSON.stringify(r));
+    await s.ctx.close();
+  }
+
+  // ── 7. Boucle sans fin pendant un préchargement (sans requête) : mot annoncé écarté, requête suivante servie ──
+  {
+    const s = await session(FAULTY);
+    const r = await s.run(async () => {
+      const { c, w, words, t } = window.__t;
+      await c.check([{ id: 'x', text: 'Bonjour.' }]);
+      const pre = words(await t(w(c.check([{ id: 'p', text: 'Le zzsansfinx est là, fin.' }]))));
+      await new Promise((res) => setTimeout(res, 1500)); // préchargement après 800 ms d'inactivité : le worker boucle
+      const t0 = performance.now();
+      const k = words(await t(w(c.check([{ id: 'k', text: 'Une consience claire.' }]))));
+      const ms = Math.round(performance.now() - t0);
+      const sug = await t(w(c.suggest('zzsansfinx')));
+      const sug2 = await t(w(c.suggest('philosofie')));
+      return { pre, k, ms, sug, sug2, engine: c.timings.engine, deaths: c.wasmDeaths, live: c.liveWorkers };
+    });
+    check('Boucle en préchargement : la requête suivante est servie par un worker relancé, mot écarté, moteur WebAssembly gardé', JSON.stringify(r.pre) === '["zzsansfinx"]' && JSON.stringify(r.k) === '["consience"]' && Array.isArray(r.sug) && r.sug.length === 0 && r.sug2?.[0] === 'philosophie' && r.engine === 'wasm' && r.deaths === 1 && r.live === 1, JSON.stringify(r));
     await s.ctx.close();
   }
 

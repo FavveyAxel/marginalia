@@ -55,21 +55,81 @@ await withApp(5431, async (page, errors) => {
   await sleep(1000);
   check((await wakes(2000)) >= 4, 'fenêtre de nouveau visible : il reprend');
 
-  // 3. Fenêtre sans focus : zéro réveil, puis reprise au retour du focus.
-  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  // Fenêtre sans focus : on simule la perte de focus (hasFocus faux + événement blur).
+  const setBlur = (b) => page.evaluate((b) => { if (b) document.hasFocus = () => false; else delete document.hasFocus; window.dispatchEvent(new Event(b ? 'blur' : 'focus')); }, b);
+  /** Mise en page qui change sans aucune entrée : un bloc de 180 px inséré avant le premier enfant du parent de l'encadré. */
+  const place = () => page.evaluate(() => {
+    const st = window.__mascot.state();
+    const perch = window.__mascot.perchEl();
+    const m = document.querySelector('.mascot');
+    if (!perch || !m) return null;
+    const r = perch.getBoundingClientRect();
+    const mr = m.getBoundingClientRect();
+    return { dx: Math.abs(mr.left - (r.left + st.x)), dy: Math.abs(mr.top + (st.anchorUnits / st.vbH) * mr.height - r.top), perchLeft: r.left, perchTop: r.top, shown: getComputedStyle(m).visibility === 'visible' };
+  });
+  const shiftLayout = (on) => page.evaluate((on) => {
+    const perch = window.__mascot.perchEl();
+    if (!on) { document.querySelectorAll('.__shift').forEach((d) => d.remove()); return; }
+    const d = document.createElement('div');
+    d.className = '__shift';
+    d.style.cssText = 'height:180px;grid-column:1/-1;';
+    perch.parentElement.parentElement.insertBefore(d, perch.parentElement.parentElement.firstChild);
+  }, on);
+  /** Les deux cas de mise en page, dans l'état de veille actuel. */
+  const layoutCases = async (label) => {
+    const p0 = await place();
+    await shiftLayout(true);
+    const p1b = await place();
+    await sleep(2800);
+    const p1 = await place();
+    check(p1 && p1b && (Math.abs(p1b.perchTop - p0.perchTop) > 50 || Math.abs(p1b.perchLeft - p0.perchLeft) > 50), `${label} : (condition) l'encadré a bien bougé`, { p0, p1b });
+    check(p1 && p1.dx < 2 && p1.dy < 3 && p1.shown, `${label} : l'encadré a bougé sans entrée, le compagnon l'a suivi`, { p0, p1 });
+    await shiftLayout(false);
+    await sleep(2800);
+    const p2 = await place();
+    check(p2 && p2.dx < 2 && p2.dy < 3, `${label} : retour de la mise en page, il suit encore`, p2);
+    await page.evaluate(() => { const el = window.__mascot.perchEl(); window.__hid = el; el.style.display = 'none'; });
+    await sleep(3200);
+    const gone = await page.evaluate(() => { const m = document.querySelector('.mascot'); return !window.__mascot.state().visible || !m || getComputedStyle(m).visibility === 'hidden'; });
+    await page.evaluate(() => { window.__hid.style.display = ''; });
+    check(gone, `${label} : encadré masqué sans entrée, le compagnon ne reste pas affiché dans le vide`);
+  };
+
+  // 3. Fenêtre sans focus : plus d'animation (au plus un coup d'œil toutes les 2 s), puis reprise au retour du focus.
+  await setBlur(true);
   await sleep(300);
-  check((await wakes(3000)) === 0, 'fenêtre sans focus : ni image ni minuteur');
-  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const fb0 = await frame();
+  const wb = await wakes(5000);
+  check(wb <= 3, 'fenêtre sans focus : plus d’animation (un coup d’œil toutes les 2 s au plus)', wb);
+  check((await frame()) === fb0, 'fenêtre sans focus : pose figée');
+  await layoutCases('sans focus');
+  await setBlur(false);
   await sleep(1000);
+  await settle();
+  await page.mouse.move(305, 305);
   check((await wakes(2000)) >= 4, 'focus de retour : il reprend');
+
+  // 3 bis. Le focus passe dans un cadre de la page : la fenêtre reste active, il continue.
+  await page.evaluate(() => { const f = document.createElement('iframe'); f.id = '__f'; f.src = 'about:blank'; f.style.cssText = 'position:fixed;left:0;bottom:0;width:50px;height:50px'; document.body.appendChild(f); });
+  await sleep(300);
+  const hf = await page.evaluate(() => { document.getElementById('__f').contentWindow.focus(); return document.hasFocus(); });
+  await sleep(500);
+  check(hf && (await wakes(2000)) >= 4, 'focus dans un cadre de la page : le compagnon continue', hf);
+  await page.evaluate(() => document.getElementById('__f')?.remove());
 
   // 4. Plus d'entrée depuis plus de 30 s : il se fige, plus rien ne tourne.
   await page.mouse.move(320, 320);
   await sleep(33000);
   const fs0 = await frame();
-  check((await wakes(5000)) === 0, 'sans entrée depuis 30 s : ni image ni minuteur');
+  const wi = await wakes(5000);
+  check(wi <= 3, 'sans entrée depuis 30 s : plus d’animation (un coup d’œil toutes les 2 s au plus)', wi);
   check((await frame()) === fs0, 'sans entrée : la pose reste figée');
   check(await page.evaluate(() => getComputedStyle(document.querySelector('.mascot')).visibility === 'visible'), 'sans entrée : il reste affiché, immobile');
+  await layoutCases('sans entrée');
+  await settle();
+  await page.mouse.move(330, 330);
+  await sleep(300);
+  await page.evaluate(() => window.__mascot.act('read', 600000, undefined, 'front'));
 
   // 5. Réveil à la première entrée.
   await page.mouse.move(500, 500);
@@ -80,9 +140,31 @@ await withApp(5431, async (page, errors) => {
   check(await page.evaluate(() => getComputedStyle(document.querySelector('.mascot')).visibility === 'visible'), 'après réveil : toujours affiché');
   // un appui clavier réveille aussi
   await sleep(33000);
-  check((await wakes(2000)) === 0, 'de nouveau figé après 30 s');
+  check((await wakes(2000)) <= 1, 'de nouveau figé après 30 s');
   await page.keyboard.press('Shift');
   check((await wakes(1500)) >= 2, 'une touche le réveille aussi');
+
+  // 5 bis. Visite programmée : elle a lieu à l'heure même si l'on n'a rien touché depuis plus de 30 s,
+  // puis le compagnon se fige ; une visite en retard pendant que la fenêtre est cachée attend 1,5 s au retour.
+  await page.mouse.move(340, 340);
+  await page.evaluate(() => window.__mascot.visitIn(36000));
+  await sleep(2000);
+  check(await page.evaluate(() => !window.__mascot.state().visible), 'visite programmée : il est parti en attendant');
+  await sleep(36000);
+  check(await page.evaluate(() => window.__mascot.state().visible), 'visite programmée à 36 s, sans aucune entrée : elle a lieu');
+  await sleep(5000);
+  const wv = await wakes(4000);
+  check(wv <= 3, 'visite faite, utilisateur absent : il se fige', wv);
+  await page.mouse.move(350, 350);
+  await sleep(500);
+  await page.evaluate(() => window.__mascot.visitIn(500));
+  await setHidden(true);
+  await sleep(1500);
+  await setHidden(false);
+  await sleep(500);
+  check(await page.evaluate(() => !window.__mascot.state().visible), 'visite en retard, fenêtre cachée : elle ne surgit pas d’un coup au retour');
+  await sleep(3500);
+  check(await page.evaluate(() => window.__mascot.state().visible), 'visite en retard : elle a lieu peu après le retour');
 
   // 6. Mouvement réduit : pas d'animation, au plus un réveil par seconde.
   await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -94,7 +176,7 @@ await withApp(5431, async (page, errors) => {
   await page.mouse.move(310, 310);
   const fr0 = await frame();
   const wr = await wakes(5000);
-  check(wr <= 8, 'mouvement réduit : au plus ~1 réveil par seconde', wr);
+  check(wr <= 6, 'mouvement réduit : au plus ~1 réveil par seconde', wr);
   check((await frame()) === fr0, 'mouvement réduit : pose fixe');
 
   check(errors.length === 0, 'aucune erreur dans la console', errors);

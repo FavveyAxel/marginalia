@@ -911,13 +911,16 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
       const s = st.current;
       clearTimeout(timer);
       if (document.hidden || !focused) return; // reprise sur visibilitychange / focus
+      // Absent : un seul réveil, à l'heure de la prochaine visite (elle a lieu même si l'on est parti ;
+      // il se fige ensuite comme n'importe quel autre jour, sans rien faire de plus tant qu'on ne revient pas).
+      if (!s.visible) {
+        timer = window.setTimeout(() => frame(performance.now()), Math.max(1000, Math.min(60e3, s.next - Date.now())));
+        return;
+      }
       // Au repos (ni mouvement, ni bulle en cours) et sans entrée depuis longtemps : on s'arrête là.
       if (!busy(s, now) && !s.bubble && now - lastInput > IDLE_MS) {
         asleep = true;
-        return;
-      }
-      if (!s.visible) {
-        timer = window.setTimeout(() => frame(performance.now()), 1000);
+        peekLater();
         return;
       }
       if (busy(s, now)) {
@@ -929,6 +932,30 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
       const wait = still ? 1000 : Math.max(16, Math.min(250, toFrame, s.blinkUntil ? s.blinkUntil - now : 250));
       timer = window.setTimeout(() => frame(performance.now()), wait);
     };
+    // Veille (sans entrée, ou sans focus) : pas d'animation, mais un coup d'œil toutes les 2 s (et à chaque
+    // défilement) pour qu'il reste à sa place si la page bouge sans entrée (synchro, collaboration), ou
+    // disparaisse si son encadré disparaît.
+    const peekNow = () => {
+      const s = st.current;
+      if (!s.visible || document.hidden) return;
+      if (!s.perch || !s.perch.isConnected || !edgeOk(s.perch, false)) {
+        vanish(s, 20e3 + Math.random() * 20e3);
+        redraw();
+        asleep = false;
+        schedule(performance.now());
+        return;
+      }
+      forgetObstacles();
+      place(s, 0, performance.now());
+    };
+    function peekLater() {
+      clearTimeout(timer);
+      if (document.hidden || !st.current.visible) return;
+      timer = window.setTimeout(() => {
+        peekNow();
+        if ((asleep || !focused) && st.current.visible) peekLater();
+      }, 2000);
+    }
     const frame = (now: number) => {
       raf = 0;
       step(now);
@@ -948,10 +975,16 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
           redraw();
         }
       }
-      if (!raf && !asleep && st.current.visible && !document.hidden && focused) {
+      if (asleep || !focused) peekNow();
+      else if (!raf && st.current.visible && !document.hidden) {
         clearTimeout(timer);
         raf = requestAnimationFrame(frame);
       }
+    };
+    /** Une visite en retard (fenêtre cachée ou sans focus) ne surgit pas d'un coup au retour : 1,5 s de grâce. */
+    const grace = () => {
+      const s = st.current;
+      if (!s.visible && s.next < Date.now() + 1500) s.next = Date.now() + 1500;
     };
     const halt = () => {
       cancelAnimationFrame(raf);
@@ -970,13 +1003,18 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
       if (asleep) resume();
     };
     const onBlur = () => {
+      // Le focus passe dans un cadre de la page : la fenêtre reste active.
+      if (document.hasFocus()) return;
       focused = false;
       halt();
+      peekLater();
     };
     const onFocus = () => {
       focused = true;
       lastInput = performance.now();
       halt();
+      asleep = false;
+      grace();
       last = performance.now();
       if (!document.hidden) frame(last);
     };
@@ -988,6 +1026,7 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
       clearTimeout(timer);
       if (!document.hidden && focused) {
         asleep = false;
+        grace();
         last = performance.now();
         frame(last);
       }
@@ -1003,6 +1042,7 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
     // Les tests et le clic peuvent changer la file d'actions : on se réveille tout de suite.
     wakeRef.current = () => {
       lastInput = performance.now();
+      last = lastInput;
       asleep = false;
       if (!raf && !document.hidden && focused) {
         clearTimeout(timer);
@@ -1061,6 +1101,13 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
         st.current.next = 0;
         if (st.current.visible) vanish(st.current, 0);
         wakeRef.current();
+      },
+      /** Le compagnon s'absente et sa prochaine visite aura lieu dans `ms` (sans réveiller la boucle). */
+      visitIn: (ms: number) => {
+        const s = st.current;
+        if (s.visible) vanish(s, 0);
+        s.next = Date.now() + ms;
+        setTick((t) => t + 1);
       },
       /** Pose une action en tête de file (durée en ms) ; marche : vers walkTo (0..1) ou au hasard. */
       act: (pose: Pose, ms = 10000, say?: Say, view?: View, facing?: 1 | -1, walkTo?: number) => {

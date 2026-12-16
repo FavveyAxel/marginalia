@@ -14,6 +14,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import JSZip from 'jszip';
 import { withApp } from './harness.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
@@ -30,6 +31,49 @@ const ok = (name, cond, extra = '') => {
 const b64 = (f) => fs.readFileSync(path.join(ROOT, f)).toString('base64');
 const fixDocxLen = fs.statSync(path.join(ROOT, 'fixtures/discours.docx')).size;
 const dump = (name, text) => OUT && fs.writeFileSync(path.join(OUT, name), text);
+
+// ── Archives anormales (fabriquées ici, sans binaire versionné) ──
+const CONTAINER = '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>';
+const EOCD = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+/** EPUB de `n` petites entrées stockées (JSZip écrit le compte modulo 65 536 : au-delà, compte annoncé faux). */
+async function epubOfEntries(n) {
+  const z = new JSZip();
+  z.file('mimetype', 'application/epub+zip');
+  z.file('META-INF/container.xml', CONTAINER);
+  for (let i = 0; i < n; i++) z.file(`OEBPS/f${i}.txt`, 'x');
+  return z.generateAsync({ type: 'nodebuffer', compression: 'STORE' });
+}
+/** Compte d'entrées annoncé par la fin du répertoire central, remplacé (archive inchangée par ailleurs). */
+const withDeclaredCount = (buf, n) => {
+  const b = Buffer.from(buf);
+  const i = b.lastIndexOf(EOCD);
+  b.writeUInt16LE(n, i + 8);
+  b.writeUInt16LE(n, i + 10);
+  return b;
+};
+/** Fixture réécrite sans compression (les données des entrées apparaissent telles quelles dans le fichier). */
+const stored = async (fixture) => (await JSZip.loadAsync(fs.readFileSync(path.join(ROOT, 'fixtures', fixture)))).generateAsync({ type: 'nodebuffer', compression: 'STORE' });
+/** Un octet de texte modifié après `marker` (même longueur) : seule la somme de contrôle le révèle. */
+const flipAfter = (buf, marker, skip) => {
+  const b = Buffer.from(buf);
+  const at = b.indexOf(marker);
+  if (at < 0) throw new Error('repère introuvable : ' + marker);
+  const i = at + Buffer.byteLength(marker) + skip;
+  b[i] ^= 0x20;
+  return b;
+};
+/** Taille décompressée annoncée (répertoire central) de l'entrée `name` augmentée d'un octet. */
+const lyingSize = (buf, name) => {
+  const b = Buffer.from(buf);
+  for (let p = b.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])); p >= 0; p = b.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), p + 4)) {
+    const n = b.readUInt16LE(p + 28);
+    if (b.toString('utf8', p + 46, p + 46 + n) === name) {
+      b.writeUInt32LE(b.readUInt32LE(p + 24) + 1, p + 24);
+      return b;
+    }
+  }
+  throw new Error('entrée introuvable : ' + name);
+};
 
 // Aides communes injectées dans la page : JSZip (la même instance que l'application, lue dans le code servi
 // par Vite), construction de zips, mesure.
@@ -239,6 +283,93 @@ await withApp(5940, async (page, errors) => {
     return { ...(await window.__time(() => parseBook(book, buf))), zip: buf.byteLength };
   });
   ok('EPUB à OPF de 120 Mo : refusé en < 2 s', !epubBomb.ok && epubBomb.ms < 2000, epubBomb);
+
+  // ── Nombre d'entrées, somme de contrôle, erreurs de bibliothèque ─────────
+  console.log('Archives : nombre d’entrées, CRC-32, messages');
+  const opfName = Object.keys((await JSZip.loadAsync(fs.readFileSync(path.join(ROOT, 'fixtures/discours.epub')))).files).find((n) => n.endsWith('.opf'));
+  const arch = {
+    many: await epubOfEntries(65540), // compte annoncé : 65 540 mod 65 536 = 4
+    liar: withDeclaredCount(await epubOfEntries(20001), 3),
+    declared: withDeclaredCount(await epubOfEntries(3), 30000),
+    under: await epubOfEntries(19990),
+    crcEpub: flipAfter(await stored('discours.epub'), '<dc:title id="epub-title-1">', 0),
+    crcDocx: flipAfter(await stored('discours.docx'), '<w:t xml:space="preserve">', 0),
+    sizeEpub: lyingSize(await stored('discours.epub'), opfName),
+  };
+  const zipRes = await page.evaluate(async (a) => {
+    const { parseBook, ReaderError } = await import('/src/features/reader/html/parse.ts');
+    const { extractMetadata } = await import('/src/features/library/metadata.ts');
+    const { odtToHtml } = await import('/src/lib/odtImport.ts');
+    const { checkImportedDocx } = await import('/src/features/editor/ooxml.ts');
+    const zl = await import('/src/lib/zipLimits.ts');
+    const book = (format) => ({ id: 'x', title: 't', author: '', format, fileName: 'source.' + format, originalName: 'x.' + format, size: 0 });
+    const run = async (fn) => {
+      const heap0 = performance.memory.usedJSHeapSize;
+      const r = await window.__time(fn);
+      return { ...r, heapMB: Math.round((performance.memory.usedJSHeapSize - heap0) / 1048576) };
+    };
+    const reader = async (b64, format) => {
+      const buf = window.__b64tou8(b64).buffer; // décodé hors mesure
+      const r = await run(() => parseBook(book(format), buf));
+      // (la ReaderError est-elle bien celle du lecteur ? sinon le lecteur affiche le message brut)
+      try { await parseBook(book(format), buf); } catch (e) { r.isReader = e instanceof ReaderError; }
+      return r;
+    };
+    // octets décodés avant toute mesure (atob de plusieurs Mo : des centaines de ms)
+    const B = Object.fromEntries(['many', 'under', 'crcDocx'].map((k) => [k, () => window.__b64tou8(a[k]).buffer]));
+    const out = {};
+    // Mémoire : chaque entrée chargée par JSZip est un objet (ZipObject + données) créé par zip.file(nom, données) ;
+    // une archive refusée avant JSZip n'en crée aucun.
+    const JSZip = await window.__jszip();
+    const fileAdd = JSZip.prototype.file;
+    let created = 0;
+    JSZip.prototype.file = function (...args) {
+      if (args.length > 1) created++;
+      return fileAdd.apply(this, args);
+    };
+    try {
+      out.many = await reader(a.many, 'epub');
+    } finally {
+      JSZip.prototype.file = fileAdd;
+    }
+    out.many.created = created;
+    let buf = B.many();
+    out.manyMeta = await run(() => extractMetadata({ name: 'many.epub', data: buf }));
+    out.manyDocx = await reader(a.many, 'docx');
+    buf = B.many();
+    out.manyOdt = await run(() => odtToHtml(buf));
+    buf = B.many();
+    out.manyDraft = await run(() => checkImportedDocx(buf));
+    buf = B.many();
+    out.manyOwn = await run(() => zl.loadOwnZip(buf));
+    out.liar = await reader(a.liar, 'epub');
+    out.declared = await reader(a.declared, 'epub');
+    buf = B.under();
+    out.under = await run(async () => Object.values((await zl.loadOwnZip(buf)).files).filter((f) => !f.dir).length);
+    out.crcEpub = await reader(a.crcEpub, 'epub');
+    buf = B.crcDocx();
+    out.crcDocx = await run(() => checkImportedDocx(buf));
+    // écrit de l'utilisateur : pas de contrôle (un écrit enregistré tel quel reste lisible)
+    buf = B.crcDocx();
+    out.crcOwn = await run(async () => (await (await zl.loadOwnZip(buf)).file('word/document.xml').async('string')).length);
+    out.sizeEpub = await reader(a.sizeEpub, 'epub');
+    return out;
+  }, Object.fromEntries(Object.entries(arch).map(([k, v]) => [k, v.toString('base64')])));
+  const fr = (r) => r.isReader && !/[A-Za-z]+ ?: (?:uncompressed|Corrupted|End of data|invalid)/i.test(r.msg) && !/Bug|Corrupted|End of data|zip/i.test(r.msg);
+  ok('EPUB de 65 540 entrées : refusé en < 200 ms, message du lecteur en français', !zipRes.many.ok && zipRes.many.ms < 200 && fr(zipRes.many) && /20 000 fichiers/.test(zipRes.many.msg), zipRes.many);
+  ok('… mémoire bornée : aucune entrée chargée par JSZip (refus avant le répertoire central)', zipRes.many.created === 0, `${zipRes.many.created} entrées créées`);
+  ok('… métadonnées à l’import : rendues en < 200 ms (titre tiré du nom)', zipRes.manyMeta.ok && zipRes.manyMeta.ms < 200, zipRes.manyMeta);
+  ok('… ouvert comme DOCX : même refus, en français', !zipRes.manyDocx.ok && zipRes.manyDocx.ms < 200 && fr(zipRes.manyDocx) && /20 000 fichiers/.test(zipRes.manyDocx.msg), zipRes.manyDocx);
+  ok('… importé comme ODT : refusé en < 200 ms, message en français', !zipRes.manyOdt.ok && zipRes.manyOdt.ms < 200 && zipRes.manyOdt.name === 'ZipTooManyEntriesError' && /20 000 fichiers/.test(zipRes.manyOdt.msg), zipRes.manyOdt);
+  ok('… importé comme écrit Word : refusé en < 200 ms, message en français', !zipRes.manyDraft.ok && zipRes.manyDraft.ms < 200 && /20 000 fichiers/.test(zipRes.manyDraft.msg), zipRes.manyDraft);
+  ok('… ouvert comme écrit de l’utilisateur (loadOwnZip) : même plafond', !zipRes.manyOwn.ok && zipRes.manyOwn.ms < 200 && zipRes.manyOwn.name === 'ZipTooManyEntriesError', zipRes.manyOwn);
+  ok('compte annoncé menteur (3 annoncées, 20 001 présentes) : refusé', !zipRes.liar.ok && zipRes.liar.ms < 200 && fr(zipRes.liar) && /20 000 fichiers/.test(zipRes.liar.msg), zipRes.liar);
+  ok('compte annoncé démesuré (30 000 annoncées, 3 présentes) : refusé', !zipRes.declared.ok && fr(zipRes.declared) && /20 000 fichiers/.test(zipRes.declared.msg), zipRes.declared);
+  ok('19 990 entrées (sous le plafond) : lues', zipRes.under.ok && zipRes.under.value === 19992, zipRes.under);
+  ok('EPUB à entrée modifiée (CRC-32 faux) : refusé, « archive endommagée »', !zipRes.crcEpub.ok && fr(zipRes.crcEpub) && /endommag/.test(zipRes.crcEpub.msg), zipRes.crcEpub);
+  ok('écrit Word importé à entrée modifiée (CRC-32 faux) : import refusé, en français', !zipRes.crcDocx.ok && /endommagé/.test(zipRes.crcDocx.msg), zipRes.crcDocx);
+  ok('… le même fichier ouvert comme écrit de l’utilisateur : lisible (pas de contrôle CRC)', zipRes.crcOwn.ok && zipRes.crcOwn.value > 1000, zipRes.crcOwn);
+  ok('taille annoncée fausse (« Bug : uncompressed data size mismatch » de JSZip) : ReaderError en français', !zipRes.sizeEpub.ok && fr(zipRes.sizeEpub) && /endommag/.test(zipRes.sizeEpub.msg), zipRes.sizeEpub);
 
   // Médias : jamais soumis au plafond XML ; total par archive ; entrées relues comptées une fois.
   const media = await page.evaluate(async () => {

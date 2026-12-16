@@ -14,7 +14,7 @@
 // `checkDocxXml` vérifie ensuite que chaque partie est du XML bien formé (navigateur).
 // ─────────────────────────────────────────────────────────────
 import JSZip from 'jszip';
-import { checkZipEntries, isSizeError, loadOwnZip } from '../../lib/zipLimits';
+import { checkZipEntries, isSizeError, loadOwnZip, ZipCrcError, ZipTooManyEntriesError } from '../../lib/zipLimits';
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
@@ -1040,7 +1040,10 @@ export async function checkImportedDocx(data: ArrayBuffer): Promise<void> {
   try {
     await checkZipEntries(data);
   } catch (e) {
+    if (e instanceof ZipTooManyEntriesError) throw new Error('Ce document Word a une structure anormale (plus de 20 000 fichiers dans l’archive) : import refusé.');
     if (isSizeError(e)) throw new Error('Ce document Word est trop volumineux ou piégé (une partie démesurée) : import refusé.');
+    // Somme de contrôle fausse : partie abîmée ou modifiée, que l'éditeur lirait sans la vérifier.
+    if (e instanceof ZipCrcError) throw new Error('Ce document Word est endommagé (somme de contrôle fausse) : import refusé.');
   }
 }
 

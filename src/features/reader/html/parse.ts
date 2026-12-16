@@ -5,7 +5,7 @@ import DOMPurify from 'dompurify';
 import type { Book, TocItem } from '../../../lib/types';
 import { isBlockEl } from './anchoring';
 import { looksBinary } from '../../../lib/sniff';
-import { isSizeError } from '../../../lib/zipLimits';
+import { isSizeError, isZipError, ZipTooManyEntriesError } from '../../../lib/zipLimits';
 import { bracesTooDeep, MAX_ELEMENTS, MAX_OPEN_DEPTH_XML, MAX_SOURCE_CHARS, sourceTooComplex, type GuardOptions } from './sourceGuard';
 
 export interface Chapter {
@@ -656,7 +656,8 @@ async function checkDocxXml(data: ArrayBuffer) {
   let zip: InstanceType<typeof JSZip>;
   try {
     zip = await JSZip.loadAsync(data);
-  } catch {
+  } catch (e) {
+    if (e instanceof ZipTooManyEntriesError) throw e; // message précis (fromArchive)
     throw new ReaderError(DOCX_UNREADABLE);
   }
   const read = async (name: string): Promise<Document | null> => {
@@ -821,7 +822,8 @@ async function fromEpub(data: ArrayBuffer, book: Book): Promise<ParsedDoc> {
   let zip: InstanceType<typeof JSZip>;
   try {
     zip = await JSZip.loadAsync(data);
-  } catch {
+  } catch (e) {
+    if (e instanceof ZipTooManyEntriesError) throw e; // message précis (fromArchive)
     throw new ReaderError('Ce fichier EPUB est illisible (archive endommagée).');
   }
   // decodeURI lève une URIError sur « % » isolé (full-path="%", <img src="%25zz.png">) : chemin ignoré.
@@ -1153,12 +1155,39 @@ export function canonicalBodyText(doc: Document, path: string): string {
 
 // ── Point d'entrée ───────────────────────────────────────────
 
+const ARCHIVE_MESSAGES = {
+  epub: {
+    entries: 'Ce livre a une structure anormale (plus de 20 000 fichiers dans l’archive) : Marginalia ne peut pas l’ouvrir.',
+    size: 'Ce livre est trop volumineux pour être ouvert (une partie démesurée une fois décompressée).',
+    damaged: 'Ce fichier EPUB est illisible (archive endommagée).',
+  },
+  docx: {
+    entries: 'Ce fichier Word a une structure anormale (plus de 20 000 fichiers dans l’archive) : Marginalia ne peut pas l’ouvrir.',
+    size: DOCX_TOO_BIG,
+    damaged: DOCX_UNREADABLE,
+  },
+};
+
+/**
+ * Lecture d'un livre en archive (EPUB, DOCX) : toute erreur de la couche d'archive (JSZip, pako, plafonds,
+ * somme de contrôle) devient une ReaderError en français, jamais le message brut d'une bibliothèque.
+ */
+async function fromArchive(format: 'epub' | 'docx', run: () => Promise<ParsedDoc>): Promise<ParsedDoc> {
+  try {
+    return await run();
+  } catch (e) {
+    if (e instanceof ReaderError || !(isZipError(e) || isSizeError(e))) throw e;
+    const m = ARCHIVE_MESSAGES[format];
+    throw new ReaderError(e instanceof ZipTooManyEntriesError ? m.entries : isSizeError(e) ? m.size : m.damaged);
+  }
+}
+
 export async function parseBook(book: Book, data: ArrayBuffer): Promise<ParsedDoc> {
   switch (book.format) {
     case 'epub':
-      return fromEpub(data, book);
+      return fromArchive('epub', () => fromEpub(data, book));
     case 'docx':
-      return fromDocx(data, book);
+      return fromArchive('docx', () => fromDocx(data, book));
     case 'md':
       return fromMarkdown(data, book);
     case 'txt':

@@ -293,7 +293,7 @@ try {
     const r = document.querySelector('.presentation-editor__selection-rect');
     return r ? getComputedStyle(r).backgroundColor : null;
   });
-  check('sélection : couleur adoucie de la teinte sombre', selInfo === 'rgba(132, 160, 220, 0.26)', String(selInfo));
+  check('sélection : couleur de la teinte sombre (bleu de l’interface, contrastée)', selInfo === 'rgba(122, 162, 255, 0.4)', String(selInfo));
   await page.evaluate(() => document.querySelector('.ed-scroll').scrollTo(0, 0));
   await page.mouse.move(5, 5);
   await page.waitForTimeout(200);
@@ -301,7 +301,7 @@ try {
   await setTheme(page, 'light');
   await sel(page, 'automatique du corps');
   await page.waitForTimeout(300);
-  check('sélection : couleur adoucie de la teinte crème', (await page.evaluate(() => getComputedStyle(document.querySelector('.presentation-editor__selection-rect')).backgroundColor)) === 'rgba(86, 116, 178, 0.17)');
+  check('sélection : couleur de la teinte crème (bleu de l’interface, contrastée)', (await page.evaluate(() => getComputedStyle(document.querySelector('.presentation-editor__selection-rect')).backgroundColor)) === 'rgba(61, 111, 224, 0.36)');
   await shot(page, 'selection.png');
   await sel(page, 'Rouge vif', 'end');
   await page.waitForTimeout(250);
@@ -355,7 +355,7 @@ try {
   // ── Zoom : ajuster à la largeur ──
   const fit1 = await page.evaluate(() => ({ z: window.__ed.engine().zoom(), w: document.querySelector('.superdoc-page').getBoundingClientRect().width, avail: document.querySelector('.ed-scroll').clientWidth, label: document.querySelector('.ed-tb-zoom .ed-tb-menu-text')?.textContent }));
   check('ajuster à la largeur : bornes 75–200 %', fit1.z >= 75 && fit1.z <= 200, JSON.stringify(fit1));
-  check('ajuster à la largeur : la page tient dans la largeur disponible', (fit1.z === 75 || fit1.w <= fit1.avail) && (fit1.z === 75 || fit1.z === 200 || fit1.w >= fit1.avail - 80), JSON.stringify(fit1));
+  check('ajuster à la largeur : la page tient dans la largeur disponible', (fit1.z === 60 || fit1.w <= fit1.avail) && (fit1.z === 60 || fit1.z === 200 || fit1.w >= fit1.avail - 80), JSON.stringify(fit1));
   await page.setViewportSize({ width: 1900, height: 1000 });
   await page.waitForTimeout(900);
   const fit2 = await page.evaluate(() => ({ z: window.__ed.engine().zoom(), w: document.querySelector('.superdoc-page').getBoundingClientRect().width, avail: document.querySelector('.ed-scroll').clientWidth, label: document.querySelector('.ed-tb-zoom .ed-tb-menu-text')?.textContent }));

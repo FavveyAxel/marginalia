@@ -1129,8 +1129,8 @@ function Editor({ draft }: { draft: Draft }) {
       style={{ '--cm-col': `${comments.colW}px` } as React.CSSProperties}
     >
       <header className="topbar ed-topbar">
-        <button className="btn btn-ghost btn-sm ed-back" onClick={() => navigate(editorBack().route)} title={`Retour à « ${editorBack().label} »`} data-testid="ed-back">
-          <ChevronLeft size={16} /> <span className="truncate">{editorBack().label}</span>
+        <button className="btn btn-ghost btn-sm ed-back" onClick={() => navigate(editorBack().route)} title={`Retour à « ${editorBack().label} »`} aria-label={`Retour à « ${editorBack().label} »`} data-testid="ed-back">
+          <ChevronLeft size={16} /> <span className="truncate ed-back-label">{editorBack().label}</span>
         </button>
         <input
           className="ed-title-input"

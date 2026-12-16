@@ -168,7 +168,7 @@ export function PlanButton({ draft, plan, caret, disabled }: { draft: Draft; pla
         title={fmtKeys(`Ouvrir le plan « ${plan.title || plan.sujet || 'Plan'} » (⌘⌥P)`)}
         data-testid="ed-open-plan"
       >
-        <ListTree size={14} /> Plan
+        <ListTree size={14} /> <span className="ed-plan-label">Plan</span>
       </button>
     );
 
@@ -194,7 +194,7 @@ export function PlanButton({ draft, plan, caret, disabled }: { draft: Draft; pla
   return (
     <>
       <button className="btn ed-plan-btn" disabled={disabled} onClick={(e) => pop.toggle(e.currentTarget)} aria-haspopup="menu" data-testid="ed-plan-menu" title="Rattacher un plan à cet écrit">
-        <ListTree size={14} /> Plan
+        <ListTree size={14} /> <span className="ed-plan-label">Plan</span>
       </button>
       <Popover pop={pop} label="Plan de l’écrit" className="ed-menu ed-plan-pop">
         <div className="ed-plan-pop-h">

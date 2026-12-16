@@ -286,16 +286,47 @@
     display: none;
   }
 }
+/* Plus étroit encore : « ‹ Écrits » et « Plan » ne gardent que leur icône (l'infobulle et le nom accessible
+   restent), les boutons se resserrent et le titre cède de la place en dernier. Rien d'essentiel ne sort de la fenêtre. */
+@container ed-topbar (max-width: 1020px) {
+  .ed-topbar .ed-back-label,
+  .ed-topbar .ed-plan-label {
+    display: none;
+  }
+  .ed-topbar .ed-back {
+    padding-right: 8px;
+  }
+  .ed-topbar .ed-plan-btn {
+    padding: 0 8px;
+  }
+  .ed-topbar .ed-title-input {
+    min-width: 72px;
+  }
+}
+@container ed-topbar (max-width: 720px) {
+  /* Une requête de conteneur ne peut pas styler le conteneur lui-même (son « gap ») : marges négatives. */
+  .ed-topbar > * {
+    margin-inline: -2px;
+  }
+  .ed-topbar .icon-btn {
+    width: 28px;
+  }
+  .ed-topbar .ed-top-zoom {
+    padding: 0 2px 0 4px;
+  }
+}
 .ed-back {
   padding-left: 8px;
   color: var(--ink-2);
   max-width: 200px;
   min-width: 0;
+  flex: none;
 }
 .ed-title-input {
   min-width: 120px;
   width: min(34ch, 32%);
   max-width: min(44ch, 38%);
+  flex: 0 1 auto;
   height: 32px;
   padding: 0 8px;
   border: 1px solid transparent;
@@ -485,9 +516,11 @@
 .ed-engine .sd-editor-scoped {
   background: transparent !important;
 }
-/* Page centrée quelle que soit la largeur (mode concentration : zoom 100 %, la page ne remplit plus). */
+/* Page centrée quelle que soit la largeur (mode concentration : zoom 100 %, la page ne remplit plus).
+   « safe » : si la page est plus large que la fenêtre, elle s'aligne à gauche au lieu de déborder des deux
+   côtés (le débordement à gauche est inatteignable par défilement : premières lettres coupées). */
 .ed-engine .superdoc {
-  justify-content: center;
+  justify-content: safe center;
 }
 .ed-engine .superdoc-page,
 .ed-engine .super-editor-page,
@@ -730,15 +763,23 @@
   z-index: 40;
 }
 
-@media (max-width: 1180px) {
+/* Le plan se replie tout seul quand la page n'a plus la place d'être entière : la largeur qui compte est celle
+   de la zone d'édition (la fenêtre moins la barre latérale de l'app), pas celle de la fenêtre. Page à 75 %
+   (595 px + marges) : plan 212 + page 627 + panneau latéral 360 = 1199 px avec le panneau, 212 + 627 = 839 sans. */
+.ed-body {
+  container: ed-body / inline-size;
+}
+@container ed-body (max-width: 1200px) {
   .ed-has-extracts .ed-outline {
     display: none;
   }
 }
-@media (max-width: 900px) {
+@container ed-body (max-width: 840px) {
   .ed-outline {
     display: none;
   }
+}
+@media (max-width: 900px) {
   .ed-extracts {
     width: 280px;
   }
@@ -1651,7 +1692,7 @@
   /* crème (thème clair), valeurs par défaut */
   --ed-page-bg: #fbf7ee;
   --ed-page-fg: #1f1b16;
-  --ed-sel: rgba(86, 116, 178, 0.17);
+  --ed-sel: rgba(61, 111, 224, 0.36);
   --ed-caret: #ec9b00;
   --ed-find: rgba(245, 197, 66, 0.5);
   --ed-find-active: rgba(240, 138, 36, 0.62);
@@ -1665,13 +1706,13 @@
 .ed-engine[data-ed-tint='white'] {
   --ed-page-bg: #ffffff;
   --ed-page-fg: #000000;
-  --ed-sel: rgba(70, 110, 200, 0.16);
+  --ed-sel: rgba(61, 111, 224, 0.36);
   --pn-bg: #fff3c4;
 }
 .ed-engine[data-ed-tint='sepia'] {
   --ed-page-bg: #f4ead5;
   --ed-page-fg: #2f2519;
-  --ed-sel: rgba(150, 112, 60, 0.2);
+  --ed-sel: rgba(61, 111, 224, 0.38);
   --ed-caret: #dc8a00;
   --ed-find: rgba(232, 178, 50, 0.5);
   --pn-bg: #ecdcae;
@@ -1681,7 +1722,7 @@
 .ed-engine[data-ed-tint='dark'] {
   --ed-page-bg: #2a2926;
   --ed-page-fg: #e2dccf;
-  --ed-sel: rgba(132, 160, 220, 0.26);
+  --ed-sel: rgba(122, 162, 255, 0.4);
   --ed-caret: #ffb21e;
   --ed-find: rgba(214, 170, 52, 0.38);
   --ed-find-active: rgba(232, 128, 40, 0.55);
@@ -1695,7 +1736,8 @@
   border-color: rgba(255, 245, 225, 0.07) !important;
 }
 
-/* Sélection : moins vive que le bleu du moteur, adaptée à la teinte. */
+/* Sélection : le bleu de l'interface (--selection), assez dense pour se distinguer du papier sur chaque teinte
+   (contraste sélection/page ≥ 1,6 ; le texte reste à plus de 5 : 1 dessus). */
 .ed-engine .presentation-editor__selection-rect {
   background-color: var(--ed-sel) !important;
 }

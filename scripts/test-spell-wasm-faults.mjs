@@ -3,7 +3,9 @@
 // du .wasm avec la fonction « fault-injection », jamais livrée, qui panique sur des mots piégés).
 // Vérifie : panne à l'ajout d'un mot personnel (mot écarté du moteur mais accepté, correcteur intact),
 // relance de session avec ce mot enregistré, panne pendant une suggestion (pas de nouvel essai),
-// retour automatique à nspell après des pannes répétées, et quand le module ne se charge pas.
+// panne pendant la vérification d'un mot (mot retenu, signalé, sans nouvelle panne), panne pendant un
+// préchargement (comptée une fois), retour automatique à nspell après des pannes répétées (mots
+// distincts), et quand le module ne se charge pas.
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
 import { execFileSync } from 'node:child_process';
@@ -19,8 +21,8 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? 'OK  ' : 'ÉCHEC'} ${name}${detail ? ' — ' + detail : ''}`);
 }
 
-// Variante à pannes : même source, fonction « fault-injection » (zzpoison à l'ajout, zzpiege en suggestion,
-// zzcrash en vérification).
+// Variante à pannes : même source, fonction « fault-injection » (zzpoison à l'ajout, zzpiege… en suggestion,
+// zzcrash… en vérification).
 const target = path.join(os.tmpdir(), 'marginalia-spell-faults');
 execFileSync('cargo', ['build', '--locked', '--release', '--target', 'wasm32-unknown-unknown', '--features', 'fault-injection'], {
   cwd: path.join(ROOT, 'native/spell'),
@@ -119,6 +121,32 @@ try {
     await s.ctx.close();
   }
 
+  // ── 2 bis. Panne pendant la vérification d'un mot, puis pendant un préchargement ──
+  {
+    const s = await session(FAULTY);
+    const r = await s.run(async () => {
+      const { c, w, words } = window.__t;
+      await c.check([{ id: 'x', text: 'Bonjour.' }]);
+      const first = await w(c.check([{ id: 'a', text: 'Un zzcrashx ici, la consience.' }]));
+      const again = [];
+      for (let i = 0; i < 4; i++) again.push(words(await w(c.check([{ id: 'a' + i, text: 'Un zzcrashx ici, la consience' + ' '.repeat(i) + '.' }]))));
+      const sugCrash = await w(c.suggest('zzcrashx'));
+      // préchargement : faute suivie d'autres mots (pas en cours de frappe), puis inactivité
+      const pre = words(await w(c.check([{ id: 'p', text: 'Le zzpiegex est là, fin.' }])));
+      await new Promise((res) => setTimeout(res, 1500));
+      const t0 = performance.now();
+      const sugPiege = await w(c.suggest('zzpiegex'));
+      const sugPiegeMs = Math.round(performance.now() - t0);
+      const after = words(await w(c.check([{ id: 'q', text: 'Le zzpiegex est là, la philosofie.' }])));
+      const sug = await w(c.suggest('philosofie'));
+      return { first: typeof first === 'string' ? 'ERR' : words(first), again, sugCrash, pre, sugPiege, sugPiegeMs, after, sug, engine: c.timings.engine };
+    });
+    const flaggedEach = r.again.every((x) => JSON.stringify(x) === '["zzcrashx","consience"]');
+    check('Panne en vérification : mot retenu et signalé, vérifications suivantes sans panne, pas de suggestion', r.first === 'ERR' && flaggedEach && Array.isArray(r.sugCrash) && r.sugCrash.length === 0 && r.engine === 'wasm', JSON.stringify({ first: r.first, again: r.again[3], sugCrash: r.sugCrash, engine: r.engine }));
+    check('Panne en préchargement (sans action) : comptée une fois, mot sans suggestion, moteur WebAssembly gardé', JSON.stringify(r.pre) === '["zzpiegex"]' && Array.isArray(r.sugPiege) && r.sugPiege.length === 0 && JSON.stringify(r.after) === '["zzpiegex","philosofie"]' && r.sug[0] === 'philosophie' && r.engine === 'wasm', JSON.stringify({ sugPiege: r.sugPiege, ms: r.sugPiegeMs, after: r.after, engine: r.engine }));
+    await s.ctx.close();
+  }
+
   // ── 3. Pannes répétées : retour à nspell pour la session ──
   {
     const s = await session(FAULTY);
@@ -126,12 +154,12 @@ try {
       const { c, w, words } = window.__t;
       await c.check([{ id: 'x', text: 'Bonjour.' }]);
       const errs = [];
-      for (let i = 0; i < 3; i++) errs.push(await w(c.check([{ id: 'z' + i, text: 'Mot zzcrash numéro ' + 'abc'[i] + '.' }])));
+      for (let i = 0; i < 3; i++) errs.push(await w(c.check([{ id: 'z' + i, text: 'Mot zzcrash' + 'abc'[i] + ' numéro.' }])));
       const chk = words(await w(c.check([{ id: 'a', text: 'Une consience claire, la philosofie.' }])));
       const sug = await w(c.suggest('philosofie'));
       return { errs: errs.map((e) => (typeof e === 'string' ? 'ERR' : 'ok')), chk, sug, engine: c.timings.engine };
     });
-    check('3 pannes : passage automatique à nspell, correcteur intact', r.engine === 'nspell' && JSON.stringify(r.chk) === '["consience","philosofie"]' && r.sug[0] === 'philosophie', JSON.stringify(r));
+    check('3 pannes sur 3 mots distincts : passage automatique à nspell, correcteur intact', r.engine === 'nspell' && JSON.stringify(r.chk) === '["consience","philosofie"]' && r.sug[0] === 'philosophie', JSON.stringify(r));
     await s.ctx.close();
   }
 

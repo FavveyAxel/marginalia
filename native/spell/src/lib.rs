@@ -17,8 +17,8 @@ thread_local! {
 /// Pannes simulées (tests seulement) : panique pendant que le dictionnaire est emprunté, comme le ferait
 /// un bogue du moteur ; l'instance reste ensuite inutilisable (RefCell déjà emprunté).
 #[cfg(feature = "fault-injection")]
-fn fault(w: &str, trigger: &str) {
-    if w == trigger {
+fn fault(hit: bool) {
+    if hit {
         DICT.with(|c| {
             let _b = c.borrow_mut();
             panic!("panne simulée");
@@ -27,7 +27,7 @@ fn fault(w: &str, trigger: &str) {
 }
 #[cfg(not(feature = "fault-injection"))]
 #[inline(always)]
-fn fault(_: &str, _: &str) {}
+fn fault(_: bool) {}
 
 /// Longueur maximale d'un mot vérifié ou ajouté (octets UTF-8) : au-delà, réponse immédiate.
 const MAX_WORD_BYTES: usize = 360;
@@ -83,7 +83,7 @@ pub extern "C" fn ms_check(ptr: *const u8, len: usize) -> i32 {
     if w.len() > MAX_WORD_BYTES {
         return 0;
     }
-    fault(w, "zzcrash");
+    fault(cfg!(feature = "fault-injection") && w.starts_with("zzcrash"));
     DICT.with(|c| match c.borrow().as_ref() {
         Some(d) => d.check(w) as i32,
         None => -1,
@@ -94,7 +94,7 @@ pub extern "C" fn ms_check(ptr: *const u8, len: usize) -> i32 {
 #[no_mangle]
 pub extern "C" fn ms_suggest(ptr: *const u8, len: usize) -> i32 {
     let Some(w) = str_from(ptr, len) else { return 0 };
-    fault(w, "zzpiege");
+    fault(cfg!(feature = "fault-injection") && w.starts_with("zzpiege"));
     let mut list = Vec::new();
     let ok = DICT.with(|c| match c.borrow().as_ref() {
         Some(d) => {
@@ -145,7 +145,7 @@ fn dic_line(word: &str) -> Option<String> {
 #[no_mangle]
 pub extern "C" fn ms_add(ptr: *const u8, len: usize) -> i32 {
     let Some(line) = str_from(ptr, len).and_then(dic_line) else { return 0 };
-    fault(&line, "zzpoison");
+    fault(cfg!(feature = "fault-injection") && line == "zzpoison");
     DICT.with(|c| match c.borrow_mut().as_mut() {
         Some(d) => d.add(&line).is_ok() as i32,
         None => 0,

@@ -45,7 +45,21 @@ export class WasmSpeller implements Speller {
     return { ptr, len: bytes.length };
   }
 
-  private call(word: string, fn: (ptr: number, len: number) => number): number {
+  /** Dernier appel au module : si le module plante, le worker sait quel mot l'a fait planter, et où. */
+  last: { op: 'check' | 'suggest' | 'add'; word: string } | null = null;
+  /** Mots qui ont fait planter une vérification : signalés comme fautifs, plus jamais confiés au module. */
+  private rejected = new Set<string>();
+  /** Mots qui ont fait planter une suggestion : aucune suggestion, plus de nouvel essai. */
+  private noSuggest = new Set<string>();
+  reject(word: string): void {
+    this.rejected.add(word);
+  }
+  skipSuggest(word: string): void {
+    this.noSuggest.add(word);
+  }
+
+  private call(op: 'check' | 'suggest' | 'add', word: string, fn: (ptr: number, len: number) => number): number {
+    this.last = { op, word };
     const b = this.put(enc.encode(word));
     try {
       return fn(b.ptr, b.len);
@@ -56,11 +70,13 @@ export class WasmSpeller implements Speller {
 
   correct(word: string): boolean {
     if (this.local.has(word)) return true;
-    return this.call(word, (p, l) => this.x.ms_check(p, l)) === 1;
+    if (this.rejected.has(word)) return false;
+    return this.call('check', word, (p, l) => this.x.ms_check(p, l)) === 1;
   }
 
   suggest(word: string): string[] {
-    const n = this.call(word, (p, l) => this.x.ms_suggest(p, l));
+    if (this.noSuggest.has(word) || this.rejected.has(word)) return [];
+    const n = this.call('suggest', word, (p, l) => this.x.ms_suggest(p, l));
     if (n <= 0) return [];
     const ptr = this.x.ms_out_ptr();
     const len = this.x.ms_out_len();
@@ -71,7 +87,7 @@ export class WasmSpeller implements Speller {
 
   /** Ajoute `word` ; refusé par le moteur (espace, « \\ ») : accepté quand même, tel quel, côté JavaScript. */
   add(word: string): boolean {
-    const ok = this.call(word, (p, l) => this.x.ms_add(p, l)) === 1;
+    const ok = this.call('add', word, (p, l) => this.x.ms_add(p, l)) === 1;
     if (!ok) this.local.add(word);
     return ok;
   }

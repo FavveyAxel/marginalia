@@ -5,12 +5,15 @@
 //
 // Robustesse : une erreur fatale du module (panique Rust → WebAssembly.RuntimeError) laisse son état
 // incertain. La requête reçoit une erreur et le moteur est recréé (≈ 0,1 s) ; un mot ajouté qui fait
-// planter le moteur est écarté du moteur (accepté côté JavaScript) et n'est plus rejoué. Si le module
-// ne se charge pas ou plante encore (MAX_TRAPS), le worker passe à nspell pour la session.
+// planter le moteur est écarté du moteur (accepté côté JavaScript) et n'est plus rejoué ; un mot dont
+// la vérification plante est retenu et signalé comme fautif ; une suggestion qui plante n'est plus
+// réessayée. Chaque mot ne compte qu'une fois : après MAX_TRAPS mots distincts, ou si le module ne se
+// charge pas, le worker passe à nspell pour la session.
 //
-// Réactivité : les suggestions (≈ 0,15 s avec ce dictionnaire) sont mises en cache, préchargées pour
-// les fautes trouvées, et une longue vérification cède la main entre deux morceaux : un clic droit
-// n'attend pas la fin de la vérification de tout le document.
+// Réactivité : les suggestions (≈ 0,15 s avec ce dictionnaire) sont mises en cache et préchargées pour
+// les fautes trouvées, seulement après PREFETCH_IDLE_MS sans requête (jamais pendant la frappe), hors
+// mot en cours de frappe et jetons trop longs. Une longue vérification cède la main entre deux
+// morceaux : un clic droit n'attend pas la fin de la vérification de tout le document.
 import nspell from 'nspell';
 import wasmAsset from './wasm/marginalia_spell.wasm?url';
 import { Checker, type Miss } from './core';
@@ -30,8 +33,12 @@ const post = (m: SpellResponse) => self.postMessage(m);
 const MAX_TRAPS = 3;
 /** Essais de construction (chacun peut écarter un mot fautif) avant de passer à nspell. */
 const MAX_BUILD_ATTEMPTS = 8;
-/** Suggestions préchargées après une vérification (fautes distinctes, dans l'ordre du texte). */
-const PREFETCH_MAX = 8;
+/** Fautes en attente de préchargement (les plus récentes d'abord, distinctes). */
+const PREFETCH_MAX = 12;
+/** Préchargement seulement après ce délai sans requête : jamais pendant la frappe (ms). */
+const PREFETCH_IDLE_MS = 800;
+/** Mots préchargés : au plus cette longueur (au-delà, pas de suggestion du tout : core.ts). */
+const PREFETCH_MAX_LEN = 30;
 /** Durée maximale d'un morceau de vérification avant de céder la main (ms). */
 const SLICE_MS = 12;
 
@@ -42,6 +49,14 @@ const words = new Set<string>();
 const poisoned = new Set<string>();
 /** Mots dont la suggestion a fait planter le moteur : plus de nouvel essai. */
 const badSuggest = new Set<string>();
+/**
+ * Mots dont la vérification a fait planter le moteur : signalés comme fautifs (choix prudent : un mot
+ * douteux reste visible, l'utilisateur peut l'ignorer ou l'ajouter) et plus jamais confiés au module.
+ */
+const badCheck = new Set<string>();
+/** Mots ayant déjà fait planter le moteur : chacun compte une seule fois pour le retour à nspell. */
+const trapped = new Set<string>();
+let speller: WasmSpeller | null = null;
 let traps = 0;
 let onNspell = false;
 
@@ -69,6 +84,9 @@ async function buildWasm(): Promise<Checker> {
     }
     if (crashed === null) {
       for (const w of poisoned) sp.addLocal(w);
+      for (const w of badCheck) sp.reject(w);
+      for (const w of badSuggest) sp.skipSuggest(w);
+      speller = sp;
       return new Checker(sp);
     }
     poisoned.add(crashed);
@@ -124,7 +142,15 @@ async function load(affUrl: string, dicUrl: string, personal: string[]): Promise
 function recover(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e);
   if (!isTrap(e) || onNspell || !files) return msg;
-  traps++;
+  // mot en cause : retenu selon l'opération, pour ne plus jamais le confier au module
+  const last = speller?.last;
+  if (last?.op === 'check') badCheck.add(last.word);
+  else if (last?.op === 'suggest') badSuggest.add(last.word);
+  else if (last?.op === 'add') poisoned.add(last.word);
+  if (!last || !trapped.has(last.word)) traps++;
+  if (last) trapped.add(last.word);
+  prefetchQueue = [];
+  speller = null;
   checker = null;
   loading = (async () => {
     if (traps >= MAX_TRAPS) return fallBack(`${traps} erreurs fatales`);
@@ -149,28 +175,52 @@ const yieldToMessages = () =>
   });
 
 let prefetchQueue: string[] = [];
-let prefetching = false;
-/** Précharge les suggestions des fautes trouvées, une à une, en cédant la main entre chacune. */
-async function prefetch(): Promise<void> {
-  if (prefetching) return;
-  prefetching = true;
-  try {
-    while (prefetchQueue.length) {
-      await yieldToMessages();
-      const ck = checker;
-      const w = prefetchQueue.shift()!;
-      if (!ck || badSuggest.has(w) || ck.hasSuggestions(w)) continue;
-      try {
-        ck.suggest(w, 5);
-      } catch (e) {
-        badSuggest.add(w);
-        recover(e);
-        prefetchQueue = [];
-      }
+let lastActivity = 0;
+let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+/** Une requête arrive : le préchargement attend un nouveau moment d'inactivité. */
+function touch(): void {
+  lastActivity = performance.now();
+  if (prefetchTimer) clearTimeout(prefetchTimer);
+  prefetchTimer = null;
+}
+function schedulePrefetch(delay = PREFETCH_IDLE_MS): void {
+  if (prefetchTimer || !prefetchQueue.length) return;
+  prefetchTimer = setTimeout(prefetchStep, delay);
+}
+/**
+ * Précharge une suggestion (≈ 0,15 s, non interruptible) si le worker est inactif depuis
+ * PREFETCH_IDLE_MS, puis la suivante. Une requête arrivée entre-temps repousse la suite.
+ */
+function prefetchStep(): void {
+  prefetchTimer = null;
+  const idle = performance.now() - lastActivity;
+  if (idle < PREFETCH_IDLE_MS) return schedulePrefetch(PREFETCH_IDLE_MS - idle);
+  const ck = checker;
+  const w = prefetchQueue.shift();
+  if (!ck || w === undefined) return;
+  if (!badSuggest.has(w) && !ck.hasSuggestions(w)) {
+    try {
+      ck.suggest(w, 5);
+    } catch (e) {
+      recover(e);
+      return;
     }
-  } finally {
-    prefetching = false;
   }
+  schedulePrefetch(0);
+}
+
+/**
+ * Fautes à précharger : courtes, et pas le mot en cours de frappe (collé à la fin du paragraphe).
+ * Les fautes de cette vérification passent devant les précédentes ; la file est bornée.
+ */
+function queuePrefetch(segments: { text: string }[], results: { misses: Miss[] }[]): void {
+  const fresh: string[] = [];
+  results.forEach((r, i) => {
+    const len = segments[i].text.length;
+    for (const m of r.misses) if (m.end < len && [...m.word].length <= PREFETCH_MAX_LEN) fresh.push(m.word);
+  });
+  prefetchQueue = [...new Set([...fresh.reverse(), ...prefetchQueue])].slice(0, PREFETCH_MAX);
+  schedulePrefetch();
 }
 
 async function check(ck: Checker, segments: { id: string; text: string }[], ignoreProper: boolean) {
@@ -197,6 +247,7 @@ self.onmessage = async (ev: MessageEvent<SpellRequest>) => {
     });
     return;
   }
+  touch();
   await loading;
   const ck = checker;
   if (!ck) {
@@ -208,39 +259,19 @@ self.onmessage = async (ev: MessageEvent<SpellRequest>) => {
       const t0 = performance.now();
       const results = await check(ck, msg.segments, msg.ignoreProper);
       post({ type: 'checked', id: msg.id, results, ms: performance.now() - t0, epoch: ck.epoch });
-      const seen = new Set(prefetchQueue);
-      for (const r of results)
-        for (const m of r.misses)
-          if (prefetchQueue.length < PREFETCH_MAX && !seen.has(m.word)) {
-            seen.add(m.word);
-            prefetchQueue.push(m.word);
-          }
-      void prefetch();
+      queuePrefetch(msg.segments, results);
     } else if (msg.type === 'suggest') {
       const t0 = performance.now();
-      const suggestions = badSuggest.has(msg.word) ? [] : suggestOrMark(ck, msg.word, msg.max);
+      const suggestions = badSuggest.has(msg.word) ? [] : ck.suggest(msg.word, msg.max);
       post({ type: 'suggested', id: msg.id, suggestions, ms: performance.now() - t0 });
     } else if (msg.type === 'add') {
       if (words.has(msg.word) || poisoned.has(msg.word)) return;
-      try {
-        ck.add(msg.word);
-      } catch (e) {
-        if (isTrap(e)) poisoned.add(msg.word); // rejoué côté JavaScript seulement, à la reconstruction
-        throw e;
-      }
+      ck.add(msg.word); // panne : `recover` écarte le mot du module (accepté côté JavaScript)
       words.add(msg.word);
     }
   } catch (e) {
     const error = recover(e);
     if ('id' in msg) post({ type: 'error', id: msg.id, error });
   }
+  schedulePrefetch(); // reprend après un nouveau moment d'inactivité
 };
-
-function suggestOrMark(ck: Checker, word: string, max: number): string[] {
-  try {
-    return ck.suggest(word, max);
-  } catch (e) {
-    if (isTrap(e)) badSuggest.add(word);
-    throw e;
-  }
-}

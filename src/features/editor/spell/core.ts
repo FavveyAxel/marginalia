@@ -91,6 +91,9 @@ export interface CheckOptions {
   ignoreProper?: boolean;
 }
 
+/** Au-delà (en caractères), pas de suggestion. */
+export const MAX_SUGGEST_LEN = 30;
+
 const normApos = (w: string) => w.replace(/[’ʼ]/g, '’');
 
 export class Checker {
@@ -223,6 +226,9 @@ export class Checker {
   }
 
   suggest(word: string, max = 5): string[] {
+    // jeton trop long pour un mot (collage, suite de touches) : aucune suggestion utile, et le calcul
+    // coûterait des centaines de ms (les plus longs mots français font ~25 lettres)
+    if ([...word].length > MAX_SUGGEST_LEN) return [];
     const key = `${max}\u0000${word}`;
     const hit = this.sugCache.get(key);
     if (hit) return [...hit];

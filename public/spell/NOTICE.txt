@@ -10,9 +10,10 @@ Moteur WebAssembly (assets/marginalia_spell-*.wasm, construit depuis native/spel
   Bibliothèque standard Rust   MIT ou Apache-2.0 au choix (LICENSE-rust-std-MIT.txt, LICENSE-APACHE-2.0.txt) ;
   1.97.0 (core, alloc, std)    tables Unicode de core : Unicode License v3 (LICENSE-Unicode-3.0.txt)
 
-Moteur JavaScript (assets/spell.worker-*.js) :
+Moteur JavaScript (assets/spell.worker-*.js, et repli dans assets/spell-wasm.worker-*.js) :
 
   nspell 2.1.5                 MIT (LICENSE-nspell-MIT.txt)
+  is-buffer 2.0.5              MIT (LICENSE-is-buffer-MIT.txt), dépendance de nspell
 
 Dictionnaire (assets/index-*.aff, assets/index-*.dic) :
 

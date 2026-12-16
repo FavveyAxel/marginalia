@@ -14,7 +14,7 @@
 // `checkDocxXml` vérifie ensuite que chaque partie est du XML bien formé (navigateur).
 // ─────────────────────────────────────────────────────────────
 import JSZip from 'jszip';
-import { checkZipEntries, isSizeError, loadOwnZip, ZipCrcError, ZipTooManyEntriesError } from '../../lib/zipLimits';
+import { checkZipEntries, isSizeError, loadOwnZip, ZipEncryptedError, ZipTooManyEntriesError, ZipUnsupportedError } from '../../lib/zipLimits';
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
@@ -1034,16 +1034,18 @@ const DOCX_TOO_BIG = 'Ce document Word est trop volumineux ou piégé (une parti
  * DOCX venu de l'extérieur (import d'un fichier, ouverture d'un fichier du disque) : chaque partie est
  * décompressée sous les plafonds ordinaires avant d'entrer dans la bibliothèque, y compris celles que
  * Marginalia ne lit pas (styles.xml…) mais que l'éditeur décompresserait sans plafond. Une archive
- * illisible est laissée aux étapes suivantes (même erreur qu'avant).
+ * illisible est laissée aux étapes suivantes (même erreur qu'avant). Une somme de contrôle CRC fausse n'est
+ * pas une raison de refuser : JSZip ne la vérifie pas par défaut et le document s'ouvrait avant.
  */
 export async function checkImportedDocx(data: ArrayBuffer): Promise<void> {
   try {
     await checkZipEntries(data);
   } catch (e) {
-    if (e instanceof ZipTooManyEntriesError) throw new Error('Ce document Word a une structure anormale (plus de 20 000 fichiers dans l’archive) : import refusé.');
+    if (e instanceof ZipTooManyEntriesError)
+      throw new Error(e.declared ? 'Ce document Word a une structure anormale (son archive annonce plus de 20 000 fichiers) : import refusé.' : 'Ce document Word a une structure anormale (plus de 20 000 fichiers dans l’archive) : import refusé.');
     if (isSizeError(e)) throw new Error('Ce document Word est trop volumineux ou piégé (une partie démesurée) : import refusé.');
-    // Somme de contrôle fausse : partie abîmée ou modifiée, que l'éditeur lirait sans la vérifier.
-    if (e instanceof ZipCrcError) throw new Error('Ce document Word est endommagé (somme de contrôle fausse) : import refusé.');
+    if (e instanceof ZipEncryptedError) throw new Error('Ce document Word est une archive protégée par un mot de passe : import impossible.');
+    if (e instanceof ZipUnsupportedError) throw new Error('Ce document Word est compressé avec une méthode que Marginalia ne prend pas en charge : import impossible.');
   }
 }
 

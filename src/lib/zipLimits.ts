@@ -7,9 +7,11 @@
 // une image, une police ou un fichier audio peut être gros, pas un fichier XML) ; et un total par archive,
 // qui arrête l'accumulation de nombreuses entrées « un peu sous la limite ».
 // En plus (avant décompression) : nombre d'entrées plafonné, lu dans le répertoire central avant que JSZip ne
-// crée un objet par entrée ; et (à la lecture) somme de contrôle CRC-32 de chaque entrée d'une archive reçue.
-// Toute erreur de JSZip ou de pako à la lecture devient une erreur en français (ZipDamagedError) : aucun
-// message brut de bibliothèque (« Bug : uncompressed data size mismatch »…) ne remonte jusqu'à l'écran.
+// crée un objet par entrée. Somme de contrôle CRC-32 vérifiée à la lecture, mais seulement pour les archives
+// que Marginalia produit elle-même et reçoit d'un pair (paquets de partage, collaboration : loadStrictZip) ;
+// un EPUB / DOCX / ODT importé s'ouvre comme avant malgré une somme fausse (beaucoup de fichiers réels en ont).
+// Toute erreur de JSZip ou de pako à la lecture devient une erreur en français (ZipDamagedError et ses
+// variantes) : aucun message brut de bibliothèque (« Bug : uncompressed data size mismatch »…) n'atteint l'écran.
 import JSZip from 'jszip';
 
 export const MAX_ZIP_ENTRY_BYTES = 512 * 1024 ** 2; // 512 Mo décompressés par entrée
@@ -48,8 +50,9 @@ export class ZipTooBigError extends Error {
 }
 
 export class ZipTooManyEntriesError extends Error {
-  constructor() {
-    super('Archive anormale (plus de 20 000 fichiers) : fichier piégé ou endommagé.');
+  /** `declared` : seul le nombre annoncé par l'archive dépasse la borne (ses entrées n'ont pas été comptées). */
+  constructor(readonly declared = false) {
+    super(declared ? 'Archive anormale (elle annonce plus de 20 000 fichiers) : fichier piégé ou endommagé.' : 'Archive anormale (plus de 20 000 fichiers) : fichier piégé ou endommagé.');
     this.name = 'ZipTooManyEntriesError';
   }
 }
@@ -71,17 +74,53 @@ export class ZipCrcError extends ZipDamagedError {
   }
 }
 
+/** Archive chiffrée (protégée par un mot de passe) : JSZip ne sait pas la lire. Rien d'anormal ni de piégé. */
+export class ZipEncryptedError extends ZipDamagedError {
+  constructor(cause?: unknown) {
+    super(cause, 'Archive protégée par un mot de passe : Marginalia ne peut pas l’ouvrir.');
+    this.name = 'ZipEncryptedError';
+  }
+}
+
+/** Entrée compressée avec une méthode que JSZip ne connaît pas (ni « stored » ni « deflate »). */
+export class ZipUnsupportedError extends ZipDamagedError {
+  constructor(cause?: unknown) {
+    super(cause, 'Archive compressée avec une méthode que Marginalia ne prend pas en charge.');
+    this.name = 'ZipUnsupportedError';
+  }
+}
+
 /** Erreur de la couche d'archive (taille, nombre d'entrées, archive endommagée), déjà en français. */
 export const isZipError = (e: unknown): boolean => e instanceof ZipTooBigError || e instanceof ZipTooManyEntriesError || e instanceof ZipDamagedError;
 
 /** Erreur à laisser telle quelle (taille, nombre d'entrées, déjà convertie) ; tout le reste devient ZipDamagedError. */
 const keepAsIs = (e: unknown) => isZipError(e) || isSizeError(e);
-const damaged = (e: unknown) => (keepAsIs(e) ? e : new ZipDamagedError(e));
+function damaged(e: unknown): unknown {
+  if (keepAsIs(e)) return e;
+  const msg = e instanceof Error ? e.message : String(e);
+  // Messages de JSZip (zipEntry.js) : bit « chiffré » posé, méthode de compression inconnue.
+  if (/^Encrypted zip are not supported/.test(msg)) return new ZipEncryptedError(e);
+  if (/^Corrupted zip : compression .* unknown/.test(msg)) return new ZipUnsupportedError(e);
+  return new ZipDamagedError(e);
+}
+
+/** Nature d'une erreur d'archive, pour un message précis à l'écran ; null si ce n'en est pas une. */
+export function zipErrorKind(e: unknown): 'entries' | 'size' | 'encrypted' | 'unsupported' | 'damaged' | null {
+  if (e instanceof ZipTooManyEntriesError) return 'entries';
+  if (isSizeError(e)) return 'size';
+  if (e instanceof ZipEncryptedError) return 'encrypted';
+  if (e instanceof ZipUnsupportedError) return 'unsupported';
+  if (e instanceof ZipDamagedError) return 'damaged';
+  return null;
+}
 
 // ── Nombre d'entrées, lu avant JSZip ──
-// Même lecture que JSZip (zipEntries.js) : dernière fin de répertoire central du fichier, ZIP64 au besoin,
-// données en tête éventuelles, puis entrées du répertoire central tant que leur signature est là. Le compte
-// annoncé ET les entrées réellement présentes sont bornés : un compte annoncé menteur ne contourne rien.
+// Lecture identique à celle de JSZip 3.10 (zipEntries.js), champ par champ : dernière fin de répertoire central
+// du fichier, ZIP64 au besoin, données en tête éventuelles, puis entrées du répertoire central tant que leur
+// signature est là. JSZip lit chaque entier avec DataReader.readInt : entier SIGNÉ de 32 bits, et un champ de
+// 8 octets (ZIP64) réduit à ses 4 octets de poids faible ; on fait de même (sinon un décalage de 2^32 + X
+// passait ici pour « hors du fichier » alors que JSZip lit ses entrées en X). Le compte annoncé ET les entrées
+// réellement présentes sont bornés : un compte annoncé menteur ne contourne rien.
 const SIG_EOCD = 0x06054b50;
 const SIG_Z64_LOC = 0x07064b50;
 const SIG_Z64_EOCD = 0x06064b50;
@@ -95,40 +134,57 @@ function lastSig(d: Uint8Array, sig: number): number {
 
 /**
  * Refuse (ZipTooManyEntriesError) une archive de plus de MAX_ZIP_ENTRIES entrées, annoncées ou présentes.
- * Une structure que cette lecture ne comprend pas est laissée à JSZip (qui la refusera, ou non, comme avant).
+ * Refuse aussi (ZipDamagedError) ce que JSZip refuserait de toute façon mais que cette lecture ne pourrait
+ * pas compter avec certitude : entrées annoncées sans aucune entrée à l'emplacement calculé, enregistrement
+ * ZIP64 à données « extensibles » (JSZip boucle dessus jusqu'à l'erreur, ou indéfiniment). Une structure que
+ * JSZip rejette lui-même (fin de données, disques multiples…) lui est laissée : même refus qu'avant.
  */
 export function checkZipEntryCount(d: Uint8Array, max = MAX_ZIP_ENTRIES): void {
   const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
-  const u16 = (p: number) => (p >= 0 && p + 2 <= d.length ? v.getUint16(p, true) : -1);
-  const u32 = (p: number) => (p >= 0 && p + 4 <= d.length ? v.getUint32(p, true) : -1);
-  const u64 = (p: number) => (p >= 0 && p + 8 <= d.length ? v.getUint32(p, true) + v.getUint32(p + 4, true) * 2 ** 32 : -1);
+  const has = (p: number, n: number) => p >= 0 && p + n <= d.length;
+  const u16 = (p: number) => v.getUint16(p, true);
+  const sig = (p: number) => (has(p, 4) ? v.getUint32(p, true) : -1);
+  /** DataReader.readInt(4) ou readInt(8) de JSZip : 4 octets de poids faible, signés. */
+  const int = (p: number) => v.getInt32(p, true);
   const eocd = lastSig(d, SIG_EOCD);
-  if (eocd < 0) return;
+  if (eocd < 0 || !has(eocd, 22) || !has(eocd + 22, u16(eocd + 20))) return; // JSZip : fin de données
   let records = u16(eocd + 10);
-  let cdSize = u32(eocd + 12);
-  let cdOffset = u32(eocd + 16);
-  if (records < 0 || cdSize < 0 || cdOffset < 0) return;
+  let cdSize = int(eocd + 12);
+  let cdOffset = int(eocd + 16);
   let expectedEnd = 0;
-  if (u16(eocd + 4) === 0xffff || u16(eocd + 6) === 0xffff || u16(eocd + 8) === 0xffff || records === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+  if (u16(eocd + 4) === 0xffff || u16(eocd + 6) === 0xffff || u16(eocd + 8) === 0xffff || records === 0xffff || cdSize === -1 || cdOffset === -1) {
     const loc = lastSig(d, SIG_Z64_LOC);
-    if (loc < 0) return;
-    let z = u64(loc + 8);
-    if (u32(z) !== SIG_Z64_EOCD) z = lastSig(d, SIG_Z64_EOCD);
-    if (z < 0 || u32(z) !== SIG_Z64_EOCD) return;
-    records = u64(z + 32);
-    cdSize = u64(z + 40);
-    cdOffset = u64(z + 48);
-    expectedEnd = 20 + 12 + u64(z + 4);
+    if (loc < 0 || !has(loc, 20) || int(loc + 16) > 1) return; // JSZip : localisateur absent, tronqué, ou plusieurs disques
+    let z = int(loc + 8);
+    if (z < 0 || !has(z, 4)) return; // JSZip : fin de données
+    if (sig(z) !== SIG_Z64_EOCD) z = lastSig(d, SIG_Z64_EOCD);
+    if (z < 0 || !has(z, 56)) return;
+    const z64Size = int(z + 4);
+    // JSZip lit les données « extensibles » dans une boucle dont l'indice n'avance jamais : elle ne sort que
+    // sur une erreur, ou jamais (longueur négative qui ramène en arrière). Aucune archive n'y survit.
+    if (z64Size - 44 > 0) throw new ZipDamagedError();
+    records = int(z + 32);
+    cdSize = int(z + 40);
+    cdOffset = int(z + 48);
+    expectedEnd = 20 + 12 + z64Size;
   }
-  if (records > max) throw new ZipTooManyEntriesError();
+  if (records > max) throw new ZipTooManyEntriesError(true);
   expectedEnd += cdOffset + cdSize;
-  const zero = eocd > expectedEnd && u32(eocd) !== SIG_CENTRAL ? eocd - expectedEnd : 0;
-  let p = cdOffset + zero;
+  const extra = eocd - expectedEnd;
+  if (extra < 0) return; // JSZip : « missing bytes »
+  // Données en tête : JSZip décale le « zéro » de sa lecture (et le décalage reste signé : négatif = refus).
+  const p0 = cdOffset + extra;
+  if (cdOffset < 0 || p0 > d.length) return; // JSZip : fin de données
+  let p = p0;
   let n = 0;
-  while (p + 46 <= d.length && u32(p) === SIG_CENTRAL) {
+  while (sig(p) === SIG_CENTRAL) {
     if (++n > max) throw new ZipTooManyEntriesError();
+    if (!has(p, 46)) return;
     p += 46 + u16(p + 28) + u16(p + 30) + u16(p + 32);
   }
+  // Entrées annoncées, aucune trouvée là où JSZip les cherchera : JSZip le refuse aussi (« expected N records ») ;
+  // le refuser ici garantit que ce compte ne voit jamais moins d'entrées que JSZip n'en créera.
+  if (n === 0 && records !== 0) throw new ZipDamagedError();
 }
 
 // ── CRC-32 (tables « slicing-by-8 » : ~1 Go/s, trois fois la version octet par octet) ──
@@ -161,9 +217,9 @@ type Worker = { on(evt: string, fn: (arg: { data?: unknown }) => void): Worker }
 type CompressedProto = { getContentWorker(this: CompressedProto): Worker; crc32?: number; __mgCrc?: boolean; __mgCrcPatched?: boolean };
 
 /**
- * Vérifie la somme de contrôle de chaque entrée lue d'une archive reçue (pas des écrits de l'utilisateur,
- * voir loadOwnZip). L'option checkCRC32 de JSZip n'est PAS utilisée : elle décompresse toute l'archive au
- * chargement, hors des plafonds ci-dessous (une bombe serait déployée en entier).
+ * Vérifie la somme de contrôle de chaque entrée lue d'une archive chargée par loadStrictZip. L'option checkCRC32
+ * de JSZip n'est PAS utilisée : elle décompresse toute l'archive au chargement, hors des plafonds ci-dessous
+ * (une bombe serait déployée en entier).
  */
 function patchCrc(proto: CompressedProto): void {
   if (proto.__mgCrcPatched || typeof proto.getContentWorker !== 'function') return;
@@ -229,11 +285,6 @@ function tagLoadedEntries(): void {
         for (const f of files) {
           if (f.dir) continue;
           (f as unknown as ZipObjectProto).__mgBudget = budget;
-          const c = (f as unknown as { _data?: CompressedProto })._data;
-          if (c && typeof c.getContentWorker === 'function') {
-            c.__mgCrc = true;
-            patchCrc(Object.getPrototypeOf(c) as CompressedProto);
-          }
         }
         return zip;
       },
@@ -242,6 +293,25 @@ function tagLoadedEntries(): void {
       },
     );
   };
+}
+
+/**
+ * Charge une archive que Marginalia a produite et reçoit d'un pair (paquet de partage .marginalia, paquet de
+ * collaboration) : en plus des plafonds, la somme de contrôle CRC-32 de chaque entrée est vérifiée à sa
+ * lecture (ZipCrcError). Pas pour un EPUB / DOCX / ODT importé, ni pour un écrit de la bibliothèque : une somme
+ * fausse n'y empêche pas l'ouverture (comme dans JSZip par défaut), seules la décompression et la taille comptent.
+ */
+export async function loadStrictZip(data: Parameters<typeof JSZip.loadAsync>[0]): Promise<JSZip> {
+  const zip = await JSZip.loadAsync(data);
+  for (const f of Object.values(zip.files)) {
+    if (f.dir) continue;
+    const c = (f as unknown as { _data?: CompressedProto })._data;
+    if (c && typeof c.getContentWorker === 'function') {
+      c.__mgCrc = true;
+      patchCrc(Object.getPrototypeOf(c) as CompressedProto);
+    }
+  }
+  return zip;
 }
 
 /**
@@ -255,9 +325,6 @@ export async function loadOwnZip(data: Parameters<typeof JSZip.loadAsync>[0]): P
   for (const f of Object.values(zip.files)) {
     if (f.dir) continue;
     (f as unknown as ZipObjectProto).__mgOwn = true;
-    // Écrit de l'utilisateur : pas de contrôle CRC (un écrit déjà enregistré tel quel doit rester lisible).
-    const c = (f as unknown as { _data?: CompressedProto })._data;
-    if (c) c.__mgCrc = false;
   }
   return zip;
 }

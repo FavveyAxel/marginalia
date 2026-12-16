@@ -20,7 +20,7 @@
 // les notes privées des écrits (retirées du .docx comme à tout export).
 import { cleanChapters } from '../video/video';
 import JSZip from 'jszip';
-import { ZipTooBigError } from '../../lib/zipLimits';
+import { loadStrictZip, ZipDamagedError, ZipTooBigError, ZipTooManyEntriesError } from '../../lib/zipLimits';
 import { jsonDepthOk } from '../../lib/safeJson';
 import { host } from '../../lib/platform';
 import { spaceKeptIds, useStore, type State } from '../../lib/store';
@@ -959,9 +959,12 @@ async function openPackage(bytes: Uint8Array | ArrayBuffer, keepFiles: boolean):
     // Pas de checkCRC32 : JSZip décompresse alors TOUTES les entrées au chargement, avant la moindre vérification
     // de taille (et hors de la limite de zipLimits) : une bombe de quelques Ko y passait des secondes. Chaque
     // entrée est de toute façon relue plus bas sous plafond, et son empreinte SHA-256 est comparée à celle du manifeste.
-    zip = await JSZip.loadAsync(bytes);
-  } catch {
-    // Pas une archive, ou archive tronquée / altérée (somme de contrôle fausse).
+    // loadStrictZip : paquet produit par Marginalia, somme de contrôle CRC-32 de chaque entrée vérifiée à sa lecture.
+    zip = await loadStrictZip(bytes);
+  } catch (e) {
+    // Plus de MAX_ENTRIES entrées (annoncées ou présentes), refusé avant que JSZip ne les crée : même message qu'avant.
+    if (e instanceof ZipTooManyEntriesError) throw ERR.tooBig();
+    // Pas une archive, ou archive tronquée / altérée.
     const head = bytes instanceof Uint8Array ? bytes.subarray(0, 2) : new Uint8Array(bytes, 0, Math.min(2, bytes.byteLength));
     throw head[0] === 0x50 && head[1] === 0x4b ? ERR.damaged() : ERR.notShare();
   }
@@ -989,7 +992,8 @@ async function openPackage(bytes: Uint8Array | ArrayBuffer, keepFiles: boolean):
     if (!jsonDepthOk(text)) throw new Error('invalid');
     raw = JSON.parse(text);
   } catch (e) {
-    throw /crc|corrupt|invalid/i.test(String(e)) ? ERR.damaged() : ERR.notShare();
+    if (e instanceof ZipTooBigError) throw ERR.tooBig();
+    throw e instanceof ZipDamagedError || /crc|corrupt|invalid/i.test(String(e)) ? ERR.damaged() : ERR.notShare();
   }
   if (!isObj(raw) || raw.format !== SHARE_FORMAT || !isNum(raw.v)) throw ERR.notShare();
   if (raw.v > SHARE_VERSION) throw ERR.version();

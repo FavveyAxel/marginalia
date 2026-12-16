@@ -102,6 +102,13 @@ await withApp(5431, async (page, errors) => {
   const wb = await wakes(5000);
   check(wb <= 3, 'fenêtre sans focus : plus d’animation (un coup d’œil toutes les 2 s au plus)', wb);
   check((await frame()) === fb0, 'fenêtre sans focus : pose figée');
+  // Réduite puis restaurée sans prendre le focus : le coup d'œil reprend.
+  await setHidden(true);
+  await sleep(500);
+  await setHidden(false);
+  await sleep(300);
+  const wh = await wakes(6000);
+  check(wh >= 2 && wh <= 5, 'caché puis visible, toujours sans focus : le coup d’œil reprend', wh);
   await layoutCases('sans focus');
   await setBlur(false);
   await sleep(1000);

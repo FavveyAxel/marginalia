@@ -1029,7 +1029,7 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
         grace();
         last = performance.now();
         frame(last);
-      }
+      } else if (!document.hidden) peekLater(); // visible mais sans focus : on reprend le coup d'œil
     };
     const INPUTS = ['pointermove', 'pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
     for (const ev of INPUTS) window.addEventListener(ev, onInput, { capture: true, passive: true });

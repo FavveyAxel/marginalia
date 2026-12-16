@@ -354,8 +354,8 @@ try {
 
   // ── Zoom : ajuster à la largeur ──
   const fit1 = await page.evaluate(() => ({ z: window.__ed.engine().zoom(), w: document.querySelector('.superdoc-page').getBoundingClientRect().width, avail: document.querySelector('.ed-scroll').clientWidth, label: document.querySelector('.ed-tb-zoom .ed-tb-menu-text')?.textContent }));
-  check('ajuster à la largeur : bornes 75–200 %', fit1.z >= 75 && fit1.z <= 200, JSON.stringify(fit1));
-  check('ajuster à la largeur : la page tient dans la largeur disponible', (fit1.z === 60 || fit1.w <= fit1.avail) && (fit1.z === 60 || fit1.z === 200 || fit1.w >= fit1.avail - 80), JSON.stringify(fit1));
+  check('ajuster à la largeur : bornes 70–200 % (plancher FIT_MIN)', fit1.z >= 70 && fit1.z <= 200, JSON.stringify(fit1));
+  check('ajuster à la largeur : la page tient dans la largeur disponible', (fit1.z === 70 || fit1.w <= fit1.avail) && (fit1.z === 70 || fit1.z === 200 || fit1.w >= fit1.avail - 80), JSON.stringify(fit1));
   await page.setViewportSize({ width: 1900, height: 1000 });
   await page.waitForTimeout(900);
   const fit2 = await page.evaluate(() => ({ z: window.__ed.engine().zoom(), w: document.querySelector('.superdoc-page').getBoundingClientRect().width, avail: document.querySelector('.ed-scroll').clientWidth, label: document.querySelector('.ed-tb-zoom .ed-tb-menu-text')?.textContent }));

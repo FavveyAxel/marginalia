@@ -773,7 +773,7 @@
 .ed-root.ed-outline-fold .ed-outline {
   display: none;
 }
-/* Plan replié en « Ajuster à la largeur » : la page n'est jamais agrandie au-delà de 100 % tant que le plan
+/* Plan replié en « Ajuster à la largeur » : la page n'est jamais agrandie au-delà de 75 % tant que le plan
    est replié, pour que le zoom ne baisse pas quand la fenêtre s'élargit et que le plan revient. */
 .ed-root.ed-fit-capped .ed-engine {
   max-width: var(--ed-fit-cap);

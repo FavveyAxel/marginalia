@@ -96,7 +96,9 @@ function editorBack(): { route: Route; label: string } {
 
 /** Largeur du plan, marges de l'ajustement à la largeur (view.ts), zoom visé tant que le plan tient. */
 const OUTLINE_W = 212;
-const FOLD_ZOOM = 100;
+const FOLD_ZOOM = 75;
+/** Le plan reste tant que la page y tient à ce zoom au moins (72 : à 1440 px la page tient à 73,5 %, comme en 3.63). */
+const FOLD_SHOW = 72;
 const EXTRACTS_KEY = 'marginalia.ed.extractsOpen';
 const REVEAL_KEY = 'marginalia.ed.markReveal';
 const readPref = (k: string, d: boolean) => {
@@ -1132,9 +1134,9 @@ function Editor({ draft }: { draft: Draft }) {
     const e = engineRef.current;
     if (e) setFmt(e.state());
   }, []);
-  // Repli automatique du plan : il ne reste que si la page tient avec lui au zoom visé (100 % en « Ajuster à la
-  // largeur », le zoom choisi sinon). Avec le plan replié, l'ajustement est plafonné à ce même zoom : le zoom
-  // automatique ne baisse jamais quand la fenêtre s'élargit (le plan revient au moment où la page y est déjà à 100 %).
+  // Repli automatique du plan : il reste affiché tant que la page tient ENTIÈRE avec lui au zoom visé (72 % en
+  // « Ajuster à la largeur », le zoom choisi sinon). Sinon il se replie, et l'ajustement est plafonné à 75 % : quand
+  // le plan revient, le zoom ne baisse que de 3 points au plus (75 → 72 à 75). Hystérésis de 8 px : le plan ne rouvre qu'avec un peu de marge (pas de va-et-vient en redimensionnant).
   const [foldState, setFoldState] = useState<{ fold: boolean; cap: number }>({ fold: false, cap: 0 });
   useEffect(() => {
     const root = rootRef.current;
@@ -1149,14 +1151,21 @@ function Editor({ draft }: { draft: Draft }) {
       const base = w && z ? w / (z / 100) : 794;
       const cm = root.classList.contains('ed-cm-on') ? comments.colW + 36 : 0;
       const noOutline = center.clientWidth + (shown ? OUTLINE_W : 0) - cm - FIT_PAD;
-      const target = base * ((zoomFit ? FOLD_ZOOM : z) / 100);
-      const next = { fold: noOutline - OUTLINE_W < target, cap: Math.round(base * (FOLD_ZOOM / 100) + FIT_PAD) };
-      setFoldState((c) => (c.fold === next.fold && Math.abs(c.cap - next.cap) < 2 ? c : next));
+      const target = base * ((zoomFit ? FOLD_SHOW : z) / 100);
+      setFoldState((c) => {
+        const fold = noOutline - OUTLINE_W < target + (c.fold ? 8 : 0);
+        const cap = Math.round(base * (FOLD_ZOOM / 100) + FIT_PAD);
+        return c.fold === fold && Math.abs(c.cap - cap) < 2 ? c : { fold, cap };
+      });
     };
     run();
-    const ro = new ResizeObserver(run);
+    // Une mesure par image au plus : pendant le glissement du bord de la fenêtre, pas de mise en page forcée à chaque pixel.
+    let raf = 0;
+    const ro = new ResizeObserver(() => {
+      if (!raf) raf = requestAnimationFrame(() => { raf = 0; run(); });
+    });
     ro.observe(center);
-    return () => ro.disconnect();
+    return () => { ro.disconnect(); if (raf) cancelAnimationFrame(raf); };
   }, [phase, zoomFit, zoom, extractsOpen, comments.colW, comments.columnOn]);
 
   const painter = useFormatPainter({ engineRef, hostRef, enabled: editable, busy: layoutBusy, notify: notesNotify, refresh: refreshFmt });

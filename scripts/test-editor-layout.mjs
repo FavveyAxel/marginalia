@@ -63,7 +63,7 @@ await withApp(5455, async (page, errors) => {
   }
 
   // ── Zoom automatique : tailles × dispositions ──
-  const SIZES = [[1000, 700], [1280, 720], [1366, 768], [1536, 864], [1920, 1080]];
+  const SIZES = [[1000, 700], [1280, 720], [1366, 768], [1440, 900], [1536, 864], [1920, 1080]];
   const FLOOR = 70;
   const cell = async () => {
     await page.evaluate(() => { document.querySelector('.ed-scroll').scrollLeft = 0; });
@@ -77,7 +77,11 @@ await withApp(5455, async (page, errors) => {
       let n, glyph = null;
       while ((n = w.nextNode())) if (n.data.trim().length > 20) { const r = document.createRange(); r.setStart(n, 0); r.setEnd(n, 1); glyph = r.getBoundingClientRect(); break; }
       const z = window.__ed.engine().zoom();
-      return { zoom: z, left: Math.round(pr.left - er.left), outline: !!ol && getComputedStyle(ol).display !== 'none', glyph: Math.round(16 * z) / 100, lineH: glyph ? Math.round(glyph.height * 10) / 10 : 0, hs: sc.scrollWidth - sc.clientWidth, bubble: (() => { const b = document.querySelector('.cm-bubble'); const sd = document.querySelector('.ed-side'); if (!b) return null; const r = b.getBoundingClientRect(); return { over: Math.round(r.right - Math.min(er.right, sd ? sd.getBoundingClientRect().left : 1e9)), left: Math.round(r.left - er.left) }; })() };
+      const root = document.querySelector('.ed-root');
+      const cmW = root.classList.contains('ed-cm-on') ? parseFloat(getComputedStyle(root).getPropertyValue('--cm-col')) + 36 : 0;
+      const shown = !!ol && getComputedStyle(ol).display !== 'none';
+      const fitsWith = Math.round(((document.querySelector('.ed-center').clientWidth + (shown ? 212 : 0) - 212 - cmW - 40) / (pr.width / (z / 100))) * 100);
+      return { fitsWith, zoom: z, left: Math.round(pr.left - er.left), outline: !!ol && getComputedStyle(ol).display !== 'none', glyph: Math.round(16 * z) / 100, lineH: glyph ? Math.round(glyph.height * 10) / 10 : 0, hs: sc.scrollWidth - sc.clientWidth, bubble: (() => { const b = document.querySelector('.cm-bubble'); const sd = document.querySelector('.ed-side'); if (!b) return null; const r = b.getBoundingClientRect(); return { over: Math.round(r.right - Math.min(er.right, sd ? sd.getBoundingClientRect().left : 1e9)), left: Math.round(r.left - er.left) }; })() };
     });
     // Au défilement maximal, la colonne de commentaires doit être entièrement dans la zone, à côté du panneau.
     await page.evaluate(() => { const sc = document.querySelector('.ed-scroll'); sc.scrollLeft = sc.scrollWidth; });
@@ -130,11 +134,13 @@ await withApp(5455, async (page, errors) => {
   for (const [cfg, rows] of Object.entries(table)) console.log(`  ${cfg.padEnd(24)} ${rows.map((r) => `${r.w}: ${r.zoom}% ${r.glyph}px ${r.outline ? 'plan' : '----'}`).join(' | ')}`);
   for (const [cfg, rows] of Object.entries(table)) {
     ok(rows.every((r) => r.left >= -1), `${cfg} : page jamais coupée à gauche`, rows.map((r) => r.left).join(','));
-    ok(rows.every((r, i) => i === 0 || r.zoom >= rows[i - 1].zoom - 1), `${cfg} : zoom automatique monotone avec la largeur`, rows.map((r) => r.zoom).join(' → '));
+    ok(rows.every((r, i) => i === 0 || r.zoom >= rows[i - 1].zoom - 3), `${cfg} : zoom automatique ne baisse jamais de plus de 3 points quand la fenêtre s’élargit`, rows.map((r) => r.zoom).join(' → '));
     ok(rows.every((r) => r.zoom >= FLOOR - 1), `${cfg} : texte lisible (zoom ≥ ${FLOOR} %, ≥ ${(16 * FLOOR) / 100} px)`, rows.map((r) => `${r.zoom}%/${r.glyph}px`).join(' '));
-    ok(rows.every((r) => r.zoom >= 75 - 1 || !r.outline), `${cfg} : sous 75 %, le plan est déjà replié`, rows.map((r) => `${r.zoom}${r.outline ? '+plan' : ''}`).join(' '));
+    ok(rows.every((r) => r.zoom >= 72 - 1 || !r.outline), `${cfg} : sous 72 %, le plan est déjà replié`, rows.map((r) => `${r.zoom}${r.outline ? '+plan' : ''}`).join(' '));
   }
+  for (const [cfg, rows] of Object.entries(table)) ok(rows.every((r) => (r.fitsWith >= 72 + 3 ? r.outline : r.fitsWith < 72 - 1 ? !r.outline : true)), `${cfg} : le plan reste affiché dès que la page tient entière avec lui à 72 % au moins (3.63 : 73 % à 1440 px), replié sinon`, rows.map((r) => `${r.w}: ${r.fitsWith}% ${r.outline ? 'plan' : 'replié'}`).join(' | '));
   for (const cfg of ['commentaires', 'commentaires + panneau']) ok(table[cfg].every((r) => r.bubbleMax && r.bubbleMax.over <= 1 && r.bubbleMax.left >= -1), `${cfg} : la bulle de commentaire est entièrement visible, à côté du panneau latéral (défilement à droite)`, JSON.stringify(table[cfg].map((r) => r.bubbleMax)));
+  ok(table['défaut'].find((r) => r.w === 1440).outline && table['panneau fermé'].every((r) => r.w < 1280 || r.outline), 'le plan est affiché à 1440 px par défaut (comme en 3.63) et dès 1280 px panneau fermé');
   ok(['défaut', 'panneau fermé', 'commentaires'].every((c) => table[c].every((r) => r.w < 1280 || r.zoom >= 75 - 1)), 'défaut, panneau fermé, commentaires seuls : ≥ 75 % dès 1280 px');
   ok([...table['défaut'].filter((r) => r.w >= 1280), ...table['panneau fermé']].every((r) => r.hs <= 1), 'aucun défilement horizontal inutile quand la page tient', JSON.stringify([...table['défaut'].map((r) => r.hs), ...table['panneau fermé'].map((r) => r.hs)]));
   // Sélection : contraste avec la page, clair puis sombre.

@@ -104,6 +104,41 @@ try {
   await type('Il est 12:30');
   check('heure 12:30 non touchée', (await lastPara()) === 'Il est 12:30', vis(await lastPara()));
 
+  // Caractère tapé dans un nouveau « run » (début de paragraphe, gras / italique qui vient de changer) :
+  // la correction remplace ce caractère au lieu de s'ajouter à côté.
+  await newPara();
+  await type('"Bonjour"', 40);
+  check('guillemets en début de paragraphe', (await lastPara()) === '«\u00a0Bonjour\u00a0»', vis(await lastPara()));
+  await newPara();
+  await type("'a", 40);
+  check('apostrophe en début de paragraphe', (await lastPara()) === '’a', vis(await lastPara()));
+  await newPara();
+  await type('dit ', 40);
+  await page.keyboard.press('Control+b');
+  await type('"fort', 40);
+  await page.keyboard.press('Control+b');
+  check('guillemet ouvrant juste après ⌘B', (await lastPara()) === 'dit «\u00a0fort', vis(await lastPara()));
+  await newPara();
+  await page.keyboard.press('Control+b');
+  await type('Vraiment', 40);
+  await page.keyboard.press('Control+b');
+  await type('?', 40);
+  check('« ? » juste après la fin du gras', (await lastPara()) === 'Vraiment\u202f?', vis(await lastPara()));
+  await newPara();
+  await type('"', 40);
+  await page.keyboard.press('Control+i');
+  await type('mot', 40);
+  await page.keyboard.press('Control+i');
+  await type('"', 40);
+  check('guillemet fermant juste après un mot en italique', (await lastPara()) === '«\u00a0mot\u00a0»', vis(await lastPara()));
+  await newPara();
+  await type('"Bonjour "', 40);
+  check('guillemet tapé après une espace, « ouvert : il le ferme', (await lastPara()) === '«\u00a0Bonjour\u00a0»', vis(await lastPara()));
+  await newPara();
+  await type('"', 40);
+  await page.keyboard.press('Control+z');
+  check('Cmd+Z après « en début de paragraphe : le guillemet tapé reste', (await lastPara()) === '"', vis(await lastPara()));
+
   // Annulation : ⌘Z juste après une correction n'annule que la correction
   await newPara();
   await type('Fin...');

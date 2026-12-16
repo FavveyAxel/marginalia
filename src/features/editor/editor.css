@@ -773,6 +773,58 @@
 .ed-root.ed-outline-fold .ed-outline {
   display: none;
 }
+/* Languette du plan replié (même langage que les boutons de panneau : icône seule, fond de panneau, relief léger)
+   et plan rouvert à la main : SUPERPOSÉ à la page, sans la pousser ni changer le zoom. */
+.ed-outline-tab {
+  position: absolute;
+  z-index: 9;
+  top: 10px;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--bg-panel);
+  color: var(--ink-2);
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.ed-outline-tab:hover,
+.ed-outline-tab.open {
+  background: var(--bg-active);
+  color: var(--ink);
+}
+.ed-outline-tab:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.ed-root.ed-outline-fold.ed-outline-pop .ed-body > .ed-outline {
+  display: block;
+  position: absolute;
+  z-index: 8;
+  top: 0;
+  bottom: 12px;
+  left: 0;
+  padding-top: 44px;
+  border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-md);
+  animation: fade-in var(--dur) var(--ease-out);
+}
+.ed-root.ed-outline-pop .ed-outline-tab {
+  left: 178px;
+  background: transparent;
+  box-shadow: none;
+}
+.ed-focus .ed-outline-tab {
+  display: none;
+}
+
 /* Plan replié en « Ajuster à la largeur » : la page n'est jamais agrandie au-delà de 75 % tant que le plan
    est replié, pour que le zoom ne baisse pas quand la fenêtre s'élargit et que le plan revient. */
 .ed-root.ed-fit-capped .ed-engine {

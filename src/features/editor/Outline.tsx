@@ -163,7 +163,7 @@ export function Outline({
   };
 
   return (
-    <nav className="ed-outline" aria-label="Plan de l’écrit">
+    <nav className="ed-outline" id="ed-outline-nav" aria-label="Plan de l’écrit">
       <div className="ed-outline-title">Plan</div>
       {items.length === 0 ? (
         <p className="ed-outline-empty">Les titres de votre écrit apparaîtront ici.</p>

@@ -1,6 +1,6 @@
 // Éditeur pleine page d'un écrit (route { name: 'write', draftId }).
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
-import { AlertTriangle, ChevronLeft, ChevronDown, Download, FileDown, FileText, PanelRight, Printer, SearchCheck, Smartphone } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronDown, Download, FileDown, FileText, PanelLeft, PanelRight, Printer, SearchCheck, Smartphone } from 'lucide-react';
 import { SendToPhone } from './SendToPhone';
 import { registerFlusher, useStore } from '../../lib/store';
 import { host, type ExportFormat } from '../../lib/platform';
@@ -1144,7 +1144,9 @@ function Editor({ draft }: { draft: Draft }) {
     if (!root || !center || phase !== 'ready' || typeof ResizeObserver === 'undefined') return;
     const run = () => {
       const outline = root.querySelector('.ed-outline');
-      const shown = !!outline && getComputedStyle(outline).display !== 'none';
+      const cs = outline ? getComputedStyle(outline) : null;
+      // Superposé (ouvert à la main) : il ne prend pas de place, il ne compte pas.
+      const shown = !!cs && cs.display !== 'none' && cs.position !== 'absolute';
       const pg = root.querySelector('.superdoc-page');
       const z = engineRef.current?.zoom() || 100;
       const w = pg?.getBoundingClientRect().width;
@@ -1168,13 +1170,47 @@ function Editor({ draft }: { draft: Draft }) {
     return () => { ro.disconnect(); if (raf) cancelAnimationFrame(raf); };
   }, [phase, zoomFit, zoom, extractsOpen, comments.colW, comments.columnOn]);
 
+  // Plan replié automatiquement : une languette le rouvre EN SUPERPOSITION (il ne pousse pas la page, le zoom ne
+  // change pas). Il reste ouvert jusqu'à ce qu'on le ferme (languette, Échap, clic dans la page) : un clic sur un
+  // titre saute au titre, et on garde le plan sous la main (naviguer, déplacer des sections). Il se referme tout
+  // seul seulement quand la fenêtre s'élargit assez pour qu'il reprenne sa place.
+  const [outlinePop, setOutlinePop] = useState(false);
+  useEffect(() => {
+    if (!foldState.fold) setOutlinePop(false);
+  }, [foldState.fold]);
+  const popOpen = foldState.fold && outlinePop;
+  useEffect(() => {
+    if (!popOpen) return;
+    const root = rootRef.current;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const t = e.target as Element | null;
+      // Phase de capture : le moteur consomme Échap dans le texte. On ne répond que depuis le plan, la languette ou la page.
+      if (!t?.closest?.('.ed-outline, .ed-outline-tab, .ProseMirror')) return;
+      const inside = !!t.closest('.ed-outline');
+      setOutlinePop(false);
+      if (inside) (root?.querySelector('.ed-outline-tab') as HTMLElement | null)?.focus();
+    };
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Element | null;
+      if (t?.closest?.('.ed-outline, .ed-outline-tab')) return;
+      if (t?.closest?.('.ed-center')) setOutlinePop(false);
+    };
+    window.addEventListener('keydown', onKey, true);
+    document.addEventListener('pointerdown', onDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [popOpen]);
+
   const painter = useFormatPainter({ engineRef, hostRef, enabled: editable, busy: layoutBusy, notify: notesNotify, refresh: refreshFmt });
   useTextDrag({ engineRef, hostRef, enabled: editable && !layoutBusy, blockedRef: painter.activeRef, onDone: refreshFmt });
 
   return (
     <div
       ref={rootRef}
-      className={`ed-root ed-root-in ${focusMode ? 'ed-focus' : ''} ${chrome.hidden ? 'ed-chrome-off' : ''} ${dimOn ? 'ed-dim' : ''} ${focusPrefs.typewriter ? 'ed-typewriter' : ''} ${typewriterOn && focusPrefs.carriage ? 'ed-tw-carriage' : ''} ${showMarks ? 'ed-marks' : ''} ${extractsOpen ? 'ed-has-extracts' : ''} ${foldState.fold ? 'ed-outline-fold' : ''} ${foldState.fold && zoomFit ? 'ed-fit-capped' : ''} ${comments.columnOn ? 'ed-cm-on' : ''} ${comments.shown ? '' : 'ed-cm-hidden'} ${painter.mode ? 'ed-painting' : ''} ${liveReadOnly ? 'ed-live-readonly' : ''}`}
+      className={`ed-root ed-root-in ${focusMode ? 'ed-focus' : ''} ${chrome.hidden ? 'ed-chrome-off' : ''} ${dimOn ? 'ed-dim' : ''} ${focusPrefs.typewriter ? 'ed-typewriter' : ''} ${typewriterOn && focusPrefs.carriage ? 'ed-tw-carriage' : ''} ${showMarks ? 'ed-marks' : ''} ${extractsOpen ? 'ed-has-extracts' : ''} ${foldState.fold ? 'ed-outline-fold' : ''} ${popOpen ? 'ed-outline-pop' : ''} ${foldState.fold && zoomFit ? 'ed-fit-capped' : ''} ${comments.columnOn ? 'ed-cm-on' : ''} ${comments.shown ? '' : 'ed-cm-hidden'} ${painter.mode ? 'ed-painting' : ''} ${liveReadOnly ? 'ed-live-readonly' : ''}`}
       style={{ '--cm-col': `${comments.colW}px`, '--ed-fit-cap': `${foldState.cap}px` } as React.CSSProperties}
     >
       <header className="topbar ed-topbar">
@@ -1386,6 +1422,19 @@ function Editor({ draft }: { draft: Draft }) {
       </Popover>
 
       <div className="ed-body">
+        {foldState.fold && phase === 'ready' && (
+          <button
+            className={`ed-outline-tab ${popOpen ? 'open' : ''}`}
+            onClick={() => setOutlinePop((v) => !v)}
+            aria-expanded={popOpen}
+            aria-controls="ed-outline-nav"
+            aria-label={popOpen ? 'Masquer le plan' : 'Afficher le plan'}
+            title={popOpen ? 'Masquer le plan' : 'Afficher le plan (replié faute de place)'}
+            data-testid="ed-outline-tab"
+          >
+            <PanelLeft size={15} />
+          </button>
+        )}
         <Outline items={outline} marks={planLink.marks} caretActive={activeHeading} engine={() => engineRef.current} editable={editable && !layoutBusy} notify={notesNotify} refresh={refreshUi} />
         {phase === 'ready' && (
           <>

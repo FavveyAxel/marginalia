@@ -62,6 +62,86 @@ await withApp(5455, async (page, errors) => {
     ok(m.saveW >= 60 && m.saveRight <= m.vw, `${tag} : « Enregistrer » visible`, `${m.saveW} px`);
   }
 
+
+  // ── Plan replié : languette et plan rouvert en superposition ──
+  await page.evaluate(() => {
+    const n = (id, title, children = []) => ({ id, title, note: '', items: [], children });
+    window.__store.setState({ plans: [{ id: 'pl1', title: 'Le temps libre', sujet: 'Le temps libre', definitions: 'Temps libre : temps soustrait au travail.', problematique: 'Est-il une liberté ?', parts: [n('a', 'Le loisir conquis', [n('a1', 'La journée de huit heures'), n('a2', 'Le dimanche')]), n('b', 'Le loisir occupé', [n('b1', 'L’industrie du divertissement')])], conclusion: 'Il se conquiert deux fois.', draftId: null, createdAt: 1, updatedAt: 1 }] });
+    window.__store.getState().navigate({ name: 'plans', planId: 'pl1' });
+  });
+  await page.waitForSelector('[data-testid="plan-send"]');
+  await page.click('[data-testid="plan-send"]');
+  await page.waitForSelector('[data-testid="plan-open-draft"]');
+  await page.click('[data-testid="plan-open-draft"]');
+  await page.waitForFunction(() => window.__ed && window.__ed.engine() && document.querySelector('.ed-engine-in'), null, { timeout: 60000 });
+  await page.waitForFunction(() => window.__ed.engine().outline().length >= 7, null, { timeout: 15000 });
+  await page.evaluate(() => localStorage.removeItem('marginalia.ed.zoom'));
+  const ovState = () =>
+    page.evaluate(() => {
+      const pr = document.querySelector('.superdoc-page').getBoundingClientRect();
+      const ol = document.querySelector('.ed-outline');
+      const cs = ol && getComputedStyle(ol);
+      const tab = document.querySelector('.ed-outline-tab');
+      const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; };
+      return {
+        zoom: window.__ed.engine().zoom(), pl: Math.round(pr.left), pt: Math.round(pr.top),
+        tab: !!tab && !!tab.offsetParent, expanded: tab?.getAttribute('aria-expanded'), label: tab?.getAttribute('aria-label'),
+        shown: !!ol && cs.display !== 'none', overlay: !!ol && cs.position === 'absolute',
+        rows: [...document.querySelectorAll('.ed-ol-row')].filter(vis).length, st: [...document.querySelectorAll('.ed-ol-st')].filter(vis).length,
+        current: document.querySelector('.ed-outline-item[aria-current="location"]')?.textContent?.trim() ?? null,
+      };
+    });
+  const same = (a, b) => a.zoom === b.zoom && Math.abs(a.pl - b.pl) <= 1 && Math.abs(a.pt - b.pt) <= 1;
+  for (const [w, h] of [[1280, 720], [1366, 768]]) {
+    await page.setViewportSize({ width: w, height: h });
+    await page.waitForTimeout(1300);
+    const tag = `${w}×${h}`;
+    const a = await ovState();
+    ok(a.tab && a.expanded === 'false' && a.label === 'Afficher le plan' && !a.shown, `${tag} : plan replié, languette « Afficher le plan » visible (aria-expanded=false)`, JSON.stringify(a));
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(600);
+    const b = await ovState();
+    ok(b.shown && b.overlay && b.expanded === 'true' && b.rows >= 7 && b.st >= 7, `${tag} : ouvert, le plan est superposé avec ses lignes et ses statuts`, JSON.stringify({ rows: b.rows, st: b.st, overlay: b.overlay }));
+    ok(same(a, b), `${tag} : la page ne bouge pas et le zoom ne change pas à l’ouverture`, `${a.zoom}→${b.zoom} %, ${a.pl},${a.pt}→${b.pl},${b.pt}`);
+    const rowsTxt = await page.$$eval('.ed-outline-item', (els) => els.map((e) => e.textContent.trim()));
+    const target = rowsTxt[rowsTxt.length - 1];
+    await page.locator('.ed-outline-item', { hasText: target }).last().click();
+    await page.waitForTimeout(800);
+    const c = await ovState();
+    ok(c.current === target && c.shown && c.expanded === 'true', `${tag} : un clic sur un titre saute au titre, le plan reste ouvert`, `${c.current}`);
+    ok(same(a, { ...c, pt: a.pt }) , `${tag} : le saut ne change ni le zoom ni la position horizontale de la page`, `${c.zoom} %, ${c.pl}`);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(400);
+    const d = await ovState();
+    ok(!d.shown && d.expanded === 'false', `${tag} : Échap (depuis la page) referme le plan`);
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(300);
+    await page.locator('.ed-outline-item').first().focus();
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    ok(!(await ovState()).shown && (await page.evaluate(() => document.activeElement?.classList.contains('ed-outline-tab'))), `${tag} : Échap depuis le plan le referme et rend le focus à la languette`);
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(400);
+    await page.mouse.click(w / 2 + 40, h / 2);
+    await page.waitForTimeout(400);
+    ok(!(await ovState()).shown, `${tag} : un clic dans la page referme le plan`);
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(300);
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(300);
+    ok(!(await ovState()).shown, `${tag} : la languette referme le plan`);
+    // Choix manuel respecté pendant un redimensionnement qui laisse le plan replié.
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(300);
+    await page.setViewportSize({ width: w - 60, height: h });
+    await page.waitForTimeout(1200);
+    const e = await ovState();
+    ok(e.shown && e.overlay, `${tag} : rétrécir la fenêtre ne referme pas un plan ouvert à la main`);
+    await page.setViewportSize({ width: 1536, height: 864 });
+    await page.waitForTimeout(1300);
+    const f = await ovState();
+    ok(!f.tab && f.shown && !f.overlay && f.rows >= 7, `${tag} → 1536 : le plan reprend sa place, la languette disparaît`, JSON.stringify({ tab: f.tab, overlay: f.overlay }));
+  }
   // ── Zoom automatique : tailles × dispositions ──
   const SIZES = [[1000, 700], [1280, 720], [1366, 768], [1440, 900], [1536, 864], [1920, 1080]];
   const FLOOR = 70;
@@ -113,7 +193,7 @@ await withApp(5455, async (page, errors) => {
   await page.evaluate(() => {
     const ed = window.__ed.engine().debugEditor().editor;
     let r = null;
-    ed.state.doc.descendants((n, pos) => { if (r === null && n.isText && n.text.includes('Introduction')) r = pos; return r === null; });
+    ed.state.doc.descendants((n, pos) => { if (r === null && n.isText && n.text.length > 12) r = pos; return r === null; });
     ed.commands.setTextSelection({ from: r, to: r + 12 });
     ed.view.focus();
   });

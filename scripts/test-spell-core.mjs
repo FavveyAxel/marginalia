@@ -1,5 +1,5 @@
 // Tests unitaires du cœur du correcteur (node pur) : node scripts/test-spell-core.mjs
-// Avec le moteur WebAssembly (native/spell) : MARGINALIA_SPELL_ENGINE=wasm node scripts/test-spell-core.mjs
+// Moteur par défaut : WebAssembly (native/spell). Avec nspell : MARGINALIA_SPELL_ENGINE=nspell node scripts/test-spell-core.mjs
 import { build } from 'esbuild';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -15,7 +15,7 @@ const SPELL = path.join(ROOT, 'src/features/editor/spell');
 await build({ entryPoints: { core: path.join(SPELL, 'core.ts'), wasm: path.join(SPELL, 'wasmSpeller.ts') }, outdir: tmp, outExtension: { '.js': '.mjs' }, bundle: true, format: 'esm', platform: 'node', logLevel: 'error' });
 const C = await import(path.join(tmp, 'core.mjs'));
 const dir = path.join(ROOT, 'node_modules/dictionary-fr');
-const WASM = process.env.MARGINALIA_SPELL_ENGINE === 'wasm';
+const WASM = process.env.MARGINALIA_SPELL_ENGINE !== 'nspell';
 const sp = WASM
   ? await (await import(path.join(tmp, 'wasm.mjs'))).WasmSpeller.create(fs.readFileSync(path.join(SPELL, 'wasm/marginalia_spell.wasm')), fs.readFileSync(path.join(dir, 'index.aff')), fs.readFileSync(path.join(dir, 'index.dic')))
   : nspell({ aff: fs.readFileSync(path.join(dir, 'index.aff')), dic: fs.readFileSync(path.join(dir, 'index.dic')) });

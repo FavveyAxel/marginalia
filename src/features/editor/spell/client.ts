@@ -4,6 +4,7 @@
 // aucune requête réseau.
 import affAsset from '../../../../node_modules/dictionary-fr/index.aff?url';
 import dicAsset from '../../../../node_modules/dictionary-fr/index.dic?url';
+import wasmAsset from './wasm/marginalia_spell.wasm?url';
 import type { Miss } from './core';
 import type { SpellRequest, SpellResponse } from './protocol';
 import { addSpaceWord, openSpaceWords } from '../../../lib/store';
@@ -15,15 +16,17 @@ const PERSONAL_KEY = 'marginalia.ed.spell.personal';
 const ENGINE_KEY = 'marginalia.ed.spell.engine';
 
 /**
- * Moteur du correcteur : « nspell » (JavaScript, par défaut) ou « wasm » (spellbook compilé en
- * WebAssembly, native/spell). Prototype : lu au démarrage du worker, sans réglage dans l'interface.
+ * Moteur du correcteur : « wasm » (spellbook compilé en WebAssembly, native/spell ; par défaut) ou
+ * « nspell » (JavaScript ; ≈ 300 Mo de mémoire). « marginalia.ed.spell.engine » = « nspell » force
+ * nspell. Le moteur WebAssembly qui échoue est remplacé par nspell pour la session seulement (jamais
+ * enregistré : la version suivante réessaie).
  */
 export type SpellEngine = 'nspell' | 'wasm';
 export function readSpellEngine(): SpellEngine {
   try {
-    return localStorage.getItem(ENGINE_KEY) === 'wasm' ? 'wasm' : 'nspell';
+    return localStorage.getItem(ENGINE_KEY) === 'nspell' ? 'nspell' : 'wasm';
   } catch {
-    return 'nspell';
+    return 'wasm';
   }
 }
 
@@ -94,13 +97,17 @@ export interface SpellTimings {
   engine: SpellEngine;
 }
 
+/** Démarrage du moteur WebAssembly (≈ 0,2 s d'habitude) au-delà duquel on passe à nspell. */
+const WASM_INIT_TIMEOUT_MS = 10_000;
 /** Délai avant d'arrêter le worker une fois le dernier éditeur fermé. */
 const WORKER_IDLE_MS = 30_000;
 const WORKER_BUSY_RETRY_MS = 5_000;
 /** Report maximal de l'arrêt (démarrage ou requête sans réponse) avant arrêt forcé. */
 const WORKER_BUSY_CAP_MS = 60_000;
 
-type Pending = { resolve: (v: SpellResponse) => void; reject: (e: Error) => void };
+type Call = { type: 'check'; segments: { id: string; text: string }[]; ignoreProper: boolean } | { type: 'suggest'; word: string; max: number };
+/** Requête en attente ; `msg` est renvoyé au worker nspell si le moteur WebAssembly est abandonné entre-temps. */
+type Pending = { resolve: (v: SpellResponse) => void; reject: (e: Error) => void; msg: SpellRequest };
 
 class SpellClient {
   private worker: Worker | null = null;
@@ -109,7 +116,9 @@ class SpellClient {
   private readyP: Promise<void> | null = null;
   /** Le worker a fini d'analyser le dictionnaire (faux pendant le démarrage). */
   private workerReady = false;
-  readonly timings: SpellTimings = { fetchMs: 0, parseMs: 0, readyMs: 0, lastCheckMs: 0, lastCheckSegments: 0, lastSuggestMs: 0, engine: 'nspell' };
+  readonly timings: SpellTimings = { fetchMs: 0, parseMs: 0, readyMs: 0, lastCheckMs: 0, lastCheckSegments: 0, lastSuggestMs: 0, engine: 'wasm' };
+  /** Le moteur WebAssembly a échoué pendant cette session (raison) : les démarrages suivants vont à nspell. */
+  wasmFailed: string | null = null;
   /** Mots ignorés pour la session (« Ignorer »), toutes fenêtres d'édition confondues. */
   readonly ignored = new Set<string>();
   /** Résultats par texte de paragraphe (vidé quand le dictionnaire personnel change). */
@@ -128,31 +137,88 @@ class SpellClient {
   ready(): Promise<void> {
     if (this.readyP) return this.readyP;
     const t0 = performance.now();
-    this.readyP = new Promise<void>((resolve, reject) => {
+    const engine: SpellEngine = readSpellEngine() === 'wasm' && !this.wasmFailed ? 'wasm' : 'nspell';
+    const p = this.start(engine, t0, false).catch((e: unknown) => {
+      if (engine !== 'wasm') throw e;
+      // Démarrage du moteur WebAssembly en échec (fichier absent ou refusé, module invalide, worker
+      // illisible, dictionnaire refusé, délai dépassé) : nspell prend le relais, sans rien afficher.
+      this.noteWasmFailure(e instanceof Error ? e.message : String(e));
+      return this.start('nspell', t0, true);
+    });
+    this.track(p);
+    // Appel tardif sans éditeur ouvert : le worker doit quand même finir par s'arrêter.
+    if (this.users === 0) this.armIdleStop(this.idleMs);
+    return p;
+  }
+
+  private track(p: Promise<void>): void {
+    this.readyP = p;
+    p.catch(() => {
+      if (this.readyP !== p) return;
+      // nouvel essai possible plus tard
+      this.worker?.terminate();
+      this.worker = null;
+      this.workerReady = false;
+      this.readyP = null;
+    });
+  }
+
+  /** Un seul diagnostic en console par échec ; rien n'est enregistré (nouvel essai au prochain lancement). */
+  private noteWasmFailure(reason: string): void {
+    this.wasmFailed = reason;
+    console.warn('[correcteur] moteur WebAssembly indisponible, repli sur nspell :', reason);
+  }
+
+  /** Délai de démarrage du moteur WebAssembly (modifiable par les tests). */
+  initTimeoutMs = WASM_INIT_TIMEOUT_MS;
+
+  /**
+   * Lance le worker du moteur `engine`. `carry` : reprise après abandon du moteur WebAssembly, les mots
+   * déjà confiés (dont ceux des espaces fermés entre-temps, ajoutés pour la session) suivent.
+   */
+  private start(engine: SpellEngine, t0: number, carry: boolean): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
       let w: Worker;
       try {
         // deux appels littéraux : Vite ne regroupe un worker que si son URL est écrite telle quelle
-        this.timings.engine = readSpellEngine();
         w =
-          this.timings.engine === 'wasm'
+          engine === 'wasm'
             ? new Worker(new URL('./spell-wasm.worker.ts', import.meta.url), { type: 'module', name: 'correcteur' })
             : new Worker(new URL('./spell.worker.ts', import.meta.url), { type: 'module', name: 'correcteur' });
       } catch (e) {
         reject(e instanceof Error ? e : new Error(String(e)));
         return;
       }
+      this.timings.engine = engine;
       this.worker = w;
       this.workerReady = false;
+      let settled = false;
+      const timer = engine === 'wasm' ? setTimeout(() => fail(new Error(`démarrage au-delà de ${this.initTimeoutMs} ms`)), this.initTimeoutMs) : null;
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        w.terminate();
+        if (this.worker === w) {
+          this.worker = null;
+          this.workerReady = false;
+        }
+        reject(err);
+      };
       w.onmessage = (ev: MessageEvent<SpellResponse>) => {
+        if (this.worker !== w) return; // worker remplacé : réponses tardives ignorées
         const m = ev.data;
         if (m.type === 'ready') {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
           this.workerReady = true;
           Object.assign(this.timings, { fetchMs: m.fetchMs, parseMs: m.parseMs, readyMs: Math.round(performance.now() - t0) });
           resolve();
-        } else if (m.type === 'failed') reject(new Error(m.error));
+        } else if (m.type === 'failed') fail(new Error(m.error));
+        else if (m.type === 'fallback') this.switchToNspell(m.reason);
         else if (m.type === 'reset') {
-          // le worker a recréé son moteur (ou est passé à nspell) : noms propres appris et cache repartent de zéro
-          this.timings.engine = m.engine;
+          // le worker a recréé son moteur : noms propres appris et cache repartent de zéro
           this.epoch = 0;
           this.cache.clear();
           console.warn('[correcteur]', m.reason);
@@ -165,25 +231,34 @@ class SpellClient {
         }
       };
       w.onerror = (e) => {
-        const err = new Error(e.message || 'Correcteur indisponible');
-        reject(err); // sans effet si le worker était déjà prêt
+        e.preventDefault?.();
+        const err = new Error(e.message || 'Correcteur indisponible (worker illisible)');
+        if (!settled) return fail(err);
         if (this.worker === w && this.workerReady) this.stopWorker(err.message); // plantage après démarrage
       };
       const abs = (u: string) => new URL(u, document.baseURI).href;
-      const personal = [...new Set([...personalWords(), ...openSpaceWords()])];
+      const fresh = [...personalWords(), ...openSpaceWords()];
+      const personal = [...new Set(carry ? [...this.sent, ...fresh] : fresh)];
       this.sent = new Set(personal);
-      this.post({ type: 'init', affUrl: abs(affAsset), dicUrl: abs(dicAsset), personal });
+      this.post({ type: 'init', affUrl: abs(affAsset), dicUrl: abs(dicAsset), personal, ...(engine === 'wasm' ? { wasmUrl: abs(wasmAsset) } : {}) });
     });
-    this.readyP.catch(() => {
-      // nouvel essai possible plus tard
-      this.worker?.terminate();
-      this.worker = null;
-      this.workerReady = false;
-      this.readyP = null;
-    });
-    // Appel tardif sans éditeur ouvert : le worker doit quand même finir par s'arrêter.
-    if (this.users === 0) this.armIdleStop(this.idleMs);
-    return this.readyP;
+  }
+
+  /**
+   * Le moteur WebAssembly est abandonné en cours de session (erreurs fatales répétées) : worker nspell,
+   * mots personnels et ajoutés repris, requêtes en attente renvoyées (aucune frappe perdue).
+   */
+  private switchToNspell(reason: string): void {
+    this.noteWasmFailure(reason);
+    this.worker?.terminate();
+    this.worker = null;
+    this.workerReady = false;
+    this.epoch = 0;
+    this.cache.clear();
+    const p = this.start('nspell', performance.now(), true);
+    for (const q of this.pending.values()) this.post(q.msg);
+    this.track(p);
+    p.catch((e: unknown) => this.stopWorker(e instanceof Error ? e.message : String(e)));
   }
 
   private users = 0;
@@ -246,11 +321,12 @@ class SpellClient {
     this.worker?.postMessage(m);
   }
 
-  private call(m: { type: 'check'; segments: { id: string; text: string }[]; ignoreProper: boolean } | { type: 'suggest'; word: string; max: number }): Promise<SpellResponse> {
+  private call(m: Call): Promise<SpellResponse> {
     const id = ++this.seq;
+    const msg = { ...m, id } as SpellRequest;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.post({ ...m, id } as SpellRequest);
+      this.pending.set(id, { resolve, reject, msg });
+      this.post(msg);
     });
   }
 

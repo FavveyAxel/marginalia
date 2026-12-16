@@ -7,15 +7,15 @@
 // incertain. La requête reçoit une erreur et le moteur est recréé (≈ 0,1 s) ; un mot ajouté qui fait
 // planter le moteur est écarté du moteur (accepté côté JavaScript) et n'est plus rejoué ; un mot dont
 // la vérification plante est retenu et signalé comme fautif ; une suggestion qui plante n'est plus
-// réessayée. Chaque mot ne compte qu'une fois : après MAX_TRAPS mots distincts, ou si le module ne se
-// charge pas, le worker passe à nspell pour la session.
+// réessayée. Chaque mot ne compte qu'une fois : après MAX_TRAPS mots distincts, le worker demande au
+// client de passer au worker nspell (message « fallback »). Un échec au démarrage (fichier, module,
+// dictionnaire) est signalé par « failed » : le client lance alors nspell. Ce worker ne contient pas
+// nspell : tant que le moteur WebAssembly marche, nspell n'est jamais chargé.
 //
 // Réactivité : les suggestions (≈ 0,15 s avec ce dictionnaire) sont mises en cache et préchargées pour
 // les fautes trouvées, seulement après PREFETCH_IDLE_MS sans requête (jamais pendant la frappe), hors
 // mot en cours de frappe et jetons trop longs. Une longue vérification cède la main entre deux
 // morceaux : un clic droit n'attend pas la fin de la vérification de tout le document.
-import nspell from 'nspell';
-import wasmAsset from './wasm/marginalia_spell.wasm?url';
 import { Checker, type Miss } from './core';
 import { PHILO_LEXICON } from './lexicon';
 import { WasmSpeller } from './wasmSpeller';
@@ -42,7 +42,7 @@ const PREFETCH_MAX_LEN = 30;
 /** Durée maximale d'un morceau de vérification avant de céder la main (ms). */
 const SLICE_MS = 12;
 
-let files: { aff: Uint8Array; dic: Uint8Array; wasm: Uint8Array | null } | null = null;
+let files: { aff: Uint8Array; dic: Uint8Array; wasm: Uint8Array } | null = null;
 /** Mots personnels et ajoutés pendant la session, rejoués à chaque construction (sans doublon). */
 const words = new Set<string>();
 /** Mots qui ont fait planter le moteur à l'ajout : acceptés côté JavaScript, plus jamais confiés au module. */
@@ -62,7 +62,7 @@ let onNspell = false;
 
 async function bytes(u: string): Promise<Uint8Array> {
   const r = await fetch(u);
-  if (!r.ok) throw new Error(`Dictionnaire introuvable (${r.status})`);
+  if (!r.ok) throw new Error(`${u.split('/').pop()?.split('?')[0]} introuvable (${r.status})`);
   return new Uint8Array(await r.arrayBuffer());
 }
 
@@ -95,43 +95,24 @@ async function buildWasm(): Promise<Checker> {
   throw new Error('Moteur WebAssembly instable');
 }
 
-const text = (b: Uint8Array) => new TextDecoder().decode(b);
-function buildNspell(): Checker {
-  const sp = nspell({ aff: text(files!.aff), dic: text(files!.dic) });
-  for (const w of [...PHILO_LEXICON, ...words, ...poisoned]) sp.add(w);
-  return new Checker(sp);
-}
-
-/** Passe à nspell pour le reste de la session (≈ 300 Mo, analyse ≈ 4 s, hors du fil de l'interface). */
+/** Abandon du moteur WebAssembly pour la session : le client passe au worker nspell. */
 function fallBack(reason: string): void {
   if (onNspell) return;
   onNspell = true;
   checker = null;
-  post({ type: 'reset', engine: 'nspell', reason: `Moteur WebAssembly abandonné (${reason}) : retour à nspell` });
-  checker = buildNspell();
+  failed = `Moteur WebAssembly abandonné (${reason})`;
+  post({ type: 'fallback', reason: failed });
 }
 
-async function load(affUrl: string, dicUrl: string, personal: string[]): Promise<void> {
+async function load(affUrl: string, dicUrl: string, personal: string[], wasmUrl: string | undefined): Promise<void> {
+  if (!wasmUrl) throw new Error('Module WebAssembly non indiqué');
   const t0 = performance.now();
-  const [aff, dic] = await Promise.all([bytes(affUrl), bytes(dicUrl)]);
-  let wasm: Uint8Array | null = null;
-  let wasmError: unknown = null;
-  try {
-    wasm = await bytes(new URL(wasmAsset, self.location.href).href);
-  } catch (e) {
-    wasmError = e;
-  }
+  const [aff, dic, wasm] = await Promise.all([bytes(affUrl), bytes(dicUrl), bytes(wasmUrl)]);
   const t1 = performance.now();
   files = { aff, dic, wasm };
   for (const w of personal) words.add(w);
-  if (wasm) {
-    try {
-      checker = await buildWasm();
-    } catch (e) {
-      wasmError = e;
-    }
-  }
-  if (!checker) fallBack(wasmError instanceof Error ? wasmError.message : String(wasmError));
+  // module invalide, dictionnaire refusé, mot qui plante sans fin : exception → « failed » → nspell
+  checker = await buildWasm();
   post({ type: 'ready', fetchMs: Math.round(t1 - t0), parseMs: Math.round(performance.now() - t1) });
 }
 
@@ -241,7 +222,7 @@ async function check(ck: Checker, segments: { id: string; text: string }[], igno
 self.onmessage = async (ev: MessageEvent<SpellRequest>) => {
   const msg = ev.data;
   if (msg.type === 'init') {
-    loading ??= load(msg.affUrl, msg.dicUrl, msg.personal).catch((e) => {
+    loading ??= load(msg.affUrl, msg.dicUrl, msg.personal, msg.wasmUrl).catch((e) => {
       failed = e instanceof Error ? e.message : String(e);
       post({ type: 'failed', error: failed });
     });

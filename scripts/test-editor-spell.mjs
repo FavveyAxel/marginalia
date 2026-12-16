@@ -1,6 +1,7 @@
 // Correcteur orthographique français (nspell + dictionary-fr, Web Worker) — port 5312.
 // Lancer : timeout 600 node scripts/test-editor-spell.mjs
-// Moteur WebAssembly (native/spell) : MARGINALIA_SPELL_ENGINE=wasm timeout 600 node scripts/test-editor-spell.mjs
+// Moteur par défaut : WebAssembly (native/spell), sans préférence enregistrée.
+// Moteur nspell (choix explicite) : MARGINALIA_SPELL_ENGINE=nspell timeout 600 node scripts/test-editor-spell.mjs
 // Vérifie : faute soulignée, apostrophes / traits d'union / URL / MAJUSCULES non signalés,
 // suggestion appliquée, « Ignorer », « Ajouter au dictionnaire » (persistant), interrupteur,
 // correcteur natif coupé ; mesure les temps de chargement et de vérification.
@@ -12,7 +13,7 @@ import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const PORT = 5312;
-const ENGINE = process.env.MARGINALIA_SPELL_ENGINE === 'wasm' ? 'wasm' : 'nspell';
+const ENGINE = process.env.MARGINALIA_SPELL_ENGINE === 'nspell' ? 'nspell' : 'wasm';
 
 const results = [];
 function check(name, ok, detail = '') {
@@ -98,7 +99,8 @@ try {
     localStorage.removeItem('marginalia.ed.spell.personal');
     localStorage.removeItem('marginalia.ed.spellcheck');
   });
-  await page.evaluate((e) => localStorage.setItem('marginalia.ed.spell.engine', e), ENGINE);
+  // wasm : aucune préférence (chemin par défaut) ; nspell : choix explicite
+  await page.evaluate((e) => (e === 'nspell' ? localStorage.setItem('marginalia.ed.spell.engine', 'nspell') : localStorage.removeItem('marginalia.ed.spell.engine')), ENGINE);
 
   const draft = await page.evaluate(
     async ({ t1, t2 }) => {

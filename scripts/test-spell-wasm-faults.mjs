@@ -53,7 +53,7 @@ async function session(body) {
   await open();
   await page.evaluate(() => {
     localStorage.removeItem('marginalia.ed.spell.personal');
-    localStorage.setItem('marginalia.ed.spell.engine', 'wasm');
+    localStorage.removeItem('marginalia.ed.spell.engine'); // moteur par défaut
   });
   // fonction de test exécutée dans la page avec { c: client, w: erreur → « ERR … », words: mots fautifs }
   const run = async (fn) => {
@@ -147,19 +147,28 @@ try {
     await s.ctx.close();
   }
 
-  // ── 3. Pannes répétées : retour à nspell pour la session ──
+  // ── 3. Pannes répétées : passage au worker nspell en cours de session, sans rien perdre ──
   {
     const s = await session(FAULTY);
     const r = await s.run(async () => {
       const { c, w, words } = window.__t;
       await c.check([{ id: 'x', text: 'Bonjour.' }]);
+      c.addToDictionary('brouzouf'); // dictionnaire personnel (enregistré)
+      c.addToDictionary('zorglub', 'espace-ferme'); // mot d'un espace (session seulement, jamais en clair)
       const errs = [];
-      for (let i = 0; i < 3; i++) errs.push(await w(c.check([{ id: 'z' + i, text: 'Mot zzcrash' + 'abc'[i] + ' numéro.' }])));
-      const chk = words(await w(c.check([{ id: 'a', text: 'Une consience claire, la philosofie.' }])));
+      for (let i = 0; i < 2; i++) errs.push(await w(c.check([{ id: 'z' + i, text: 'Mot zzcrash' + 'ab'[i] + ' numéro.' }])));
+      // troisième panne et, en même temps, une vérification « frappe » : elle doit aboutir (renvoyée à nspell)
+      const [e3, inflight] = await Promise.all([w(c.check([{ id: 'z2', text: 'Mot zzcrashc numéro.' }])), w(c.check([{ id: 'k', text: 'La consience et le brouzouf du zorglub.' }]))]);
+      errs.push(e3);
+      const chk = words(await w(c.check([{ id: 'a', text: 'Une consience claire, la philosofie, le brouzouf et le zorglub.' }])));
       const sug = await w(c.suggest('philosofie'));
-      return { errs: errs.map((e) => (typeof e === 'string' ? 'ERR' : 'ok')), chk, sug, engine: c.timings.engine };
+      c.addToDictionary('flibuste');
+      const added = words(await w(c.check([{ id: 'b', text: 'La flibuste et la consience.' }])));
+      return { errs: errs.map((e) => (typeof e === 'string' ? 'ERR' : 'ok')), inflight: words(inflight), chk, sug, added, engine: c.timings.engine, failed: c.wasmFailed, pref: localStorage.getItem('marginalia.ed.spell.engine') };
     });
-    check('3 pannes sur 3 mots distincts : passage automatique à nspell, correcteur intact', r.engine === 'nspell' && JSON.stringify(r.chk) === '["consience","philosofie"]' && r.sug[0] === 'philosophie', JSON.stringify(r));
+    check('3 pannes sur 3 mots distincts : passage au worker nspell, correcteur intact', r.engine === 'nspell' && JSON.stringify(r.chk) === '["consience","philosofie"]' && r.sug[0] === 'philosophie', JSON.stringify(r));
+    check('Passage en cours de session : vérification en vol aboutie, mots personnels et d’espace gardés, ajout suivant pris', JSON.stringify(r.inflight) === '["consience"]' && JSON.stringify(r.added) === '["consience"]', JSON.stringify({ inflight: r.inflight, added: r.added }));
+    check('Repli non enregistré (le prochain lancement réessaie le moteur WebAssembly)', r.pref === null && !!r.failed, `préférence=${r.pref}`);
     await s.ctx.close();
   }
 

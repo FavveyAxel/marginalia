@@ -35,7 +35,14 @@ let changed = 0;
 for (const f of files) {
   const p = path.join(DIR, f);
   let s = fs.readFileSync(p, 'utf8');
-  if (!s.includes('var getJustifyAdjustment = ')) continue;
+  if (!s.includes('var getJustifyAdjustment = ')) {
+    // Le nom est là mais pas l'ancre : superdoc a changé de forme, on ne saute pas ce fichier en silence.
+    if (s.includes('getJustifyAdjustment') && !s.includes(MARK)) {
+      console.error(`patch-superdoc : ancre « var getJustifyAdjustment = » introuvable dans ${f} (superdoc a changé ?)`);
+      process.exit(1);
+    }
+    continue;
+  }
   if (s.includes(MARK)) continue;
   for (const [a, b] of EDITS) {
     if (s.split(a).length !== 2) {
@@ -72,7 +79,7 @@ if (fs.existsSync(MIN)) {
 }
 // Chaque cible doit porter le correctif à la fin (neuf ou déjà là) : sinon superdoc a changé, on échoue bruyamment.
 const patchedChunks = files.filter((f) => fs.readFileSync(path.join(DIR, f), 'utf8').includes(MARK));
-const withHelper = files.filter((f) => fs.readFileSync(path.join(DIR, f), 'utf8').includes('var getJustifyAdjustment = '));
+const withHelper = files.filter((f) => fs.readFileSync(path.join(DIR, f), 'utf8').includes('getJustifyAdjustment'));
 if (patchedChunks.length === 0 || patchedChunks.length !== withHelper.length) {
   console.error(`patch-superdoc : correctif absent des fichiers du moteur (${patchedChunks.length}/${withHelper.length}) ; superdoc a changé ?`);
   process.exit(1);

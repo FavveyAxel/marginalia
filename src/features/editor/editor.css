@@ -288,7 +288,7 @@
 }
 /* Plus étroit encore : « ‹ Écrits » et « Plan » ne gardent que leur icône (l'infobulle et le nom accessible
    restent), les boutons se resserrent et le titre cède de la place en dernier. Rien d'essentiel ne sort de la fenêtre. */
-@container ed-topbar (max-width: 1020px) {
+@container ed-topbar (max-width: 948px) {
   .ed-topbar .ed-back-label,
   .ed-topbar .ed-plan-label {
     display: none;
@@ -769,21 +769,18 @@
   z-index: 40;
 }
 
-/* Le plan se replie tout seul quand la page n'a plus la place d'être entière : la largeur qui compte est celle
-   de la zone d'édition (la fenêtre moins la barre latérale de l'app), pas celle de la fenêtre. Page à 75 %
-   (595 px + marges) : plan 212 + page 627 + panneau latéral 360 = 1199 px avec le panneau, 212 + 627 = 839 sans. */
-.ed-body {
-  container: ed-body / inline-size;
+/* Le plan se replie tout seul (EditorScreen.tsx, classe ed-outline-fold) quand la page ne tient plus avec lui. */
+.ed-root.ed-outline-fold .ed-outline {
+  display: none;
 }
-@container ed-body (max-width: 1200px) {
-  .ed-has-extracts .ed-outline {
-    display: none;
-  }
+/* Plan replié en « Ajuster à la largeur » : la page n'est jamais agrandie au-delà de 100 % tant que le plan
+   est replié, pour que le zoom ne baisse pas quand la fenêtre s'élargit et que le plan revient. */
+.ed-root.ed-fit-capped .ed-engine {
+  max-width: var(--ed-fit-cap);
+  margin-inline: auto;
 }
-@container ed-body (max-width: 840px) {
-  .ed-outline {
-    display: none;
-  }
+.ed-root.ed-fit-capped.ed-cm-on .ed-engine {
+  margin-right: calc(var(--cm-col) + 36px);
 }
 @media (max-width: 900px) {
   .ed-extracts {

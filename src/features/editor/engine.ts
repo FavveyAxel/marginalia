@@ -37,7 +37,7 @@ import {
 import { familyName } from './fonts';
 import { PRIVATE_STYLE_DEF, PRIVATE_STYLE_ID, VIEW_META, inPrivateNote, isPrivateNode, privateParagraphs, setNotesHidden, stripClipboard, textblocksOf, togglePrivateNote } from './privateNotes';
 import { arrangeSections, headingWords, insertPos, renameHeading, moveSection as moveSectionOp, stepSection, type LevelOf } from './outlineMove';
-import { FIT_MAX, FIT_MIN, ZOOM_MAX, ZOOM_MIN, readZoomPref, type ZoomPref } from './view';
+import { FIT_MAX, FIT_MIN, FIT_PAD, ZOOM_MAX, ZOOM_MIN, readZoomPref, type ZoomPref } from './view';
 import { attachLineBreakKeys, isolateSelectedLines } from './lineBreaks';
 
 export type ParaStyle = 'title' | 'h1' | 'h2' | 'h3' | 'body' | 'quote' | 'caption';
@@ -550,8 +550,8 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
           user: { name: COMMENT_AUTHOR, email: '' },
           zoom:
             zoomValue === 'fit'
-              ? { mode: 'fit-width', fitWidth: { min: FIT_MIN, max: FIT_MAX, padding: 32 } }
-              : { mode: 'manual', initial: zoomValue, fitWidth: { min: FIT_MIN, max: FIT_MAX, padding: 32 } },
+              ? { mode: 'fit-width', fitWidth: { min: FIT_MIN, max: FIT_MAX, padding: FIT_PAD } }
+              : { mode: 'manual', initial: zoomValue, fitWidth: { min: FIT_MIN, max: FIT_MAX, padding: FIT_PAD } },
           onReady: () => {
             clearTimeout(timer);
             // les transactions de normalisation qui suivent l'ouverture ne comptent pas comme modifications

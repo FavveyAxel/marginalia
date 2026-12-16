@@ -69,18 +69,6 @@
 .ed-root.ed-cm-on .wg-group {
   right: calc(var(--cm-col) + 58px);
 }
-/* Peu de place : le plan se replie (il reste dans l'onglet Plan du panneau latéral). */
-@media (max-width: 1599px) {
-  .ed-root.ed-cm-on.ed-has-extracts .ed-outline {
-    display: none;
-  }
-}
-@media (max-width: 1279px) {
-  .ed-root.ed-cm-on .ed-outline {
-    display: none;
-  }
-}
-
 /* ── Liens et points d'ancrage ── */
 .cm-links {
   position: absolute;

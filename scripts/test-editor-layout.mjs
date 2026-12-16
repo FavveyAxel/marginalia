@@ -38,6 +38,7 @@ const measure = (page) =>
     const back = document.querySelector('[data-testid="ed-back"]');
     const save = [...top.querySelectorAll('.btn-primary')].pop();
     return {
+      planLabel: !!document.querySelector('.ed-plan-label')?.offsetParent,
       pageLeftGap: Math.round(pr.left - er.left), pageRightGap: Math.round(er.right - pr.right), reach: eng.scrollWidth - eng.clientWidth,
       glyphClipped: glyph ? glyph.left < er.left - 0.5 : true, hitInPage: !!hit && !!hit.closest('.ed-engine'),
       topOverflow: top.scrollWidth - top.clientWidth, outside, backW: Math.round(rect(back).width), backRight: Math.round(rect(back).right), saveRight: Math.round(rect(save).right), saveW: Math.round(rect(save).width), vw: innerWidth, topRight: Math.round(tr.right),
@@ -57,9 +58,87 @@ await withApp(5455, async (page, errors) => {
     else ok(m.reach >= 0 && m.pageRightGap >= -1 - m.reach, `${tag} : le reste de la page est atteignable par défilement horizontal`, `défilement ${m.reach}, droite ${m.pageRightGap}`);
     ok(m.outside.length === 0 && m.topOverflow <= 0, `${tag} : aucun contrôle de la barre du haut hors de la fenêtre`, JSON.stringify({ outside: m.outside, overflow: m.topOverflow }));
     ok(m.backW >= 28 && m.backRight <= m.vw, `${tag} : « ‹ Écrits » visible`, `${m.backW} px`);
+    if (w >= 1280) ok(m.backW >= 60 && m.planLabel, `${tag} : les libellés « Écrits » et « Plan » restent affichés`, `${m.backW} px, plan ${m.planLabel}`);
     ok(m.saveW >= 60 && m.saveRight <= m.vw, `${tag} : « Enregistrer » visible`, `${m.saveW} px`);
   }
+
+  // ── Zoom automatique : tailles × dispositions ──
+  const SIZES = [[1000, 700], [1280, 720], [1366, 768], [1536, 864], [1920, 1080]];
+  const FLOOR = 70;
+  const cell = async () => {
+    await page.evaluate(() => { document.querySelector('.ed-scroll').scrollLeft = 0; });
+    await page.waitForTimeout(500);
+    const m = await page.evaluate(() => {
+      const sc = document.querySelector('.ed-scroll');
+      const er = sc.getBoundingClientRect();
+      const pr = document.querySelector('.superdoc-page').getBoundingClientRect();
+      const ol = document.querySelector('.ed-outline');
+      const w = document.createTreeWalker(document.querySelector('.superdoc-page'), NodeFilter.SHOW_TEXT);
+      let n, glyph = null;
+      while ((n = w.nextNode())) if (n.data.trim().length > 20) { const r = document.createRange(); r.setStart(n, 0); r.setEnd(n, 1); glyph = r.getBoundingClientRect(); break; }
+      const z = window.__ed.engine().zoom();
+      return { zoom: z, left: Math.round(pr.left - er.left), outline: !!ol && getComputedStyle(ol).display !== 'none', glyph: Math.round(16 * z) / 100, lineH: glyph ? Math.round(glyph.height * 10) / 10 : 0, hs: sc.scrollWidth - sc.clientWidth, bubble: (() => { const b = document.querySelector('.cm-bubble'); const sd = document.querySelector('.ed-side'); if (!b) return null; const r = b.getBoundingClientRect(); return { over: Math.round(r.right - Math.min(er.right, sd ? sd.getBoundingClientRect().left : 1e9)), left: Math.round(r.left - er.left) }; })() };
+    });
+    // Au défilement maximal, la colonne de commentaires doit être entièrement dans la zone, à côté du panneau.
+    await page.evaluate(() => { const sc = document.querySelector('.ed-scroll'); sc.scrollLeft = sc.scrollWidth; });
+    await page.waitForTimeout(500);
+    m.bubbleMax = await page.evaluate(() => { const b = document.querySelector('.cm-bubble'); const sc = document.querySelector('.ed-scroll'); const sd = document.querySelector('.ed-side'); if (!b) return null; const er = sc.getBoundingClientRect(); const r = b.getBoundingClientRect(); return { over: Math.round(r.right - Math.min(er.right, sd ? sd.getBoundingClientRect().left : 1e9)), left: Math.round(r.left - er.left) }; });
+    return m;
+  };
+  const table = {};
+  const record = async (cfg) => {
+    table[cfg] = [];
+    for (const [w, h] of SIZES) {
+      await page.setViewportSize({ width: w, height: h });
+      await page.waitForTimeout(1300);
+      table[cfg].push({ w, ...(await cell()) });
+    }
+  };
+  const toggleSide = async () => {
+    await page.evaluate(() => { [...document.querySelectorAll('.ed-topbar .icon-btn')].find((x) => /panneau lat/i.test(x.getAttribute('aria-label') || ''))?.click(); });
+    await page.waitForTimeout(500);
+  };
+  await page.evaluate(() => localStorage.removeItem('marginalia.ed.zoom'));
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.waitForTimeout(700);
+  await record('défaut');
+  await toggleSide();
+  await record('panneau fermé');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.waitForTimeout(600);
+  await page.evaluate(() => {
+    const ed = window.__ed.engine().debugEditor().editor;
+    let r = null;
+    ed.state.doc.descendants((n, pos) => { if (r === null && n.isText && n.text.includes('Introduction')) r = pos; return r === null; });
+    ed.commands.setTextSelection({ from: r, to: r + 12 });
+    ed.view.focus();
+  });
+  await page.waitForTimeout(300);
+  await page.keyboard.press('Control+Alt+KeyM');
+  await page.waitForSelector('.cm-bubble.pending textarea', { timeout: 5000 }).catch(() => {});
+  await page.keyboard.type('Une remarque.');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(800);
+  await record('commentaires');
+  await toggleSide();
+  await record('commentaires + panneau');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.waitForTimeout(600);
+  const split = await page.$('.ed-side-head [aria-label="Partager l’écran à 50/50"]');
+  if (split) { await split.click(); await page.waitForTimeout(800); await record('vue scindée'); await (await page.$('.ed-side-head [aria-label="Partager l’écran à 50/50"]'))?.click(); }
+  console.log('\nzoom automatique (zoom % / texte px / plan) :');
+  for (const [cfg, rows] of Object.entries(table)) console.log(`  ${cfg.padEnd(24)} ${rows.map((r) => `${r.w}: ${r.zoom}% ${r.glyph}px ${r.outline ? 'plan' : '----'}`).join(' | ')}`);
+  for (const [cfg, rows] of Object.entries(table)) {
+    ok(rows.every((r) => r.left >= -1), `${cfg} : page jamais coupée à gauche`, rows.map((r) => r.left).join(','));
+    ok(rows.every((r, i) => i === 0 || r.zoom >= rows[i - 1].zoom - 1), `${cfg} : zoom automatique monotone avec la largeur`, rows.map((r) => r.zoom).join(' → '));
+    ok(rows.every((r) => r.zoom >= FLOOR - 1), `${cfg} : texte lisible (zoom ≥ ${FLOOR} %, ≥ ${(16 * FLOOR) / 100} px)`, rows.map((r) => `${r.zoom}%/${r.glyph}px`).join(' '));
+    ok(rows.every((r) => r.zoom >= 75 - 1 || !r.outline), `${cfg} : sous 75 %, le plan est déjà replié`, rows.map((r) => `${r.zoom}${r.outline ? '+plan' : ''}`).join(' '));
+  }
+  for (const cfg of ['commentaires', 'commentaires + panneau']) ok(table[cfg].every((r) => r.bubbleMax && r.bubbleMax.over <= 1 && r.bubbleMax.left >= -1), `${cfg} : la bulle de commentaire est entièrement visible, à côté du panneau latéral (défilement à droite)`, JSON.stringify(table[cfg].map((r) => r.bubbleMax)));
+  ok(['défaut', 'panneau fermé', 'commentaires'].every((c) => table[c].every((r) => r.w < 1280 || r.zoom >= 75 - 1)), 'défaut, panneau fermé, commentaires seuls : ≥ 75 % dès 1280 px');
+  ok([...table['défaut'].filter((r) => r.w >= 1280), ...table['panneau fermé']].every((r) => r.hs <= 1), 'aucun défilement horizontal inutile quand la page tient', JSON.stringify([...table['défaut'].map((r) => r.hs), ...table['panneau fermé'].map((r) => r.hs)]));
   // Sélection : contraste avec la page, clair puis sombre.
+  await page.evaluate(() => localStorage.removeItem('marginalia.ed.zoom'));
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.waitForTimeout(800);
   const lum = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]); };

@@ -36,7 +36,7 @@ export const NEWS: NewsEntry[] = [
       {
         icon: 'sparkles',
         title: 'Correcteur plus rapide, mascotte au repos',
-        text: 'Le correcteur orthographique, réécrit en Rust, occupe environ 22 Mo au lieu de 300 Mo et démarre presque aussitôt ; il revient à l’ancien s’il ne peut pas démarrer. Les archives mal formées sont refusées sans figer l’app. La mascotte se repose (plus aucun calcul) quand la fenêtre est en arrière-plan ou inactive.',
+        text: 'Le correcteur orthographique, réécrit en Rust, occupe environ 22 Mo au lieu de 300 Mo et démarre presque aussitôt ; il revient à l’ancien s’il ne peut pas démarrer. Les archives mal formées sont refusées sans figer l’app. La mascotte se fige, et ne consomme presque plus rien, quand la fenêtre est en arrière-plan ou après 30 s sans activité.',
       },
     ],
   },

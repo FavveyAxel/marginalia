@@ -14,7 +14,7 @@ Recherche préalable (à lire pour votre module) : `research/1-marginnote-liquid
 5. **Arguments** : reconstruction en forme standard (P1, P2… ⇒ C, prémisses implicites) ; **carte d'argument** (relations soutient / objecte à / répond à / précise / illustre ; co-prémisses via `groupId`).
 6. **Concepts** : plusieurs sens par auteur, distinctions / oppositions entre concepts, notions et repères du programme de terminale (chargement optionnel), mentions détectées.
 7. **Révision** : cartes tirées des extraits et concepts, répétition espacée FSRS (`ts-fsrs` 5.4.2), plafond de nouvelles cartes par livre.
-8. **Écrire** : éditeur façon Word sur de vrais .docx (SuperDoc 1.47.2), plan des titres, compteur de mots, mode concentration, modèles, insertion de citations avec note de bas de page, **export .docx / PDF / Markdown / HTML / TXT**.
+8. **Écrire** : éditeur façon Word sur de vrais .docx (SuperDoc 1.47.7), plan des titres, compteur de mots, mode concentration, modèles, insertion de citations avec note de bas de page, **export .docx / PDF / Markdown / HTML / TXT**.
 9. **Plans de dissertation** : sujet, définitions, problématique, parties et sous-parties où l'on glisse extraits, concepts, arguments → « Envoyer vers l'éditeur ».
 10. Transversal : palette ⌘K, export Markdown Obsidian, citations prêtes à coller (`src/lib/citation.ts`).
 
@@ -61,7 +61,7 @@ Si un fichier figé vous bloque, ne le modifiez pas : décrivez le changement so
 Les fichiers actuels de ces chemins sont des STUBS : remplacez-les en gardant **exactement** les signatures exportées. CSS : un fichier par module, importé par le composant, classes préfixées (`.html-`, `.pdf-`, `.ed-`, `.lib-`, `.ann-`, `.toc-`, `.cmd-`, `.map-`, `.arg-`, `.cpt-`, `.study-`, `.plan-`, `.rev-`, `.ws-`, `.home-`).
 
 ## Règles techniques
-- **Aucune installation npm.** Disponibles : react 18, zustand 4.5, lucide-react, @xyflow/react 12, jszip, mammoth, marked 14, dompurify 3, pdfjs-dist 4.10.38, superdoc 1.47.2, ts-fsrs 5.4.2, @fontsource. Besoin d'autre chose : le dire dans le bon.
+- **Aucune installation npm.** Disponibles : react 18, zustand 4.5, lucide-react, @xyflow/react 12, jszip, mammoth, marked 14, dompurify 3, pdfjs-dist 4.10.38, superdoc 1.47.7, ts-fsrs 5.4.2, @fontsource. Besoin d'autre chose : le dire dans le bon.
 - TypeScript strict : `npx tsc --noEmit 2>&1 | grep -E '<vos chemins>'` doit être vide pour VOS fichiers (ignorez les erreurs des autres modules en cours).
 - Tests visuels : `scripts/harness.mjs` (`withApp(port, fn, {dark})`, `importFixture(page, 'fixtures/x.epub', {open:true})`, `selectText(page, needle, rootSelector)`, `shot(page, 'shots/<dossier>/x.png')`). En dev, `window.__store` expose le store (`getState()`, `setState()`). Scripts dans `scripts/test-<module>.mjs`, lancés avec `timeout 170 node scripts/test-<module>.mjs`. **Utilisez uniquement votre port** : A1 5201, A2 5202, A3 5203, A4 5204, A5 5205, B1 5211, B2 5212, B3 5213, B4 5214, B5 5215. Regardez vos captures avec l'outil Read.
 - Fixtures : `fixtures/discours.{epub,pdf,docx,md,html}`, `fixtures/premiere-partie.txt`, `fixtures/cover.png` (Descartes, Discours de la méthode : « Première partie », « Seconde partie », « Quatrième partie »).

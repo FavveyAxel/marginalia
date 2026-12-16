@@ -70,4 +70,15 @@ if (fs.existsSync(MIN)) {
     changed++;
   }
 }
+// Chaque cible doit porter le correctif à la fin (neuf ou déjà là) : sinon superdoc a changé, on échoue bruyamment.
+const patchedChunks = files.filter((f) => fs.readFileSync(path.join(DIR, f), 'utf8').includes(MARK));
+const withHelper = files.filter((f) => fs.readFileSync(path.join(DIR, f), 'utf8').includes('var getJustifyAdjustment = '));
+if (patchedChunks.length === 0 || patchedChunks.length !== withHelper.length) {
+  console.error(`patch-superdoc : correctif absent des fichiers du moteur (${patchedChunks.length}/${withHelper.length}) ; superdoc a changé ?`);
+  process.exit(1);
+}
+if (fs.existsSync(MIN) && (fs.readFileSync(MIN, 'utf8').match(/__mgBrEnd\(e,t\)/g) || []).length !== MIN_EDITS.length) {
+  console.error('patch-superdoc : correctif absent de superdoc.min.js (trois endroits attendus) ; superdoc a changé ?');
+  process.exit(1);
+}
 console.log(`patch-superdoc : justification des lignes terminées par Maj+Entrée corrigée (${changed} fichier(s)).`);

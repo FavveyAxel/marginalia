@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────
-// DocEngine : seule frontière avec SuperDoc 1.47.2 (AGPL-3.0, branche legacy).
+// DocEngine : seule frontière avec SuperDoc 1.47.7 (AGPL-3.0, branche legacy).
 // Remplacer le moteur (ex. eigenpal) ne doit toucher que ce fichier.
 //
 // Chargement : la build ES de `superdoc` importe `yjs` et `@hocuspocus/provider`

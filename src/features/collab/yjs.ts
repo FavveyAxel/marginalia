@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────
-// Yjs du moteur d'édition. SuperDoc 1.47.2 est chargé en build autonome (superdoc.min.js, voir
+// Yjs du moteur d'édition. SuperDoc 1.47.7 est chargé en build autonome (superdoc.min.js, voir
 // engine.ts) qui EMBARQUE sa copie de yjs 13.6.30, de y-protocols et de y-websocket 3.0.0, sans les
 // exposer. Une seconde copie de yjs ne doit pas coexister (vérifications d'instance cassées : « Yjs was
 // already imported »). On ne charge donc AUCUN yjs ici : on récupère les classes de la copie embarquée

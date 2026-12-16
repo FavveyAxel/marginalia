@@ -57,9 +57,10 @@ export function resolveTint(t: PageTint): ResolvedTint {
 export type ZoomPref = number | 'fit';
 export const ZOOM_MIN = 50;
 export const ZOOM_MAX = 200;
-/** Bornes du mode « Ajuster à la largeur » (75 % : une page A4 reste entière avec le plan et le panneau
- *  latéral ouverts sur un écran de 1440 px ; au-dessous, la page déborde et défile horizontalement). */
-export const FIT_MIN = 75;
+/** Bornes du mode « Ajuster à la largeur » (60 % : une page A4 entière avec la colonne de commentaires ou
+ *  le panneau latéral sur un portable ; le plan se replie avant, voir editor.css. Au-dessous, la page déborde
+ *  et défile horizontalement, alignée à gauche). */
+export const FIT_MIN = 60;
 export const FIT_MAX = 200;
 /** Paliers de ⌘+ / ⌘- (zoom de la page). */
 export const ZOOM_STEPS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];

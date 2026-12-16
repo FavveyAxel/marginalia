@@ -177,9 +177,9 @@ export function useSpellcheck(engine: () => DocEngine | null, ready: boolean, ed
     pres()?.editor?.view?.focus();
   }, []);
 
-  // Accès de test (développement uniquement)
+  // Accès de test (dev, ou app lancée par un test de bout en bout avec MARGINALIA_E2E=1, comme main.tsx)
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
+    if (!import.meta.env.DEV && !new URLSearchParams(location.search).has('e2e')) return;
     const w = window as unknown as { __spell?: unknown };
     w.__spell = { client: spellClient(), enabled, status };
   }, [enabled, status]);

@@ -1,0 +1,5 @@
+# Version figée : le .wasm committé doit être reproductible octet pour octet.
+[toolchain]
+channel = "1.97.0"
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

@@ -1,4 +1,5 @@
 // Tests unitaires du cœur du correcteur (node pur) : node scripts/test-spell-core.mjs
+// Avec le moteur WebAssembly (native/spell) : MARGINALIA_SPELL_ENGINE=wasm node scripts/test-spell-core.mjs
 import { build } from 'esbuild';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -9,11 +10,16 @@ import { createRequire } from 'node:module';
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const require = createRequire(import.meta.url);
 const nspell = require('nspell');
-const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-')), 'core.mjs');
-await build({ entryPoints: [path.join(ROOT, 'src/features/editor/spell/core.ts')], outfile: out, bundle: true, format: 'esm', platform: 'node', logLevel: 'error' });
-const C = await import(out);
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-'));
+const SPELL = path.join(ROOT, 'src/features/editor/spell');
+await build({ entryPoints: { core: path.join(SPELL, 'core.ts'), wasm: path.join(SPELL, 'wasmSpeller.ts') }, outdir: tmp, outExtension: { '.js': '.mjs' }, bundle: true, format: 'esm', platform: 'node', logLevel: 'error' });
+const C = await import(path.join(tmp, 'core.mjs'));
 const dir = path.join(ROOT, 'node_modules/dictionary-fr');
-const sp = nspell({ aff: fs.readFileSync(path.join(dir, 'index.aff')), dic: fs.readFileSync(path.join(dir, 'index.dic')) });
+const WASM = process.env.MARGINALIA_SPELL_ENGINE === 'wasm';
+const sp = WASM
+  ? await (await import(path.join(tmp, 'wasm.mjs'))).WasmSpeller.create(fs.readFileSync(path.join(SPELL, 'wasm/marginalia_spell.wasm')), fs.readFileSync(path.join(dir, 'index.aff')), fs.readFileSync(path.join(dir, 'index.dic')))
+  : nspell({ aff: fs.readFileSync(path.join(dir, 'index.aff')), dic: fs.readFileSync(path.join(dir, 'index.dic')) });
+console.log('moteur :', WASM ? 'wasm (spellbook)' : 'nspell');
 
 const fresh = () => new C.Checker(sp);
 const flagged = (text, ignoreProper = true, ck = fresh()) => ck.checkText(text, { ignoreProper }).map((m) => m.word);
@@ -83,4 +89,24 @@ t('« Ajouter au dictionnaire » avec la casse', () => {
   ck2.add('brouzouf');
   assert.deepEqual(flagged('Brouzouf arrive. Un brouzouf.', false, ck2), []);
 });
+if (WASM) {
+  t('wasm : mot personnel avec « / » ajouté tel quel ; mot avec espace ou « \\ » refusé', () => {
+    assert.ok(sp.add('zqx/wv'));
+    assert.ok(sp.correct('zqx/wv'));
+    assert.ok(!sp.correct('zqx'));
+    assert.ok(!sp.add('x\\y'));
+    assert.ok(!sp.add('deux mots'));
+  });
+  t('wasm : suggestions sans fragment d’une lettre (« journal s »)', () => {
+    const s = sp.suggest('journals');
+    assert.ok(s.includes('journal'), s.join());
+    assert.ok(!s.some((x) => /(^| )[^aàyô ]( |$)/i.test(x)), s.join());
+  });
+  t('wasm : entrées extrêmes sans erreur (mot de 400 lettres, emoji, marques combinantes)', () => {
+    for (const w of ['a'.repeat(400), '🙂🙂', 'e\u0301te\u0301', '’’’', '-'.repeat(40)]) {
+      sp.correct(w);
+      sp.suggest(w);
+    }
+  });
+}
 console.log(`\n${ok} tests réussis`);

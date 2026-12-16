@@ -1,5 +1,6 @@
 // Correcteur orthographique français (nspell + dictionary-fr, Web Worker) — port 5312.
 // Lancer : timeout 600 node scripts/test-editor-spell.mjs
+// Moteur WebAssembly (native/spell) : MARGINALIA_SPELL_ENGINE=wasm timeout 600 node scripts/test-editor-spell.mjs
 // Vérifie : faute soulignée, apostrophes / traits d'union / URL / MAJUSCULES non signalés,
 // suggestion appliquée, « Ignorer », « Ajouter au dictionnaire » (persistant), interrupteur,
 // correcteur natif coupé ; mesure les temps de chargement et de vérification.
@@ -11,6 +12,7 @@ import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const PORT = 5312;
+const ENGINE = process.env.MARGINALIA_SPELL_ENGINE === 'wasm' ? 'wasm' : 'nspell';
 
 const results = [];
 function check(name, ok, detail = '') {
@@ -96,6 +98,7 @@ try {
     localStorage.removeItem('marginalia.ed.spell.personal');
     localStorage.removeItem('marginalia.ed.spellcheck');
   });
+  await page.evaluate((e) => localStorage.setItem('marginalia.ed.spell.engine', e), ENGINE);
 
   const draft = await page.evaluate(
     async ({ t1, t2 }) => {
@@ -116,7 +119,8 @@ try {
     .catch(() => false);
   const tUnderline = Date.now() - tOpen;
   const timings = await page.evaluate(() => ({ ...window.__spell?.client?.timings }));
-  check('Dictionnaire chargé dans le Web Worker, fautes soulignées', okLoad, `premier soulignement ${tUnderline} ms après ouverture ; worker prêt en ${timings.readyMs} ms (lecture ${timings.fetchMs} ms, analyse nspell ${timings.parseMs} ms)`);
+  check('Dictionnaire chargé dans le Web Worker, fautes soulignées', okLoad, `premier soulignement ${tUnderline} ms après ouverture ; worker prêt en ${timings.readyMs} ms (lecture ${timings.fetchMs} ms, analyse ${timings.engine} ${timings.parseMs} ms)`);
+  check(`Moteur demandé utilisé (${ENGINE})`, timings.engine === ENGINE, String(timings.engine));
 
   let u = await underlined(page);
   console.log('  soulignés :', JSON.stringify(u.words));

@@ -1,0 +1,22 @@
+[package]
+name = "marginalia-spell"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Correcteur orthographique de Marginalia (spellbook, compilé en WebAssembly)"
+license = "MPL-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Moteur compatible Hunspell (réécriture de Nuspell), no_std, dépend seulement de hashbrown/foldhash.
+spellbook = "=0.4.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

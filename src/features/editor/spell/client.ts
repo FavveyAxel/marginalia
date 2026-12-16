@@ -12,6 +12,20 @@ import { addSpaceWord, openSpaceWords } from '../../../lib/store';
 const ENABLED_KEY = 'marginalia.ed.spellcheck';
 const PROPER_KEY = 'marginalia.ed.spell.proper';
 const PERSONAL_KEY = 'marginalia.ed.spell.personal';
+const ENGINE_KEY = 'marginalia.ed.spell.engine';
+
+/**
+ * Moteur du correcteur : « nspell » (JavaScript, par défaut) ou « wasm » (spellbook compilé en
+ * WebAssembly, native/spell). Prototype : lu au démarrage du worker, sans réglage dans l'interface.
+ */
+export type SpellEngine = 'nspell' | 'wasm';
+export function readSpellEngine(): SpellEngine {
+  try {
+    return localStorage.getItem(ENGINE_KEY) === 'wasm' ? 'wasm' : 'nspell';
+  } catch {
+    return 'nspell';
+  }
+}
 
 export function readSpellEnabled(): boolean {
   try {
@@ -76,6 +90,8 @@ export interface SpellTimings {
   lastCheckMs: number;
   lastCheckSegments: number;
   lastSuggestMs: number;
+  /** Moteur du worker en cours (ou du dernier démarré). */
+  engine: SpellEngine;
 }
 
 /** Délai avant d'arrêter le worker une fois le dernier éditeur fermé. */
@@ -93,7 +109,7 @@ class SpellClient {
   private readyP: Promise<void> | null = null;
   /** Le worker a fini d'analyser le dictionnaire (faux pendant le démarrage). */
   private workerReady = false;
-  readonly timings: SpellTimings = { fetchMs: 0, parseMs: 0, readyMs: 0, lastCheckMs: 0, lastCheckSegments: 0, lastSuggestMs: 0 };
+  readonly timings: SpellTimings = { fetchMs: 0, parseMs: 0, readyMs: 0, lastCheckMs: 0, lastCheckSegments: 0, lastSuggestMs: 0, engine: 'nspell' };
   /** Mots ignorés pour la session (« Ignorer »), toutes fenêtres d'édition confondues. */
   readonly ignored = new Set<string>();
   /** Résultats par texte de paragraphe (vidé quand le dictionnaire personnel change). */
@@ -115,7 +131,12 @@ class SpellClient {
     this.readyP = new Promise<void>((resolve, reject) => {
       let w: Worker;
       try {
-        w = new Worker(new URL('./spell.worker.ts', import.meta.url), { type: 'module', name: 'correcteur' });
+        // deux appels littéraux : Vite ne regroupe un worker que si son URL est écrite telle quelle
+        this.timings.engine = readSpellEngine();
+        w =
+          this.timings.engine === 'wasm'
+            ? new Worker(new URL('./spell-wasm.worker.ts', import.meta.url), { type: 'module', name: 'correcteur' })
+            : new Worker(new URL('./spell.worker.ts', import.meta.url), { type: 'module', name: 'correcteur' });
       } catch (e) {
         reject(e instanceof Error ? e : new Error(String(e)));
         return;

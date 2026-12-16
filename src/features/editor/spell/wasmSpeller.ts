@@ -1,0 +1,79 @@
+// Moteur du correcteur compilé en WebAssembly (native/spell : spellbook, compatible Hunspell).
+// Même contrat `Speller` que nspell : le découpage, les élisions et les noms propres restent
+// dans core.ts, seul le moteur change. Le module n'importe rien (aucune fonction de l'hôte) :
+// il ne voit que sa propre mémoire.
+import type { Speller } from './core';
+
+interface Exports {
+  memory: WebAssembly.Memory;
+  ms_alloc(len: number): number;
+  ms_free(ptr: number, len: number): void;
+  ms_init(aff: number, affLen: number, dic: number, dicLen: number): number;
+  ms_check(ptr: number, len: number): number;
+  ms_suggest(ptr: number, len: number): number;
+  ms_out_ptr(): number;
+  ms_out_len(): number;
+  ms_add(ptr: number, len: number): number;
+  ms_remove(ptr: number, len: number): number;
+}
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+export class WasmSpeller implements Speller {
+  private constructor(private x: Exports) {}
+
+  /** `wasm` : octets du module ; `aff`/`dic` : octets UTF-8 des fichiers du dictionnaire. */
+  static async create(wasm: BufferSource, aff: Uint8Array, dic: Uint8Array): Promise<WasmSpeller> {
+    const { instance } = await WebAssembly.instantiate(wasm, {});
+    const s = new WasmSpeller(instance.exports as unknown as Exports);
+    const a = s.put(aff);
+    const d = s.put(dic);
+    let rc: number;
+    try {
+      rc = s.x.ms_init(a.ptr, a.len, d.ptr, d.len);
+    } finally {
+      s.x.ms_free(a.ptr, a.len);
+      s.x.ms_free(d.ptr, d.len);
+    }
+    if (rc !== 0) throw new Error(rc === 1 ? 'Dictionnaire illisible (UTF-8)' : 'Dictionnaire refusé');
+    return s;
+  }
+
+  private put(bytes: Uint8Array): { ptr: number; len: number } {
+    const ptr = this.x.ms_alloc(bytes.length);
+    new Uint8Array(this.x.memory.buffer, ptr, bytes.length).set(bytes);
+    return { ptr, len: bytes.length };
+  }
+
+  private call(word: string, fn: (ptr: number, len: number) => number): number {
+    const b = this.put(enc.encode(word));
+    try {
+      return fn(b.ptr, b.len);
+    } finally {
+      this.x.ms_free(b.ptr, b.len);
+    }
+  }
+
+  correct(word: string): boolean {
+    return this.call(word, (p, l) => this.x.ms_check(p, l)) === 1;
+  }
+
+  suggest(word: string): string[] {
+    const n = this.call(word, (p, l) => this.x.ms_suggest(p, l));
+    if (n <= 0) return [];
+    const ptr = this.x.ms_out_ptr();
+    const len = this.x.ms_out_len();
+    const list = dec.decode(new Uint8Array(this.x.memory.buffer, ptr, len).slice()).split('\n');
+    // Coupures en deux mots dont un fragment d'une lettre (« journal s », « quelqu n ») : écartées.
+    return list.filter((s) => !s.includes(' ') || s.split(' ').every((p) => p.length > 1 || /^[aàyô]$/i.test(p)));
+  }
+
+  add(word: string): boolean {
+    return this.call(word, (p, l) => this.x.ms_add(p, l)) === 1;
+  }
+
+  remove(word: string): boolean {
+    return this.call(word, (p, l) => this.x.ms_remove(p, l)) === 1;
+  }
+}

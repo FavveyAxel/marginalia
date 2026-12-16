@@ -58,14 +58,21 @@ export class WasmSpeller implements Speller {
     this.noSuggest.add(word);
   }
 
+  /** Annonce de chaque appel au module (`op` nul une fois l'appel fini sans panne) : voir spell-wasm.worker.ts. */
+  onCall: ((op: 'check' | 'suggest' | 'add' | null, word?: string) => void) | null = null;
+
   private call(op: 'check' | 'suggest' | 'add', word: string, fn: (ptr: number, len: number) => number): number {
     this.last = { op, word };
+    this.onCall?.(op, word);
     const b = this.put(enc.encode(word));
+    let r: number;
     try {
-      return fn(b.ptr, b.len);
+      r = fn(b.ptr, b.len);
     } finally {
       this.x.ms_free(b.ptr, b.len);
     }
+    this.onCall?.(null);
+    return r;
   }
 
   correct(word: string): boolean {

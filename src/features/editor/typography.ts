@@ -107,6 +107,14 @@ export function correction(state: Any, from: number, text: string): { start: num
     }
     case '"': {
       if (inCode(state, from)) return null;
+      // Après une espace, un « encore ouvert dans le paragraphe se ferme (habitude « "Bonjour " ») ;
+      // l'espace tapée devient l'insécable qui précède ».
+      if (last && /\s/.test(last.ch) && contiguous(last, from)) {
+        const para = chars.map((x) => x.ch).join('');
+        const open = para.lastIndexOf('«');
+        if (open > para.lastIndexOf('»') && /[^\s«]/.test(para.slice(open + 1)))
+          return /[\u00a0\u202f]/.test(last.ch) ? { start: from, text: '»' } : { start: last.pos, text: NBSP + '»' };
+      }
       const opening = !last || /[\s  ([{–—‘«]/.test(last.ch);
       if (opening) return { start: from, text: '«' + NBSP };
       if (/[  ]/.test(last.ch)) return { start: from, text: '»' };
@@ -129,6 +137,16 @@ export function correction(state: Any, from: number, text: string): { start: num
     default:
       return null;
   }
+}
+
+/** Position du caractère `text` qui vient d'être tapé en `from` (ou null s'il est introuvable). */
+function typedAt(state: Any, from: number, text: string): number | null {
+  const doc = state.doc;
+  const at = (p: number) => p >= 0 && p + 1 <= doc.content.size && doc.textBetween(p, p + 1, '', '') === text;
+  const sel = state.selection;
+  if (sel.empty && sel.from - 1 >= from && at(sel.from - 1)) return sel.from - 1;
+  for (let p = from; p <= from + 4; p++) if (at(p)) return p;
+  return null;
 }
 
 const done = new WeakSet<object>();
@@ -160,7 +178,17 @@ export function attachTypography(ed: Any): boolean {
         if (!c) return false;
         // 1) le caractère tapé, normalement ; 2) la correction, dans un groupe d'historique à part.
         view.dispatch(state.tr.insertText(text, from, to));
-        const tr = view.state.tr.insertText(c.text, c.start, from + 1);
+        // Le caractère n'est pas toujours en `from` : SuperDoc ouvre un nouveau « run » (paragraphe vide,
+        // gras / italique qui vient de changer) et le texte tombe une ou deux positions plus loin. On le
+        // retrouve (juste avant le curseur), sinon la correction s'ajoutait à côté de lui (« "Bonjour »).
+        const at = typedAt(view.state, from, text);
+        if (at === null) return true;
+        const doc = view.state.doc;
+        // caractères d'avant remplacés aussi (… – espace devant « ? ») : inchangés et au même endroit
+        const before = state.doc.textBetween(c.start, from, '', '');
+        if (c.start < from && (at < from || doc.textBetween(c.start, from, '', '') !== before)) return true;
+        const tr = view.state.tr.insertText(c.text, at, at + 1);
+        if (c.start < from) tr.delete(c.start, from);
         tr.setMeta(HIST_CLOSE, true);
         view.dispatch(tr);
         return true;

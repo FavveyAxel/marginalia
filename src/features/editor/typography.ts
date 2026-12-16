@@ -77,7 +77,27 @@ function trailingToken(chars: Ch[]): string {
 }
 
 /** Calcule la correction pour `text` tapé en `from` : [début à remplacer, remplacement] ou null. */
-export function correction(state: Any, from: number, text: string): { start: number; text: string } | null {
+export interface Correction {
+  start: number;
+  text: string;
+  /** » fermant tapé après une espace : redevient « si la frappe suivante colle (citation imbriquée). */
+  provisional?: boolean;
+}
+
+/** Un « reste ouvert avant `from` dans le paragraphe (guillemets imbriqués comptés), et du texte le suit. */
+function quoteOpen(doc: Any, from: number): boolean {
+  const cs = charsBefore(doc, from, 6000);
+  let depth = 0;
+  for (const c of cs) {
+    if (c.ch === '«') depth++;
+    else if (c.ch === '»' && depth > 0) depth--;
+  }
+  if (depth <= 0) return false;
+  for (let i = cs.length - 1; i >= 0; i--) if (!/\s/.test(cs[i].ch)) return cs[i].ch !== '«';
+  return false;
+}
+
+export function correction(state: Any, from: number, text: string): Correction | null {
   if (text.length !== 1) return null;
   const chars = charsBefore(state.doc, from);
   const last = chars[chars.length - 1];
@@ -108,13 +128,10 @@ export function correction(state: Any, from: number, text: string): { start: num
     case '"': {
       if (inCode(state, from)) return null;
       // Après une espace, un « encore ouvert dans le paragraphe se ferme (habitude « "Bonjour " ») ;
-      // l'espace tapée devient l'insécable qui précède ».
-      if (last && /\s/.test(last.ch) && contiguous(last, from)) {
-        const para = chars.map((x) => x.ch).join('');
-        const open = para.lastIndexOf('«');
-        if (open > para.lastIndexOf('»') && /[^\s«]/.test(para.slice(open + 1)))
-          return /[\u00a0\u202f]/.test(last.ch) ? { start: from, text: '»' } : { start: last.pos, text: NBSP + '»' };
-      }
+      // l'espace tapée devient l'insécable qui précède ». Provisoire : si la frappe suivante colle au
+      // guillemet (« dit "non" »), c'était une citation dans la citation, et il redevient ouvrant.
+      if (last && /\s/.test(last.ch) && contiguous(last, from) && quoteOpen(state.doc, from))
+        return /[\u00a0\u202f]/.test(last.ch) ? { start: from, text: '»', provisional: true } : { start: last.pos, text: NBSP + '»', provisional: true };
       const opening = !last || /[\s  ([{–—‘«]/.test(last.ch);
       if (opening) return { start: from, text: '«' + NBSP };
       if (/[  ]/.test(last.ch)) return { start: from, text: '»' };
@@ -151,6 +168,12 @@ function typedAt(state: Any, from: number, text: string): number | null {
 
 const done = new WeakSet<object>();
 const HIST_CLOSE = 'closeHistory$';
+/** Dernier » provisoire posé, par vue (valable tant que le document n'a pas changé). */
+const pending = new WeakMap<object, { doc: Any; start: number; end: number; text: string; reopen: string }>();
+/** Ferme le groupe d'annulation courant (transaction vide marquée) : l'étape suivante est à part. */
+function closeGroup(view: Any): void {
+  view.dispatch(view.state.tr.setMeta(HIST_CLOSE, true));
+}
 
 /** Installe la typographie sur un éditeur SuperDoc (idempotent). */
 export function attachTypography(ed: Any): boolean {
@@ -158,43 +181,86 @@ export function attachTypography(ed: Any): boolean {
   const PluginCtor = ed.state.plugins[0].constructor;
   const plugin = new PluginCtor({
     props: {
+      // Paragraphe vide d'une liste : la frappe y passe par une mutation du DOM sans handleTextInput (le
+      // premier guillemet d'un élément de liste restait droit). La touche est alors traitée ici.
+      handleKeyPress(view: Any, event: KeyboardEvent) {
+        const k = event.key;
+        if (!enabled || view.composing || event.isComposing || k.length !== 1 || event.ctrlKey || event.metaKey || event.altKey) return false;
+        const { $from, empty, from } = view.state.selection;
+        if (!empty || $from.parent.content.size !== 0) return false;
+        return input(view, from, from, k);
+      },
       handleTextInput(view: Any, from: number, to: number, text: string) {
-        if (!enabled || view.composing || text.length !== 1) return false;
-        const state = view.state;
-        if (!state.selection.empty || from !== to) return false;
-        // « Espace après un guillemet ouvrant » : déjà insérée → on l'avale.
-        if (text === ' ') {
-          const cs = charsBefore(state.doc, from, 2);
-          const l = cs[cs.length - 1];
-          if (l && l.ch === NBSP && cs[cs.length - 2]?.ch === '«' && l.pos + 1 === from) return true;
-        }
-        if (inCode(state, from) && text !== ' ') return false;
-        let c: ReturnType<typeof correction>;
-        try {
-          c = correction(state, from, text);
-        } catch {
-          return false;
-        }
-        if (!c) return false;
-        // 1) le caractère tapé, normalement ; 2) la correction, dans un groupe d'historique à part.
-        view.dispatch(state.tr.insertText(text, from, to));
-        // Le caractère n'est pas toujours en `from` : SuperDoc ouvre un nouveau « run » (paragraphe vide,
-        // gras / italique qui vient de changer) et le texte tombe une ou deux positions plus loin. On le
-        // retrouve (juste avant le curseur), sinon la correction s'ajoutait à côté de lui (« "Bonjour »).
-        const at = typedAt(view.state, from, text);
-        if (at === null) return true;
-        const doc = view.state.doc;
-        // caractères d'avant remplacés aussi (… – espace devant « ? ») : inchangés et au même endroit
-        const before = state.doc.textBetween(c.start, from, '', '');
-        if (c.start < from && (at < from || doc.textBetween(c.start, from, '', '') !== before)) return true;
-        const tr = view.state.tr.insertText(c.text, at, at + 1);
-        if (c.start < from) tr.delete(c.start, from);
-        tr.setMeta(HIST_CLOSE, true);
-        view.dispatch(tr);
-        return true;
+        return input(view, from, to, text);
       },
     },
   });
+  function input(view: Any, from: number, to: number, text: string): boolean {
+    if (!enabled || view.composing || text.length !== 1) return false;
+    const state = view.state;
+    if (!state.selection.empty || from !== to) return false;
+    // « » » provisoire juste avant le curseur, et la frappe colle : guillemet ouvrant d'une citation imbriquée
+    const pend = pending.get(view);
+    pending.delete(view);
+    if (pend && pend.doc === state.doc && pend.end === from && /[\p{L}\p{N}([{‘“]/u.test(text)) {
+      closeGroup(view);
+      view.dispatch(state.tr.insertText(text, from, to));
+      const at = typedAt(view.state, from, text);
+      if (at !== null && view.state.doc.textBetween(pend.start, pend.end, '', '') === pend.text) {
+        view.dispatch(view.state.tr.insertText(pend.reopen, pend.start, pend.end));
+      }
+      closeGroup(view);
+      return true;
+    }
+    // « Espace après un guillemet ouvrant » : déjà insérée → on l'avale.
+    if (text === ' ') {
+      const cs = charsBefore(state.doc, from, 2);
+      const l = cs[cs.length - 1];
+      if (l && l.ch === NBSP && cs[cs.length - 2]?.ch === '«' && l.pos + 1 === from) return true;
+    }
+    if (inCode(state, from) && text !== ' ') return false;
+    let c: Correction | null;
+    try {
+      c = correction(state, from, text);
+    } catch {
+      return false;
+    }
+    if (!c) return false;
+    // 1) le caractère tapé, normalement ; 2) la correction, dans un groupe d'historique à part
+    // (⌘Z rend le caractère tapé, comme Word). Fermeture provisoire : un seul groupe pour les deux
+    // (⌘Z rend l'état d'avant la touche, sans guillemet droit isolé).
+    if (c.provisional) closeGroup(view);
+    view.dispatch(state.tr.insertText(text, from, to));
+    // Le caractère n'est pas toujours en `from` : SuperDoc ouvre un nouveau « run » (paragraphe vide,
+    // gras / italique qui vient de changer) et le texte tombe une ou deux positions plus loin. On le
+    // retrouve (juste avant le curseur), sinon la correction s'ajoutait à côté de lui (« "Bonjour »).
+    const at = typedAt(view.state, from, text);
+    if (at === null) return true;
+    const doc = view.state.doc;
+    // caractères d'avant remplacés aussi (… – espace devant « ? ») : inchangés et au même endroit
+    const before = state.doc.textBetween(c.start, from, '', '');
+    if (c.start < from && (at < from || doc.textBetween(c.start, from, '', '') !== before)) return true;
+    const tr = view.state.tr.insertText(c.text, at, at + 1);
+    if (c.start < from) tr.delete(c.start, from);
+    if (!c.provisional) tr.setMeta(HIST_CLOSE, true);
+    view.dispatch(tr);
+    if (c.provisional) {
+      closeGroup(view);
+      // « » » posé : de c.start (ou de la position du caractère tapé) jusqu'au curseur
+      const start = c.start < from ? c.start : at;
+      const end = view.state.selection.from;
+      const shown = view.state.doc.textBetween(start, end, '', '');
+      if (shown === c.text)
+        pending.set(view, {
+          doc: view.state.doc,
+          start,
+          end,
+          text: shown,
+          reopen: c.start < from ? ' «' + NBSP : '«' + NBSP,
+        });
+    }
+    return true;
+  }
   ed.registerPlugin(plugin);
   done.add(ed);
   return true;

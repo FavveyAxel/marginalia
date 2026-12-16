@@ -139,6 +139,41 @@ try {
   await page.keyboard.press('Control+z');
   check('Cmd+Z après « en début de paragraphe : le guillemet tapé reste', (await lastPara()) === '"', vis(await lastPara()));
 
+  // Citations imbriquées : un guillemet tapé après une espace ne ferme que provisoirement le « ouvert ;
+  // si la frappe suivante colle au guillemet, c'est une citation dans la citation.
+  const N = '\u00a0';
+  await newPara();
+  await type(`"Il m'a dit "non" hier."`, 40);
+  check('citation imbriquée : « Il m’a dit « non » hier. »', (await lastPara()) === `«${N}Il m’a dit «${N}non${N}» hier.${N}»`, vis(await lastPara()));
+  await newPara();
+  await type('"Il part. "Reviens"', 40);
+  check('seconde citation ouverte dans la première : « Il part. « Reviens »', (await lastPara()) === `«${N}Il part. «${N}Reviens${N}»`, vis(await lastPara()));
+  await newPara();
+  await type('"Descartes écrit : "je pense" "', 40);
+  check('fermeture après une citation imbriquée et une espace', (await lastPara()) === `«${N}Descartes écrit${N}: «${N}je pense${N}»${N}»`, vis(await lastPara()));
+  await newPara();
+  const LONG = 'Une phrase assez longue pour dépasser la fenêtre de lecture du paragraphe, '.repeat(3);
+  await type(`"${LONG}fin "`, 2);
+  check('citation de plus de 160 caractères : le guillemet après l’espace la ferme', (await lastPara()) === `«${N}${LONG}fin${N}»`, vis((await lastPara()).slice(-20)));
+  // Annulation, pas à pas
+  await newPara();
+  await type('"Bonjour "', 40);
+  await page.keyboard.press('Control+z');
+  check('⌘Z après la fermeture : retour à l’état d’avant la touche (pas de guillemet droit)', (await lastPara()) === `«${N}Bonjour `, vis(await lastPara()));
+  await newPara();
+  await type('"Il dit "n', 40);
+  await page.keyboard.press('Control+z');
+  check('⌘Z après la réouverture : retour à « … » fermé provisoirement', (await lastPara()) === `«${N}Il dit${N}»`, vis(await lastPara()));
+  await page.keyboard.press('Control+z');
+  check('second ⌘Z : retour à l’état d’avant le guillemet', (await lastPara()) === `«${N}Il dit `, vis(await lastPara()));
+  // Premier guillemet d'un élément de liste
+  await newPara();
+  await page.evaluate(() => window.__ed.engine().toggleList('bullet'));
+  await page.waitForTimeout(200);
+  await type('"Point"', 40);
+  check('premier guillemet d’un élément de liste', (await lastPara()) === `«${N}Point${N}»`, vis(await lastPara()));
+  await page.evaluate(() => window.__ed.engine().toggleList('bullet'));
+
   // Annulation : ⌘Z juste après une correction n'annule que la correction
   await newPara();
   await type('Fin...');
@@ -227,6 +262,56 @@ try {
   const rn = (t.match(/renard/g) ?? []).length;
   check('Tout remplacer = une seule étape d’annulation', rn === 1, `${rn} « renard » restant(s) : ${t}`);
   void nBefore;
+
+  // ── Rechercher dans un long écrit : chaque occurrence atteinte est VISIBLE à l'écran ──
+  {
+    await page.keyboard.press('Escape');
+    const PHRASE = 'La philosophie ne commence pas avec l’étonnement seulement, elle commence avec la question que l’on se pose à soi-même lorsque l’habitude se défait. ';
+    const ps = [];
+    for (let k = 0; k < 120; k++) ps.push(`<p>${PHRASE.repeat(4)}${k % 15 === 14 ? ` ZORGLUB${(k + 1) / 15}` : ''}</p>`);
+    const dl = await page.evaluate(async (html) => (await import('/src/features/editor/api.ts')).createDraft({ title: 'Long', html }), ps.join(''));
+    await page.evaluate((id) => window.__store.getState().navigate({ name: 'write', draftId: id }), dl.id);
+    await page.waitForFunction((t) => document.querySelector('.ed-engine-in') && window.__ed?.engine()?.plainText().includes('ZORGLUB8'), null, { timeout: 60000 });
+    await page.waitForTimeout(1500);
+    /** La k-ième occurrence (1…8) est peinte entièrement dans la zone visible de .ed-scroll. */
+    const shown = (k) =>
+      page.evaluate((k) => {
+        const ed = window.__ed.engine().debugEditor().editor;
+        let pos = -1;
+        ed.state.doc.descendants((n, p) => {
+          if (pos >= 0) return false;
+          if (n.isText && n.text.includes(`ZORGLUB${k}`)) pos = p + n.text.indexOf(`ZORGLUB${k}`);
+          return true;
+        });
+        const sc = document.querySelector('.ed-scroll').getBoundingClientRect();
+        for (const el of document.querySelectorAll('.ed-engine [data-pm-start]')) {
+          if (el.closest('.ProseMirror') || el.children.length) continue;
+          const a = +el.dataset.pmStart;
+          const b = +el.dataset.pmEnd;
+          if (!(a <= pos && pos < b)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.top >= sc.top - 2 && r.bottom <= sc.bottom + 2) return true;
+        }
+        return false;
+      }, k);
+    await page.evaluate(() => window.__ed.engine().focus());
+    await page.keyboard.press('Control+f');
+    await page.waitForSelector('[data-find="bar"]');
+    await page.fill('[data-find="query"]', 'ZORGLUB');
+    await page.waitForTimeout(1200);
+    const seen = [await shown(1)];
+    for (let k = 2; k <= 8; k++) {
+      await page.keyboard.press('Enter');
+      await page.waitForTimeout(900);
+      seen.push(await shown(k));
+    }
+    check('rechercher, long écrit : la première occurrence (loin dans le texte) est visible', seen[0], JSON.stringify(seen));
+    check('rechercher, long écrit : Entrée amène chaque occurrence suivante à l’écran (8)', seen.every(Boolean), JSON.stringify(seen));
+    await page.keyboard.press('Shift+Enter');
+    await page.waitForTimeout(900);
+    check('rechercher, long écrit : Maj+Entrée ramène la précédente à l’écran', await shown(7), await count());
+    await page.keyboard.press('Escape');
+  }
   await page.screenshot({ path: path.join(ROOT, 'shots/editor-typo-find.png') }).catch(() => {});
 } catch (e) {
   check('exécution du test', false, String(e).slice(0, 400));

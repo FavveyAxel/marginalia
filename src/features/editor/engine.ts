@@ -244,6 +244,8 @@ export interface DocEngine {
   undo(): void;
   redo(): void;
   goTo(pos: number): void;
+  /** Fait défiler jusqu'à la position (même sur une page pas encore peinte d'un long écrit). */
+  reveal(pos: number, block?: 'center' | 'start'): Promise<boolean>;
   /** Lecture seule (garde-fou G2 à l'ouverture). */
   setEditable(on: boolean): void;
   focus(): void;
@@ -742,19 +744,43 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
     }
   };
   document.addEventListener('keydown', onStoryKey, true);
-  // Ouverture d'une note : SuperDoc la fait défiler au centre avec scrollIntoView, qui fait aussi
-  // défiler `.super-editor` (overflow: hidden). Ce décalage-là, l'utilisateur ne peut pas le rattraper :
-  // le haut de la page restait masqué, même après la note. Seul `.ed-scroll` doit défiler.
-  const onInnerScroll = (e: Event) => {
-    const el = e.target as HTMLElement | null;
-    if (!el || el === host || typeof el.classList?.contains !== 'function' || !el.classList.contains('super-editor')) return;
-    if (el.scrollTop) el.scrollTop = 0;
-    if (el.scrollLeft) el.scrollLeft = 0;
-  };
-  host.addEventListener('scroll', onInnerScroll, true);
   const onStoryFocus = () => syncStory();
   document.addEventListener('focusin', onStoryFocus, true);
   for (const ev of INPUT_EVENTS) document.addEventListener(ev, onStoryFocus, true);
+  // Défilement vers une position. Une page pas encore peinte (long écrit) : SuperDoc calcule sa place
+  // sans le zoom et vise une autre page, qui ne se monte jamais (« Page n failed to mount ») ; la
+  // recherche ou le plan semblaient alors sans effet, ou ramenaient en haut. La place de la page est
+  // mesurée ici sur les pages peintes, puis SuperDoc fait le reste une fois la page montée.
+  const reveal = async (pos: number, block: 'center' | 'start' = 'center', behavior: ScrollBehavior = 'auto'): Promise<boolean> => {
+    const pe = pres();
+    if (!pe || destroyed) return false;
+    try {
+      if (pe.scrollToPosition?.(pos, { block, behavior, ifNeeded: block === 'center' })) return true;
+    } catch {
+      /* mise en page indisponible */
+    }
+    const pages: Any[] = pe.getPages?.() ?? [];
+    const idx = pages.findIndex((p) => (p?.fragments ?? []).some((f: Any) => f?.pmStart != null && f?.pmEnd != null && pos >= f.pmStart && pos <= f.pmEnd));
+    const sc = host.closest('.ed-scroll') as HTMLElement | null;
+    if (idx < 0 || !sc) return false;
+    const mounted = Array.from(host.querySelectorAll<HTMLElement>('.superdoc-page[data-page-index]'))
+      .map((el) => ({ i: Number(el.dataset.pageIndex), r: el.getBoundingClientRect() }))
+      .filter((x) => Number.isFinite(x.i))
+      .sort((a, b) => a.i - b.i);
+    if (!mounted.length) return false;
+    let stride = 0;
+    for (let k = 1; k < mounted.length && !stride; k++) if (mounted[k].i === mounted[k - 1].i + 1) stride = mounted[k].r.top - mounted[k - 1].r.top;
+    if (!stride) stride = mounted[0].r.height + 16;
+    const ref = mounted.reduce((a, b) => (Math.abs(b.i - idx) < Math.abs(a.i - idx) ? b : a));
+    sc.scrollTop += ref.r.top + (idx - ref.i) * stride - sc.getBoundingClientRect().top;
+    const t0 = performance.now();
+    while (!host.querySelector(`.superdoc-page[data-page-index="${idx}"]`) && performance.now() - t0 < 2000) await new Promise((r) => requestAnimationFrame(r));
+    try {
+      return !!pe.scrollToPosition?.(pos, { block, behavior });
+    } catch {
+      return false;
+    }
+  };
   const body_ = () => body();
   // Correcteur (spell/) : configuration conservée pour la réappliquer après une réouverture ;
   // le correcteur natif de Chromium est coupé quand le nôtre est actif (pas de double soulignement).
@@ -2071,15 +2097,34 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
     // ── Insertion ──
     insertFootnote() {
       touched = true;
-      const ed = body();
-      if (!ed) return false;
-      caretIntoRun(ed);
-      try {
-        return !!ed.commands.insertFootnote();
-      } catch (e) {
-        console.error(e);
-        return false;
+      const insert = (): boolean => {
+        const ed = body();
+        if (!ed) return false;
+        caretIntoRun(ed);
+        try {
+          return !!ed.commands.insertFootnote();
+        } catch (e) {
+          console.error(e);
+          return false;
+        }
+      };
+      // Pendant la saisie d'une note : aucune nouvelle note n'était créée et le texte suivant partait
+      // dans la note ouverte. On la referme, puis la nouvelle note est appelée au curseur du corps
+      // (une fois la sortie de SuperDoc terminée : appelée tout de suite, l'insertion était perdue).
+      syncStory();
+      if (storyEd) {
+        try {
+          pres()?.exitActiveStorySurface?.();
+        } catch (e) {
+          console.warn('note', e);
+        }
+        syncStory();
+        requestAnimationFrame(() => {
+          if (!destroyed && !insert()) console.warn('note : insertion impossible');
+        });
+        return true;
       }
+      return insert();
     },
     insertCitation(quote, note) {
       touched = true;
@@ -2647,10 +2692,11 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
       } catch {
         /* position hors texte */
       }
-      const pe = pres();
-      if (pe?.scrollToPositionAsync) pe.scrollToPositionAsync(inside, { block: 'start', behavior: 'smooth' });
-      else if (pe?.scrollToPosition) pe.scrollToPosition(inside, { block: 'start', behavior: 'smooth' });
+      void reveal(inside, 'start', 'smooth');
       ed.view.focus();
+    },
+    reveal(pos, block) {
+      return reveal(pos, block);
     },
     setEditable(on) {
       try {
@@ -2668,7 +2714,6 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
       document.removeEventListener('keydown', onKeySync, true);
       document.removeEventListener('keydown', onStoryKey, true);
       document.removeEventListener('focusin', onStoryFocus, true);
-      host.removeEventListener('scroll', onInnerScroll, true);
       for (const ev of INPUT_EVENTS) document.removeEventListener(ev, onStoryFocus, true);
       storyEd?.off?.('transaction', onStoryTr);
       storyEd = null;

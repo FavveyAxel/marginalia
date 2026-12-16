@@ -188,12 +188,8 @@ export function StyleReview({ draft, engine, stats, onClose }: { draft: Draft; e
       return;
     }
     const pres = parts.pres;
-    const scroll = pres?.scrollToPositionAsync ?? pres?.scrollToPosition;
-    try {
-      Promise.resolve(scroll?.call(pres, a!, { block: 'center', behavior: 'smooth' })).catch(() => undefined);
-    } catch {
-      /* défilement indisponible */
-    }
+    // même sur une page pas encore peinte d'un long écrit (DocEngine.reveal)
+    void engineRef.current()?.reveal(a!).catch(() => undefined);
     parts.ed.view?.focus?.();
     setFlash(null);
     // surlignage une fois le défilement posé

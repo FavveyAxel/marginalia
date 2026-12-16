@@ -109,7 +109,7 @@ export function FindReplace({ engine: engineProp, ready }: { engine: () => DocEn
         const r = ed.commands.setSearchSession(buildQuery(q, o), { caseSensitive: o.caseSensitive, ignoreDiacritics: o.ignoreAccents });
         const matches: Any[] = r?.matches ?? [];
         setRes({ count: matches.length, index: matches.length ? 0 : -1 });
-        if (scroll && matches[0]) ed.presentationEditor?.scrollToPosition?.(matches[0].from, { block: 'center', ifNeeded: true });
+        if (scroll && matches[0]) void engine()?.reveal(matches[0].from);
       } catch (e) {
         console.error(e);
         setRes({ count: 0, index: -1 });
@@ -210,13 +210,34 @@ export function FindReplace({ engine: engineProp, ready }: { engine: () => DocEn
     const ed = editor();
     if (!ed || !res.count) return;
     const keep = document.activeElement;
+    const go = () => {
+      try {
+        const r = ed.commands[dir === 1 ? 'nextSearchMatch' : 'previousSearchMatch']();
+        if (typeof r?.activeMatchIndex === 'number') setRes((s) => ({ ...s, index: r.activeMatchIndex }));
+      } catch (e) {
+        console.error(e);
+      }
+      refocus(keep && barRef.current?.contains(keep) ? keep : findRef.current);
+    };
+    // Occurrence sur une page pas encore peinte (long écrit) : SuperDoc vise une autre page (zoom ignoré),
+    // puis recale l'écran sur un curseur périmé, en haut du document. La page de l'occurrence est donc
+    // amenée à l'écran d'abord ; SuperDoc la centre ensuite normalement.
+    let pos: number | null = null;
     try {
-      const r = ed.commands[dir === 1 ? 'nextSearchMatch' : 'previousSearchMatch']();
-      if (typeof r?.activeMatchIndex === 'number') setRes((s) => ({ ...s, index: r.activeMatchIndex }));
-    } catch (e) {
-      console.error(e);
+      // stockage de l'extension de recherche (sans nom chez SuperDoc 1.47 : « extension »)
+      const st: Any = Object.values(ed.storage ?? {}).find((v: Any) => Array.isArray(v?.searchResults) && typeof v?.activeMatchIndex === 'number');
+      const ms: Any[] = st?.searchResults ?? [];
+      if (ms.length) {
+        const n = ms.length;
+        const m = ms[((((st.activeMatchIndex ?? -1) + dir) % n) + n) % n];
+        if (typeof m?.from === 'number') pos = m.from;
+      }
+    } catch {
+      pos = null;
     }
-    refocus(keep && barRef.current?.contains(keep) ? keep : findRef.current);
+    const e = engine();
+    if (pos === null || !e) return go();
+    void e.reveal(pos).then(go, go);
   };
 
   const replaceOne = () => {

@@ -388,7 +388,74 @@ await withApp(async (page) => {
   nd = await libNotes();
   check('quitter l’écrit : les deux notes et la frappe du corps enregistrées', JSON.stringify(nd.refNotes) === JSON.stringify(['Texte complet de la première note.', 'Seconde note.']) && nd.paras.join('|').includes('ZZ') && nd.paras.join('|').includes('YY'), JSON.stringify(nd));
 
+  // bouton « Note » pendant la saisie d'une note : une seconde note, appelée au curseur du corps
+  const d3 = await page.evaluate(async () => (await import('/src/features/editor/api.ts')).createDraft({ title: 'Deux notes', html: '<p>Un deux trois.</p>', externalPath: null }));
+  await openDraft(page, d3.id);
+  await caret(page, 'Un deux trois.');
+  await page.click('.ed-toolbar [data-tb="footnote"]');
+  await page.waitForTimeout(800);
+  await page.keyboard.type('Note A.', { delay: 40 });
+  await page.waitForTimeout(300);
+  await page.click('.ed-toolbar [data-tb="footnote"]');
+  await page.waitForTimeout(800);
+  await page.keyboard.type('Note B.', { delay: 40 });
+  await page.waitForTimeout(300);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  await page.evaluate(() => window.__store.getState().navigate({ name: 'write', draftId: null }));
+  await page.waitForTimeout(2000);
+  {
+    const f = path.join(OUT, 'deux-notes.docx');
+    fs.writeFileSync(f, await readLib(page, d3.id));
+    const n3 = inspectDocx(f);
+    check('bouton « Note » dans une note : seconde note créée, chacune avec son texte', JSON.stringify(n3.refNotes) === JSON.stringify(['Note A.', 'Note B.']), JSON.stringify(n3.refNotes));
+  }
   await page.setViewportSize({ width: 1440, height: 900 });
+
+  // ── 10. Plan : le titre visé est VISIBLE à l'écran (pas seulement le curseur), écrit long et court ──
+  const PHRASE = 'La philosophie ne commence pas avec l’étonnement seulement, elle commence avec la question que l’on se pose à soi-même lorsque l’habitude se défait. ';
+  const draftOf = (paras) => {
+    const ps = [];
+    for (let k = 0; k < paras; k++) {
+      if (k === 0) ps.push('<h1>Premier titre</h1>');
+      if (k === Math.floor(paras / 2)) ps.push('<h1>Titre du MILIEU</h1>');
+      ps.push(`<p>${PHRASE.repeat(4)}</p>`);
+    }
+    return ps.join('') + '<h1>Dernier chapitre</h1><p>Texte final.</p>';
+  };
+  /** Texte peint (hors ProseMirror caché) entièrement dans la zone visible de .ed-scroll. */
+  const shown = (needle) =>
+    page.evaluate((needle) => {
+      const sc = document.querySelector('.ed-scroll').getBoundingClientRect();
+      const w = document.createTreeWalker(document.querySelector('.ed-engine'), NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = w.nextNode())) {
+        if (n.parentElement.closest('.ProseMirror') || !n.data.includes(needle)) continue;
+        const r = n.parentElement.getBoundingClientRect();
+        if (r.width > 0 && r.top >= sc.top - 2 && r.bottom <= sc.bottom + 2) return true;
+      }
+      return false;
+    }, needle);
+  const innerScrolled = () => page.evaluate(() => Math.max(0, ...[...document.querySelectorAll('.ed-engine .super-editor')].map((e) => e.scrollTop)));
+  for (const [label, paras] of [
+    ['long', 120],
+    ['court', 14],
+  ]) {
+    const dn = await page.evaluate(async (html) => (await import('/src/features/editor/api.ts')).createDraft({ title: 'Plan visible', html, externalPath: null }), draftOf(paras));
+    await openDraft(page, dn.id);
+    for (const [what, needle, pick] of [
+      ['dernier titre', 'Dernier chapitre', (items) => items.length - 1],
+      ['titre du milieu', 'MILIEU', (items) => items.findIndex((t) => t.includes('MILIEU'))],
+      ['premier titre', 'Premier titre', () => 0],
+    ]) {
+      const items = await page.$$eval('.ed-outline-item', (bs) => bs.map((b) => b.textContent));
+      const i = pick(items);
+      await page.locator('.ed-outline-item').nth(i).click();
+      await page.waitForTimeout(1500);
+      check(`plan, écrit ${label} : clic sur le ${what} → titre visible à l’écran`, i >= 0 && (await shown(needle)), `index ${i}, .super-editor défilé de ${await innerScrolled()} px`);
+    }
+  }
+
   check('aucune requête réseau externe', external.length === 0, external.slice(0, 3).join(', '));
 });
 

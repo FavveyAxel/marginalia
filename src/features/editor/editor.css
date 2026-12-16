@@ -522,6 +522,12 @@
 .ed-engine .superdoc {
   justify-content: safe center;
 }
+/* `.super-editor` (overflow: hidden chez SuperDoc) restait défilable par programme : scrollIntoView
+   (ouverture d'une note, aller à un titre, rechercher) le décalait, et ce décalage, l'utilisateur ne
+   pouvait pas le rattraper. « clip » : plus jamais défilé, seul `.ed-scroll` défile. */
+.ed-engine .super-editor {
+  overflow: clip !important;
+}
 .ed-engine .superdoc-page,
 .ed-engine .super-editor-page,
 .ed-engine [data-page-index] {

@@ -137,4 +137,4 @@ npm run dev:site     # http://localhost:5180
 npm run build:site   # site/dist
 ```
 
-Licence : l'éditeur s'appuie sur SuperDoc 1.47.2 (AGPL-3.0) — usage personnel.
+Licence : l'éditeur s'appuie sur SuperDoc 1.47.7 (AGPL-3.0) — usage personnel.

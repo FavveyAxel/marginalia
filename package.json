@@ -45,7 +45,7 @@
     "qrcode-generator": "^1.4.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "superdoc": "1.47.2",
+    "superdoc": "1.47.7",
     "tesseract.js": "7.0.0",
     "ts-fsrs": "5.4.2",
     "typescript": "^5.6.3",
@@ -55,7 +55,7 @@
   },
   "productName": "Marginalia",
   "overrides": {
-    "superdoc": "1.47.2",
+    "superdoc": "1.47.7",
     "ws": "^8.23.1"
   },
   "build": {

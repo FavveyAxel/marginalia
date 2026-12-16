@@ -1,6 +1,6 @@
 // ─────────────────────────────────────────────────────────────
 // Normalisation OOXML de l'export (indépendante du moteur, chaînes + JSZip) :
-// SuperDoc 1.47.2 produit dans certains cas des parties XML que Word refuserait
+// SuperDoc 1.47.7 produit dans certains cas des parties XML que Word refuserait
 // (research/9 §0). Tout export passe par `normalizeDocx` avant d'être écrit.
 //
 //  - espaces de noms : préfixes utilisés mais non déclarés (w14 des pieds de page, w15 de

@@ -808,7 +808,7 @@
   position: absolute;
   z-index: 8;
   top: 0;
-  bottom: 12px;
+  bottom: 52px; /* au-dessus du compteur de mots (bas à gauche) */
   left: 0;
   padding-top: 44px;
   border-radius: 0 var(--radius-lg) var(--radius-lg) 0;

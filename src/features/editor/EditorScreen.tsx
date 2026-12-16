@@ -1171,36 +1171,61 @@ function Editor({ draft }: { draft: Draft }) {
   }, [phase, zoomFit, zoom, extractsOpen, comments.colW, comments.columnOn]);
 
   // Plan replié automatiquement : une languette le rouvre EN SUPERPOSITION (il ne pousse pas la page, le zoom ne
-  // change pas). Il reste ouvert jusqu'à ce qu'on le ferme (languette, Échap, clic dans la page) : un clic sur un
-  // titre saute au titre, et on garde le plan sous la main (naviguer, déplacer des sections). Il se referme tout
-  // seul seulement quand la fenêtre s'élargit assez pour qu'il reprenne sa place.
+  // change pas). Il reste ouvert pour naviguer au clavier et déplacer des sections ; il se referme :
+  // par la languette, Échap (une pression = le plan d'abord, rien d'autre), un clic dans la page, un clic sur un
+  // titre (la cible du saut serait sinon dessous), dès qu'on tape dans le texte, à l'ouverture de la recherche,
+  // et en entrant en mode concentration ou machine à écrire. Il reprend sa place, et la languette disparaît,
+  // quand la fenêtre s'élargit assez ; un plan ouvert à la main n'est jamais refermé en rétrécissant.
   const [outlinePop, setOutlinePop] = useState(false);
+  const modeOn = focusMode || typewriterOn;
   useEffect(() => {
-    if (!foldState.fold) setOutlinePop(false);
-  }, [foldState.fold]);
-  const popOpen = foldState.fold && outlinePop;
+    if (!foldState.fold || modeOn) setOutlinePop(false);
+  }, [foldState.fold, modeOn]);
+  const popOpen = foldState.fold && outlinePop && !modeOn;
   useEffect(() => {
     if (!popOpen) return;
     const root = rootRef.current;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      // Composition (IME) : Échap annule la composition, pas le plan.
+      if (e.isComposing || e.keyCode === 229) return;
       const t = e.target as Element | null;
-      // Phase de capture : le moteur consomme Échap dans le texte. On ne répond que depuis le plan, la languette ou la page.
       if (!t?.closest?.('.ed-outline, .ed-outline-tab, .ProseMirror')) return;
-      const inside = !!t.closest('.ed-outline');
-      setOutlinePop(false);
-      if (inside) (root?.querySelector('.ed-outline-tab') as HTMLElement | null)?.focus();
+      const inPage = !!t.closest('.ProseMirror');
+      if (e.key === 'Escape') {
+        // Phase de capture : le moteur consomme Échap dans le texte. Depuis la page, le plan se ferme SEUL
+        // (la note de bas de page, elle, se ferme à la pression suivante).
+        if (inPage) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        setOutlinePop(false);
+        if (!inPage) (root?.querySelector('.ed-outline-tab') as HTMLElement | null)?.focus();
+        return;
+      }
+      // Frappe dans le texte : le début de ligne et le curseur seraient sous le plan.
+      if (inPage && !e.ctrlKey && !e.metaKey && !e.altKey && (e.key.length === 1 || e.key === 'Backspace' || e.key === 'Delete' || e.key === 'Enter')) setOutlinePop(false);
     };
     const onDown = (e: PointerEvent) => {
       const t = e.target as Element | null;
       if (t?.closest?.('.ed-outline, .ed-outline-tab')) return;
       if (t?.closest?.('.ed-center')) setOutlinePop(false);
     };
+    const onClick = (e: MouseEvent) => {
+      // Clic de souris sur un titre : on saute, puis le plan se referme pour laisser voir la cible (Entrée au clavier : il reste).
+      if (e.detail > 0 && (e.target as Element | null)?.closest?.('.ed-outline-item')) setOutlinePop(false);
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      if ((e.target as Element | null)?.closest?.('.ed-find')) setOutlinePop(false);
+    };
     window.addEventListener('keydown', onKey, true);
     document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('click', onClick);
+    document.addEventListener('focusin', onFocusIn);
     return () => {
       window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('click', onClick);
+      document.removeEventListener('focusin', onFocusIn);
     };
   }, [popOpen]);
 
@@ -1422,7 +1447,7 @@ function Editor({ draft }: { draft: Draft }) {
       </Popover>
 
       <div className="ed-body">
-        {foldState.fold && phase === 'ready' && (
+        {foldState.fold && phase === 'ready' && !modeOn && (
           <button
             className={`ed-outline-tab ${popOpen ? 'open' : ''}`}
             onClick={() => setOutlinePop((v) => !v)}

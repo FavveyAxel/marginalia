@@ -92,6 +92,31 @@ await withApp(5455, async (page, errors) => {
       };
     });
   const same = (a, b) => a.zoom === b.zoom && Math.abs(a.pl - b.pl) <= 1 && Math.abs(a.pt - b.pt) <= 1;
+  // Saut par clic sur le dernier titre : le plan se referme, la cible est visible et rien ne la recouvre.
+  const jumpCheck = async (tag) => {
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(500);
+    const rowsTxt = await page.$$eval('.ed-outline-item', (els) => els.map((e) => e.textContent.trim()));
+    const target = rowsTxt[rowsTxt.length - 1];
+    await page.locator('.ed-outline-item', { hasText: target }).last().click();
+    await page.waitForTimeout(900);
+    const st = await ovState();
+    const hit = await page.evaluate((target) => {
+      const w = document.createTreeWalker(document.querySelector('.superdoc-page'), NodeFilter.SHOW_TEXT);
+      let n, r = null;
+      while ((n = w.nextNode())) { const i = n.data.indexOf(target.slice(0, 8)); if (i >= 0) { const g = document.createRange(); g.setStart(n, i); g.setEnd(n, i + 1); r = g.getBoundingClientRect(); break; } }
+      if (!r) return null;
+      const sc = document.querySelector('.ed-scroll').getBoundingClientRect();
+      const el = document.elementFromPoint(r.left + 1, r.top + r.height / 2);
+      return { x: Math.round(r.left), y: Math.round(r.top), inView: r.left >= sc.left && r.right <= sc.right && r.top >= sc.top && r.bottom <= sc.bottom, covered: !!el?.closest('.ed-outline, .ed-outline-tab') };
+    }, target);
+    ok(st.current === target && !st.shown && st.expanded === 'false', `${tag} : un clic sur un titre saute au titre puis referme le plan`, `${st.current}`);
+    ok(hit && hit.inView && !hit.covered, `${tag} : la cible du saut (« ${target} ») est visible et non recouverte`, JSON.stringify(hit));
+    // La frappe suivante atterrit dans la page, au début de la ligne visée.
+    await page.keyboard.type('x');
+    await page.keyboard.press('Backspace');
+    return st;
+  };
   for (const [w, h] of [[1280, 720], [1366, 768]]) {
     await page.setViewportSize({ width: w, height: h });
     await page.waitForTimeout(1300);
@@ -103,13 +128,69 @@ await withApp(5455, async (page, errors) => {
     const b = await ovState();
     ok(b.shown && b.overlay && b.expanded === 'true' && b.rows >= 7 && b.st >= 7, `${tag} : ouvert, le plan est superposé avec ses lignes et ses statuts`, JSON.stringify({ rows: b.rows, st: b.st, overlay: b.overlay }));
     ok(same(a, b), `${tag} : la page ne bouge pas et le zoom ne change pas à l’ouverture`, `${a.zoom}→${b.zoom} %, ${a.pl},${a.pt}→${b.pl},${b.pt}`);
-    const rowsTxt = await page.$$eval('.ed-outline-item', (els) => els.map((e) => e.textContent.trim()));
-    const target = rowsTxt[rowsTxt.length - 1];
-    await page.locator('.ed-outline-item', { hasText: target }).last().click();
-    await page.waitForTimeout(800);
-    const c = await ovState();
-    ok(c.current === target && c.shown && c.expanded === 'true', `${tag} : un clic sur un titre saute au titre, le plan reste ouvert`, `${c.current}`);
-    ok(same(a, { ...c, pt: a.pt }) , `${tag} : le saut ne change ni le zoom ni la position horizontale de la page`, `${c.zoom} %, ${c.pl}`);
+    // Entrée au clavier sur une ligne : le plan reste ouvert (navigation au clavier).
+    await page.locator('.ed-outline-item').first().focus();
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(500);
+    ok((await ovState()).shown, `${tag} : Entrée sur un titre saute sans refermer le plan (navigation au clavier)`);
+    // Le compteur de mots, en bas à gauche, reste cliquable plan ouvert.
+    const cnt = await page.evaluate(() => {
+      const b = document.querySelector('.ed-count');
+      const r = b.getBoundingClientRect();
+      const el = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return { covered: !(el === b || b.contains(el)), el: el?.className?.toString?.() };
+    });
+    ok(!cnt.covered, `${tag} : plan ouvert, le compteur de mots n’est pas recouvert`, JSON.stringify(cnt));
+    // La languette passe sous la recherche seulement si le plan est refermé : ouvrir la recherche referme le plan.
+    await page.keyboard.press('Control+KeyF');
+    await page.waitForSelector('.ed-find', { timeout: 3000 }).catch(() => {});
+    await page.waitForTimeout(400);
+    const fnd = await page.evaluate(() => {
+      const t = document.querySelector('.ed-outline-tab').getBoundingClientRect();
+      const el = document.elementFromPoint(t.left + t.width / 2, t.top + t.height / 2);
+      return { tabHit: !!el?.closest('.ed-outline-tab'), open: !!document.querySelector('.ed-outline') && getComputedStyle(document.querySelector('.ed-outline')).display !== 'none' };
+    });
+    ok(fnd.tabHit && !fnd.open, `${tag} : la recherche referme le plan et la languette reste atteignable`, JSON.stringify(fnd));
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    // Échap pendant une composition (IME) ne ferme pas le plan.
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(300);
+    await page.evaluate(() => window.__ed.engine().focus());
+    await page.evaluate(() => {
+      const pm = document.querySelector('.ProseMirror');
+      pm.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(300);
+    ok((await ovState()).shown, `${tag} : Échap pendant une composition ne ferme pas le plan`);
+    // Frappe dans le texte : le plan se referme.
+    await page.keyboard.type('a');
+    await page.waitForTimeout(300);
+    ok(!(await ovState()).shown, `${tag} : taper dans le texte referme le plan`);
+    await page.keyboard.press('Backspace');
+    // Modes concentration et machine à écrire : le plan se referme et la languette disparaît.
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(300);
+    await page.keyboard.press('Control+Shift+KeyF');
+    await page.waitForTimeout(600);
+    const fm = await page.evaluate(() => ({ tab: !!document.querySelector('.ed-outline-tab'), ol: getComputedStyle(document.querySelector('.ed-outline')).display, pop: document.querySelector('.ed-root').classList.contains('ed-outline-pop'), focus: document.querySelector('.ed-root').classList.contains('ed-focus') }));
+    ok(fm.focus && !fm.tab && !fm.pop, `${tag} : le mode concentration referme le plan et masque la languette`, JSON.stringify(fm));
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(500);
+    ok((await ovState()).tab, `${tag} : la languette revient en quittant le mode concentration`);
+    // Saut par clic (dernier titre) : plan refermé, cible visible.
+    await jumpCheck(tag);
+    // Échap en deux temps depuis la page : le plan d'abord, puis le reste.
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(300);
+    await page.evaluate(() => window.__ed.engine().focus());
+    let seen = await page.evaluate(() => { window.__escSeen = 0; document.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.__escSeen++; }); return 0; });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    const two = await page.evaluate(() => window.__escSeen);
+    ok(!(await ovState()).shown && two === 0, `${tag} : Échap depuis la page ferme le plan seul (la touche n’atteint pas le reste de l’éditeur)`, `vue ${two}`);
+    await page.click('[data-testid="ed-outline-tab"]');
+    await page.waitForTimeout(300);
     await page.keyboard.press('Escape');
     await page.waitForTimeout(400);
     const d = await ovState();
@@ -204,6 +285,15 @@ await withApp(5455, async (page, errors) => {
   await page.keyboard.press('Enter');
   await page.waitForTimeout(800);
   await record('commentaires');
+  // Saut par clic avec la colonne de commentaires : la cible n'est pas sous le plan superposé.
+  for (const [w, h] of [[1280, 720], [1366, 768]]) {
+    await page.setViewportSize({ width: w, height: h });
+    await page.waitForTimeout(1300);
+    if (await page.$('[data-testid="ed-outline-tab"]')) await jumpCheck(`${w}×${h} + commentaires`);
+    else ok(false, `${w}×${h} + commentaires : languette absente`);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.waitForTimeout(700);
   await toggleSide();
   await record('commentaires + panneau');
   await page.setViewportSize({ width: 1440, height: 900 });

@@ -386,6 +386,16 @@ function Editor({ draft }: { draft: Draft }) {
     scheduleSave();
   }, [refreshUi, scheduleSave]);
 
+  // Fin de la saisie d'une note (ou d'un en-tête / pied de page) : enregistrée tout de suite.
+  const onStoryExit = useCallback(() => {
+    if (guardRef.current || seq.current === savedSeq.current) return;
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+    void save(false);
+  }, [save]);
+
   const updateSelBar = useCallback(() => {
     cancelAnimationFrame(selFrame.current);
     selFrame.current = requestAnimationFrame(() => {
@@ -447,7 +457,7 @@ function Editor({ draft }: { draft: Draft }) {
       }
       const liveBinding = binding && binding !== 'offline' ? binding : null;
       collabRef.current = liveBinding;
-      eng = await openDocEngine(hostRef.current, openData, { onChange, onSelection, onReload, collab: liveBinding });
+      eng = await openDocEngine(hostRef.current, openData, { onChange, onSelection, onReload, onStoryExit, collab: liveBinding });
       if (cancelled) {
         eng.destroy();
         return;

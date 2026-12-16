@@ -313,6 +313,82 @@ await withApp(async (page) => {
   await page.waitForTimeout(600);
   const cur = await page.evaluate(() => document.querySelector('.ed-outline-item[aria-current="location"]')?.textContent);
   check('clic sur un titre : curseur et titre courant', cur === 'Gamma', cur);
+
+  // ── 9. Note de bas de page saisie au clavier : tout est enregistré, retour au corps ──
+  // (la note est éditée par un éditeur secondaire de SuperDoc : sa frappe doit compter comme une modification)
+  const d2 = await page.evaluate(async () => (await import('/src/features/editor/api.ts')).createDraft({ title: 'Note saisie', html: '<p>Corps du texte.</p><p>Second paragraphe.</p>', externalPath: null }));
+  await openDraft(page, d2.id);
+  const libNotes = async () => {
+    const f = path.join(OUT, 'note-saisie.docx');
+    fs.writeFileSync(f, await readLib(page, d2.id));
+    return inspectDocx(f);
+  };
+  const bodyText = () => page.evaluate(() => window.__ed.engine().debugEditor().editor.state.doc.textContent);
+  const inBody = () => page.evaluate(() => document.activeElement === window.__ed.engine().debugEditor().editor.view.dom);
+  await page.setViewportSize({ width: 1440, height: 640 }); // la note, en bas de page, est hors de l'écran
+  await page.waitForTimeout(600);
+  await caret(page, 'Corps du texte.');
+  await page.evaluate(() => window.__ed.engine().insertFootnote());
+  await page.waitForTimeout(600);
+  await page.keyboard.type('Texte complet de la première note.', { delay: 70 }); // plus long que le délai d'enregistrement automatique
+  await page.waitForTimeout(400);
+  const innerScroll = await page.evaluate(() => Math.max(...[...document.querySelectorAll('.ed-engine .super-editor')].map((e) => e.scrollTop)));
+  check('note ouverte : la page ne glisse pas dans son cadre (.super-editor non défilé)', innerScroll === 0, String(innerScroll));
+  await page.waitForTimeout(2500);
+  let nd = await libNotes();
+  check('note : toute la frappe enregistrée automatiquement, sans quitter la note', nd.refNotes[0] === 'Texte complet de la première note.', JSON.stringify(nd.refNotes));
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(500);
+  check('Échap dans la note : retour au corps (focus)', await inBody());
+  await page.keyboard.type('ZZ', { delay: 40 });
+  await page.waitForTimeout(300);
+  check('Échap dans la note : la frappe suivante va dans le corps, après l’appel de note', (await bodyText()).startsWith('Corps du texte.ZZ'), await bodyText());
+  const refVisible = await page.evaluate(() => {
+    const sc = document.querySelector('.ed-scroll').getBoundingClientRect();
+    const w = document.createTreeWalker(document.querySelector('.ed-engine'), NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = w.nextNode())) {
+      if (n.parentElement.closest('.ProseMirror') || !n.data.includes('Corps')) continue;
+      const r = n.parentElement.getBoundingClientRect();
+      return r.top >= sc.top && r.bottom <= sc.bottom;
+    }
+    return false;
+  });
+  check('Échap dans la note : le passage de l’appel de note revient à l’écran', refVisible);
+  // seconde note, quittée par un clic dans le corps
+  await caret(page, 'Second paragraphe.');
+  await page.evaluate(() => window.__ed.engine().insertFootnote());
+  await page.waitForTimeout(600);
+  await page.keyboard.type('Seconde note.', { delay: 40 });
+  await page.waitForTimeout(300);
+  const pt = await page.evaluate(() => {
+    const w = document.createTreeWalker(document.querySelector('.ed-engine'), NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = w.nextNode())) {
+      if (n.parentElement.closest('.ProseMirror')) continue;
+      const i = n.data.indexOf('Second');
+      if (i < 0) continue;
+      n.parentElement.scrollIntoView({ block: 'center' }); // l'utilisateur fait défiler jusqu'au texte
+      const r = document.createRange();
+      r.setStart(n, i + 3);
+      r.setEnd(n, i + 4);
+      const b = r.getBoundingClientRect();
+      return { x: b.left, y: b.top + b.height / 2 };
+    }
+    return null;
+  });
+  await page.mouse.click(pt.x, pt.y);
+  await page.waitForTimeout(500);
+  check('clic dans le corps pendant une note : focus dans le corps', await inBody());
+  await page.keyboard.type('YY', { delay: 40 });
+  await page.waitForTimeout(300);
+  check('clic dans le corps pendant une note : la frappe va dans le corps', /SecYYond/.test(await bodyText()), await bodyText());
+  await page.evaluate(() => window.__store.getState().navigate({ name: 'write', draftId: null }));
+  await page.waitForTimeout(2000);
+  nd = await libNotes();
+  check('quitter l’écrit : les deux notes et la frappe du corps enregistrées', JSON.stringify(nd.refNotes) === JSON.stringify(['Texte complet de la première note.', 'Seconde note.']) && nd.paras.join('|').includes('ZZ') && nd.paras.join('|').includes('YY'), JSON.stringify(nd));
+
+  await page.setViewportSize({ width: 1440, height: 900 });
   check('aucune requête réseau externe', external.length === 0, external.slice(0, 3).join(', '));
 });
 

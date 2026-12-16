@@ -388,6 +388,8 @@ export interface EngineOptions {
   onSelection?: () => void;
   /** Le document vient d'être rouvert (modification de style, annulation de mise en page). */
   onReload?: () => void;
+  /** Fin d'une saisie dans un éditeur secondaire (note de bas de page ou de fin, en-tête, pied de page). */
+  onStoryExit?: () => void;
   /**
    * Travailler à plusieurs (src/features/collab/rooms.ts) : écrit partagé en direct. 'seed' : ce document
    * amorce la salle ; 'sync' : le contenu vient de la salle (Y.Doc de la copie de yjs du moteur).
@@ -679,6 +681,80 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
     const docs = sd.superdocStore?.documents;
     return docs?.[0]?.getPresentationEditor?.() ?? body()?.presentationEditor ?? null;
   };
+  // ── Éditeurs secondaires (notes de bas de page / de fin, en-têtes, pieds de page) ──
+  // SuperDoc les édite dans un éditeur à part (« session »), dont les transactions n'arrivent pas au
+  // onTransaction de la configuration : sans ce relais, seule la frappe d'avant le premier
+  // enregistrement automatique comptait, et le reste de la note était perdu. On s'abonne à l'éditeur
+  // actif dès qu'il n'est plus le corps (changement de surface, focus, touche, saisie), et la fin de
+  // la session déclenche un enregistrement.
+  let storyEd: Any = null;
+  const onStoryTr = (p: Any) => {
+    const tr = p?.transaction;
+    if (!live() || silent || !tr?.docChanged || tr.getMeta?.(VIEW_META)) return;
+    opts.onChange?.();
+  };
+  const syncStory = () => {
+    if (destroyed) return;
+    let next: Any = null;
+    try {
+      const a = pres()?.getActiveEditor?.() ?? null;
+      next = a && a !== body() && !a.isDestroyed ? a : null;
+    } catch {
+      next = null;
+    }
+    if (next === storyEd) return;
+    const had = storyEd;
+    had?.off?.('transaction', onStoryTr);
+    storyEd = next;
+    next?.on?.('transaction', onStoryTr);
+    if (had && !next) opts.onStoryExit?.();
+  };
+  const bindStories = () => {
+    storyEd = null;
+    pres()?.on?.('activeSurfaceChange', syncStory);
+  };
+  bindStories();
+  // Échap dans une note : SuperDoc n'écoute Échap que dans son conteneur, or l'éditeur de la note est
+  // monté ailleurs dans la page. La note restait ouverte et la frappe suivante y partait.
+  const onStoryKey = (e: KeyboardEvent) => {
+    if (destroyed) return;
+    syncStory();
+    if (e.key !== 'Escape' || !storyEd || e.isComposing) return;
+    const t = e.target as Element | null;
+    const dom = storyEd.view?.dom as Element | undefined;
+    if (!t || !dom || !(t === dom || dom.contains(t)) || t.closest?.('.presentation-editor')) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    try {
+      pres()?.exitActiveStorySurface?.();
+    } catch (err) {
+      console.warn('note', err);
+    }
+    syncStory();
+    if (storyEd) return;
+    // retour dans le corps, curseur à l'appel de note, ramené à l'écran (la note l'en avait fait sortir)
+    const b = body();
+    b?.view?.focus();
+    try {
+      if (b) pres()?.scrollToPosition?.(b.state.selection.from, { block: 'center', ifNeeded: true });
+    } catch {
+      /* pas de mise en page */
+    }
+  };
+  document.addEventListener('keydown', onStoryKey, true);
+  // Ouverture d'une note : SuperDoc la fait défiler au centre avec scrollIntoView, qui fait aussi
+  // défiler `.super-editor` (overflow: hidden). Ce décalage-là, l'utilisateur ne peut pas le rattraper :
+  // le haut de la page restait masqué, même après la note. Seul `.ed-scroll` doit défiler.
+  const onInnerScroll = (e: Event) => {
+    const el = e.target as HTMLElement | null;
+    if (!el || el === host || typeof el.classList?.contains !== 'function' || !el.classList.contains('super-editor')) return;
+    if (el.scrollTop) el.scrollTop = 0;
+    if (el.scrollLeft) el.scrollLeft = 0;
+  };
+  host.addEventListener('scroll', onInnerScroll, true);
+  const onStoryFocus = () => syncStory();
+  document.addEventListener('focusin', onStoryFocus, true);
+  for (const ev of INPUT_EVENTS) document.addEventListener(ev, onStoryFocus, true);
   const body_ = () => body();
   // Correcteur (spell/) : configuration conservée pour la réappliquer après une réouverture ;
   // le correcteur natif de Chromium est coupé quand le nôtre est actif (pas de double soulignement).
@@ -886,6 +962,7 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
     sd = await create(buf);
     resetDocFontHistory();
     await waitPainted();
+    bindStories();
     attachLineBreakKeys(body()); // Retour arrière / Suppr à côté d'un ↵ (src/features/editor/lineBreaks.ts)
     if (proofingCfg) applyProofing();
     stylesXml = await readStylesXml(buf).catch(() => stylesXml);
@@ -2589,6 +2666,12 @@ export async function openDocEngine(host: HTMLElement, data: ArrayBuffer, opts: 
       destroyed = true;
       for (const ev of INPUT_EVENTS) document.removeEventListener(ev, onUserInput, true);
       document.removeEventListener('keydown', onKeySync, true);
+      document.removeEventListener('keydown', onStoryKey, true);
+      document.removeEventListener('focusin', onStoryFocus, true);
+      host.removeEventListener('scroll', onInnerScroll, true);
+      for (const ev of INPUT_EVENTS) document.removeEventListener(ev, onStoryFocus, true);
+      storyEd?.off?.('transaction', onStoryTr);
+      storyEd = null;
       dropPick();
       try {
         sd.destroy();

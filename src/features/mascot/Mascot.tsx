@@ -293,6 +293,8 @@ function bubbleFor(say: Say, ctx: Ctx, who?: string, charId: CharId = 'brain'): 
 }
 
 const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+/** Sans entrée (souris, clavier) pendant ce délai, fenêtre visible : il se fige au repos et plus rien ne tourne. */
+const IDLE_MS = 30e3;
 
 // ── Bulle : où se mettre sans rien cacher ───────────────────
 // On relève les rectangles de ce qu'il ne faut pas cacher autour du personnage (lignes de texte,
@@ -890,6 +892,11 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
     // les 250 ms) et à chaque défilement ; 60 images par seconde seulement quand il bouge (marche, saut,
     // atterrissage, changement de hauteur).
     let timer = 0;
+    // Veille : fenêtre cachée, sans focus, ou aucune entrée depuis IDLE_MS. Ni image ni minuteur ; la
+    // moindre entrée (ou le retour du focus) relance la boucle sur l'image déjà affichée.
+    let asleep = false;
+    let focused = document.hasFocus();
+    let lastInput = performance.now();
     const busy = (s: State, now: number) =>
       !!s.drag ||
       !!s.flight || s.act?.walkTo != null || !!s.squash || Math.abs(s.anchor - anchorOf(s.pose, s.view)) > 0.3 || now < burstUntil || (!!s.bubble && !s.bubblePos);
@@ -903,7 +910,12 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
     const schedule = (now: number) => {
       const s = st.current;
       clearTimeout(timer);
-      if (document.hidden) return; // reprise sur visibilitychange
+      if (document.hidden || !focused) return; // reprise sur visibilitychange / focus
+      // Au repos (ni mouvement, ni bulle en cours) et sans entrée depuis longtemps : on s'arrête là.
+      if (!busy(s, now) && !s.bubble && now - lastInput > IDLE_MS) {
+        asleep = true;
+        return;
+      }
       if (!s.visible) {
         timer = window.setTimeout(() => frame(performance.now()), 1000);
         return;
@@ -913,7 +925,8 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
         return;
       }
       const toFrame = 1000 / fps(s.pose) / s.speed - s.frameAcc / s.speed;
-      const wait = Math.max(16, Math.min(250, toFrame, s.blinkUntil ? s.blinkUntil - now : 250));
+      // Mouvement réduit : aucune image à animer, seulement les échéances de la visite (1 réveil par seconde).
+      const wait = still ? 1000 : Math.max(16, Math.min(250, toFrame, s.blinkUntil ? s.blinkUntil - now : 250));
       timer = window.setTimeout(() => frame(performance.now()), wait);
     };
     const frame = (now: number) => {
@@ -935,10 +948,37 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
           redraw();
         }
       }
-      if (!raf && st.current.visible && !document.hidden) {
+      if (!raf && !asleep && st.current.visible && !document.hidden && focused) {
         clearTimeout(timer);
         raf = requestAnimationFrame(frame);
       }
+    };
+    const halt = () => {
+      cancelAnimationFrame(raf);
+      raf = 0;
+      clearTimeout(timer);
+    };
+    const resume = () => {
+      asleep = false;
+      if (raf || document.hidden || !focused) return;
+      clearTimeout(timer);
+      last = performance.now();
+      raf = requestAnimationFrame(frame);
+    };
+    const onInput = () => {
+      lastInput = performance.now();
+      if (asleep) resume();
+    };
+    const onBlur = () => {
+      focused = false;
+      halt();
+    };
+    const onFocus = () => {
+      focused = true;
+      lastInput = performance.now();
+      halt();
+      last = performance.now();
+      if (!document.hidden) frame(last);
     };
     const onVisibility = () => {
       // Une image demandée avant de passer en arrière-plan reste en attente : on l'annule, sinon deux
@@ -946,27 +986,40 @@ export function Mascot({ route, workspaceId }: { route: string; workspaceId?: st
       cancelAnimationFrame(raf);
       raf = 0;
       clearTimeout(timer);
-      if (!document.hidden) {
+      if (!document.hidden && focused) {
+        asleep = false;
         last = performance.now();
         frame(last);
       }
     };
+    const INPUTS = ['pointermove', 'pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
+    for (const ev of INPUTS) window.addEventListener(ev, onInput, { capture: true, passive: true });
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
     window.addEventListener('scroll', kick, { capture: true, passive: true });
     window.addEventListener('resize', kick, { passive: true });
+    window.addEventListener('resize', onInput, { passive: true });
     document.addEventListener('visibilitychange', onVisibility);
     // Les tests et le clic peuvent changer la file d'actions : on se réveille tout de suite.
     wakeRef.current = () => {
-      if (!raf && !document.hidden) {
+      lastInput = performance.now();
+      asleep = false;
+      if (!raf && !document.hidden && focused) {
         clearTimeout(timer);
         raf = requestAnimationFrame(frame);
       }
     };
-    raf = requestAnimationFrame(frame);
+    if (focused) raf = requestAnimationFrame(frame);
+    else asleep = true;
     return () => {
       cancelAnimationFrame(raf);
       clearTimeout(timer);
+      for (const ev of INPUTS) window.removeEventListener(ev, onInput, { capture: true });
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
       window.removeEventListener('scroll', kick, { capture: true });
       window.removeEventListener('resize', kick);
+      window.removeEventListener('resize', onInput);
       document.removeEventListener('visibilitychange', onVisibility);
       wakeRef.current = () => {};
     };

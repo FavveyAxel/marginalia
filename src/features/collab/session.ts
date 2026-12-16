@@ -17,7 +17,7 @@
 import { host, type CollabEvent, type CollabMember } from '../../lib/platform';
 import { flushPendingSave, newItemSpace, sealedBookIds, setWriteGuard, useStore, type State } from '../../lib/store';
 import type { Book, Draft, WorkspaceItem, WorkspaceItemKind } from '../../lib/types';
-import JSZip from 'jszip';
+import { loadStrictZip } from '../../lib/zipLimits';
 import { bookExtraFiles, bookFingerprint, bookSourceFiles, buildSharePackage, fingerprintOf, findLocalBook, findLocalVideoBook, openSharePackage, safeVideoInfo, sha256Hex, shareableDocx, withoutFile } from '../share/sharePackage';
 import { importSharePackage } from '../share/shareMerge';
 import { errorMessage } from '../share/shareUi';
@@ -592,7 +592,7 @@ async function guardPackage(s: Session, body: Uint8Array): Promise<{ bytes: Uint
   }
   if (!changed) return { bytes: body, attached };
   // Le manifeste n'est pas couvert par les empreintes du paquet (il les porte) : on le réécrit seul.
-  const zip = await JSZip.loadAsync(body);
+  const zip = await loadStrictZip(body); // paquet reçu d'un pair : sommes de contrôle vérifiées
   zip.file('manifest.json', JSON.stringify(manifest), { createFolders: false });
   return { bytes: await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 1 } }), attached };
 }

@@ -14,6 +14,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import JSZip from 'jszip';
 import { withApp } from './harness.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
@@ -30,6 +32,162 @@ const ok = (name, cond, extra = '') => {
 const b64 = (f) => fs.readFileSync(path.join(ROOT, f)).toString('base64');
 const fixDocxLen = fs.statSync(path.join(ROOT, 'fixtures/discours.docx')).size;
 const dump = (name, text) => OUT && fs.writeFileSync(path.join(OUT, name), text);
+
+// ── Archives anormales (fabriquées ici, sans binaire versionné) ──
+const CONTAINER = '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>';
+const EOCD = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+/** EPUB de `n` petites entrées stockées (JSZip écrit le compte modulo 65 536 : au-delà, compte annoncé faux). */
+async function epubOfEntries(n) {
+  const z = new JSZip();
+  z.file('mimetype', 'application/epub+zip');
+  z.file('META-INF/container.xml', CONTAINER);
+  for (let i = 0; i < n; i++) z.file(`OEBPS/f${i}.txt`, 'x');
+  return z.generateAsync({ type: 'nodebuffer', compression: 'STORE' });
+}
+/** Compte d'entrées annoncé par la fin du répertoire central, remplacé (archive inchangée par ailleurs). */
+const withDeclaredCount = (buf, n) => {
+  const b = Buffer.from(buf);
+  const i = b.lastIndexOf(EOCD);
+  b.writeUInt16LE(n, i + 8);
+  b.writeUInt16LE(n, i + 10);
+  return b;
+};
+/** Fixture réécrite sans compression (les données des entrées apparaissent telles quelles dans le fichier). */
+const stored = async (fixture) => (await JSZip.loadAsync(fs.readFileSync(path.join(ROOT, 'fixtures', fixture)))).generateAsync({ type: 'nodebuffer', compression: 'STORE' });
+/** Un octet de texte modifié après `marker` (même longueur) : seule la somme de contrôle le révèle. */
+const flipAfter = (buf, marker, skip) => {
+  const b = Buffer.from(buf);
+  const at = b.indexOf(marker);
+  if (at < 0) throw new Error('repère introuvable : ' + marker);
+  const i = at + Buffer.byteLength(marker) + skip;
+  b[i] ^= 0x20;
+  return b;
+};
+/** Taille décompressée annoncée (répertoire central) de l'entrée `name` augmentée d'un octet. */
+const lyingSize = (buf, name) => {
+  const b = Buffer.from(buf);
+  for (let p = b.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])); p >= 0; p = b.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), p + 4)) {
+    const n = b.readUInt16LE(p + 28);
+    if (b.toString('utf8', p + 46, p + 46 + n) === name) {
+      b.writeUInt32LE(b.readUInt32LE(p + 24) + 1, p + 24);
+      return b;
+    }
+  }
+  throw new Error('entrée introuvable : ' + name);
+};
+
+// Zips écrits à la main (variantes que JSZip n'écrit pas : sommes fausses, descripteurs de données, ZIP64…).
+const CRC_T = new Int32Array(256).map((_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c;
+});
+const crc32 = (b) => {
+  let c = -1;
+  for (const x of b) c = CRC_T[(c ^ x) & 0xff] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+};
+/** Entrées d'une fixture (mimetype en tête). */
+async function entriesOf(fixture) {
+  const z = await JSZip.loadAsync(fs.readFileSync(path.join(ROOT, 'fixtures', fixture)));
+  const out = [];
+  for (const [name, f] of Object.entries(z.files)) if (!f.dir) out.push({ name, data: Buffer.from(await f.async('uint8array')) });
+  return out.sort((a, b) => (a.name === 'mimetype' ? -1 : b.name === 'mimetype' ? 1 : 0));
+}
+/**
+ * Zip écrit octet par octet. Par entrée : method, crcCentral, crcLocal, dd (descripteur de données), flags,
+ * nameBytes. Options : prepend, relOffsets, append, comment, zip64, declared, declaredThisDisk, disk, diskCd, madeBy.
+ */
+function writeZip(entries, o = {}) {
+  const parts = [];
+  const cds = [];
+  let off = 0;
+  const push = (b) => {
+    parts.push(b);
+    off += b.length;
+  };
+  if (o.prepend) push(o.prepend);
+  const base = o.relOffsets && o.prepend ? o.prepend.length : 0;
+  for (const e of entries) {
+    const method = e.method ?? (e.name === 'mimetype' ? 0 : 8);
+    const comp = method === 8 ? zlib.deflateRawSync(e.data) : e.data;
+    const crc = crc32(e.data);
+    const flags = (e.flags ?? 0) | (e.dd ? 8 : 0) | (e.utf8 ? 0x800 : 0);
+    const name = e.nameBytes ?? Buffer.from(e.name, 'utf8');
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(flags, 6);
+    lh.writeUInt16LE(method, 8);
+    lh.writeUInt32LE(e.dd ? 0 : (e.crcLocal ?? e.crcCentral ?? crc) >>> 0, 14);
+    lh.writeUInt32LE(e.dd ? 0 : comp.length, 18);
+    lh.writeUInt32LE(e.dd ? 0 : e.data.length, 22);
+    lh.writeUInt16LE(name.length, 26);
+    const lhOff = off - base;
+    push(lh);
+    push(name);
+    push(comp);
+    if (e.dd) {
+      const d = Buffer.alloc(16);
+      d.writeUInt32LE(0x08074b50, 0);
+      d.writeUInt32LE((e.crcLocal ?? crc) >>> 0, 4);
+      d.writeUInt32LE(comp.length, 8);
+      d.writeUInt32LE(e.data.length, 12);
+      push(d);
+    }
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(o.madeBy ?? 20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(flags, 8);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE((e.crcCentral ?? crc) >>> 0, 16);
+    cd.writeUInt32LE(comp.length, 20);
+    cd.writeUInt32LE(e.data.length, 24);
+    cd.writeUInt16LE(name.length, 28);
+    cd.writeUInt32LE(lhOff, 42);
+    cds.push(cd, name);
+  }
+  const cdOff = off - base;
+  const cdBuf = Buffer.concat(cds);
+  push(cdBuf);
+  const n = o.declared ?? entries.length;
+  if (o.zip64) {
+    const z = Buffer.alloc(56);
+    z.writeUInt32LE(0x06064b50, 0);
+    z.writeBigUInt64LE(44n, 4);
+    z.writeUInt16LE(45, 12);
+    z.writeUInt16LE(45, 14);
+    z.writeBigUInt64LE(BigInt(n), 24);
+    z.writeBigUInt64LE(BigInt(n), 32);
+    z.writeBigUInt64LE(BigInt(cdBuf.length) + (o.z64SizeHigh ? 1n << 32n : 0n), 40);
+    z.writeBigUInt64LE(BigInt(cdOff) + (o.z64OffsetHigh ? 1n << 32n : 0n), 48);
+    const zOff = off - base;
+    push(z);
+    const l = Buffer.alloc(20);
+    l.writeUInt32LE(0x07064b50, 0);
+    l.writeBigUInt64LE(BigInt(zOff), 8);
+    l.writeUInt32LE(1, 16);
+    push(l);
+  }
+  const comment = o.comment ?? Buffer.alloc(0);
+  const e = Buffer.alloc(22);
+  e.writeUInt32LE(0x06054b50, 0);
+  e.writeUInt16LE(o.disk ?? 0, 4);
+  e.writeUInt16LE(o.diskCd ?? 0, 6);
+  const rec = o.zip64 ? 0xffff : n & 0xffff;
+  e.writeUInt16LE(o.declaredThisDisk ?? rec, 8);
+  e.writeUInt16LE(rec, 10);
+  e.writeUInt32LE(o.zip64 ? 0xffffffff : cdBuf.length, 12);
+  e.writeUInt32LE(o.zip64 ? 0xffffffff : (o.cdOffset ?? cdOff), 16);
+  e.writeUInt16LE(comment.length, 20);
+  push(e);
+  push(comment);
+  if (o.append) push(o.append);
+  return Buffer.concat(parts);
+}
+/** `n` entrées stockées d'un octet (mimetype en tête), pour les formes ZIP64 du contournement. */
+const tinyEntries = (n) => [{ name: 'mimetype', data: Buffer.from('application/epub+zip') }, ...Array.from({ length: n - 1 }, (_, i) => ({ name: `f${i}`, data: Buffer.from('x'), method: 0 }))];
 
 // Aides communes injectées dans la page : JSZip (la même instance que l'application, lue dans le code servi
 // par Vite), construction de zips, mesure.
@@ -239,6 +397,295 @@ await withApp(5940, async (page, errors) => {
     return { ...(await window.__time(() => parseBook(book, buf))), zip: buf.byteLength };
   });
   ok('EPUB à OPF de 120 Mo : refusé en < 2 s', !epubBomb.ok && epubBomb.ms < 2000, epubBomb);
+
+  // ── Nombre d'entrées, somme de contrôle, erreurs de bibliothèque ─────────
+  console.log('Archives : nombre d’entrées, CRC-32, messages');
+  const opfName = Object.keys((await JSZip.loadAsync(fs.readFileSync(path.join(ROOT, 'fixtures/discours.epub')))).files).find((n) => n.endsWith('.opf'));
+  const arch = {
+    many: await epubOfEntries(65540), // compte annoncé : 65 540 mod 65 536 = 4
+    liar: withDeclaredCount(await epubOfEntries(20001), 3),
+    declared: withDeclaredCount(await epubOfEntries(3), 30000),
+    under: await epubOfEntries(19990),
+    crcEpub: flipAfter(await stored('discours.epub'), '<dc:title id="epub-title-1">', 0),
+    cleanDocx: await stored('discours.docx'),
+    crcStored: (() => {
+      const b = Buffer.from('x');
+      return writeZip([{ name: 'a.txt', data: Buffer.from('bonjour'), method: 0, crcCentral: crc32(b) }]);
+    })(),
+    crcDocx: flipAfter(await stored('discours.docx'), '<w:t xml:space="preserve">', 0),
+    sizeEpub: lyingSize(await stored('discours.epub'), opfName),
+  };
+  const zipRes = await page.evaluate(async (a) => {
+    const { parseBook, ReaderError } = await import('/src/features/reader/html/parse.ts');
+    const { extractMetadata } = await import('/src/features/library/metadata.ts');
+    const { odtToHtml } = await import('/src/lib/odtImport.ts');
+    const { checkImportedDocx } = await import('/src/features/editor/ooxml.ts');
+    const zl = await import('/src/lib/zipLimits.ts');
+    const book = (format) => ({ id: 'x', title: 't', author: '', format, fileName: 'source.' + format, originalName: 'x.' + format, size: 0 });
+    const run = async (fn) => {
+      const heap0 = performance.memory.usedJSHeapSize;
+      const r = await window.__time(fn);
+      return { ...r, heapMB: Math.round((performance.memory.usedJSHeapSize - heap0) / 1048576) };
+    };
+    const reader = async (b64, format) => {
+      const buf = window.__b64tou8(b64).buffer; // décodé hors mesure
+      const r = await run(() => parseBook(book(format), buf));
+      // (la ReaderError est-elle bien celle du lecteur ? sinon le lecteur affiche le message brut)
+      try { await parseBook(book(format), buf); } catch (e) { r.isReader = e instanceof ReaderError; }
+      return r;
+    };
+    // octets décodés avant toute mesure (atob de plusieurs Mo : des centaines de ms)
+    const B = Object.fromEntries(['many', 'under', 'crcDocx'].map((k) => [k, () => window.__b64tou8(a[k]).buffer]));
+    const out = {};
+    // Mémoire : chaque entrée chargée par JSZip est un objet (ZipObject + données) créé par zip.file(nom, données) ;
+    // une archive refusée avant JSZip n'en crée aucun.
+    const JSZip = await window.__jszip();
+    const fileAdd = JSZip.prototype.file;
+    let created = 0;
+    JSZip.prototype.file = function (...args) {
+      if (args.length > 1) created++;
+      return fileAdd.apply(this, args);
+    };
+    try {
+      out.many = await reader(a.many, 'epub');
+    } finally {
+      JSZip.prototype.file = fileAdd;
+    }
+    out.many.created = created;
+    let buf = B.many();
+    out.manyMeta = await run(() => extractMetadata({ name: 'many.epub', data: buf }));
+    out.manyDocx = await reader(a.many, 'docx');
+    buf = B.many();
+    out.manyOdt = await run(() => odtToHtml(buf));
+    buf = B.many();
+    out.manyDraft = await run(() => checkImportedDocx(buf));
+    buf = B.many();
+    out.manyOwn = await run(() => zl.loadOwnZip(buf));
+    out.liar = await reader(a.liar, 'epub');
+    out.declared = await reader(a.declared, 'epub');
+    buf = B.under();
+    out.under = await run(async () => Object.values((await zl.loadOwnZip(buf)).files).filter((f) => !f.dir).length);
+    out.crcEpub = await reader(a.crcEpub, 'epub');
+    buf = B.crcDocx();
+    out.crcDocx = await run(() => checkImportedDocx(buf));
+    // écrit de l'utilisateur : pas de contrôle (un écrit enregistré tel quel reste lisible)
+    buf = B.crcDocx();
+    out.crcOwn = await run(async () => (await (await zl.loadOwnZip(buf)).file('word/document.xml').async('string')).length);
+    // … et partagé / fusionné en collaboration (écrit importé en 3.63 avec une somme fausse)
+    const sp = await import('/src/features/share/sharePackage.ts');
+    const dm = await import('/src/features/collab/docxMerge.ts');
+    buf = B.crcDocx();
+    out.crcRewrite = await run(async () => (await sp.rewriteDocxXml(buf, (x) => x.replace('<w:body>', '<w:body><!--x-->'))).byteLength);
+    buf = B.crcDocx();
+    out.crcCited = await run(() => sp.citedHighlightIds(buf));
+    buf = B.crcDocx();
+    out.crcMerge = await run(async () => (await dm.parseDocxBlocks(buf)).blocks.length);
+    // lecture stricte (paquets reçus) : la même somme fausse est refusée
+    const strictRead = async (bytes) => {
+      const z = await zl.loadStrictZip(bytes);
+      for (const f of Object.values(z.files)) if (!f.dir) await f.async('uint8array');
+      return true;
+    };
+    buf = B.crcDocx();
+    out.crcStrict = await run(() => strictRead(buf));
+    out.crcStrictOk = await run(() => strictRead(window.__b64tou8(a.cleanDocx).buffer));
+    out.crcStored = await run(() => strictRead(window.__b64tou8(a.crcStored).buffer));
+    out.crcStoredLenient = await run(async () => (await (await JSZip.loadAsync(window.__b64tou8(a.crcStored).buffer)).file('a.txt').async('string')));
+    out.sizeEpub = await reader(a.sizeEpub, 'epub');
+    return out;
+  }, Object.fromEntries(Object.entries(arch).map(([k, v]) => [k, v.toString('base64')])));
+  const fr = (r) => r.isReader && !/[A-Za-z]+ ?: (?:uncompressed|Corrupted|End of data|invalid)/i.test(r.msg) && !/Bug|Corrupted|End of data|zip/i.test(r.msg);
+  ok('EPUB de 65 540 entrées : refusé en < 200 ms, message du lecteur en français', !zipRes.many.ok && zipRes.many.ms < 200 && fr(zipRes.many) && /20 000 fichiers/.test(zipRes.many.msg), zipRes.many);
+  ok('… mémoire bornée : aucune entrée chargée par JSZip (refus avant le répertoire central)', zipRes.many.created === 0, `${zipRes.many.created} entrées créées`);
+  ok('… métadonnées à l’import : rendues en < 200 ms (titre tiré du nom)', zipRes.manyMeta.ok && zipRes.manyMeta.ms < 200, zipRes.manyMeta);
+  ok('… ouvert comme DOCX : même refus, en français', !zipRes.manyDocx.ok && zipRes.manyDocx.ms < 200 && fr(zipRes.manyDocx) && /20 000 fichiers/.test(zipRes.manyDocx.msg), zipRes.manyDocx);
+  ok('… importé comme ODT : refusé en < 200 ms, message en français', !zipRes.manyOdt.ok && zipRes.manyOdt.ms < 200 && zipRes.manyOdt.name === 'ZipTooManyEntriesError' && /20 000 fichiers/.test(zipRes.manyOdt.msg), zipRes.manyOdt);
+  ok('… importé comme écrit Word : refusé en < 200 ms, message en français', !zipRes.manyDraft.ok && zipRes.manyDraft.ms < 200 && /20 000 fichiers/.test(zipRes.manyDraft.msg), zipRes.manyDraft);
+  ok('… ouvert comme écrit de l’utilisateur (loadOwnZip) : même plafond', !zipRes.manyOwn.ok && zipRes.manyOwn.ms < 200 && zipRes.manyOwn.name === 'ZipTooManyEntriesError', zipRes.manyOwn);
+  ok('compte annoncé menteur (3 annoncées, 20 001 présentes) : refusé', !zipRes.liar.ok && zipRes.liar.ms < 200 && fr(zipRes.liar) && /20 000 fichiers/.test(zipRes.liar.msg), zipRes.liar);
+  ok('compte annoncé démesuré (30 000 annoncées, 3 présentes) : refusé', !zipRes.declared.ok && fr(zipRes.declared) && /20 000 fichiers/.test(zipRes.declared.msg), zipRes.declared);
+  ok('19 990 entrées (sous le plafond) : lues', zipRes.under.ok && zipRes.under.value === 19992, zipRes.under);
+  // Somme de contrôle fausse dans un fichier importé : il s'ouvrait en 3.63 (JSZip ne la vérifie pas), il s'ouvre.
+  ok('EPUB à entrée modifiée (CRC-32 faux) : ouvert comme avant', zipRes.crcEpub.ok, zipRes.crcEpub);
+  ok('écrit Word importé à entrée modifiée (CRC-32 faux) : importé comme avant', zipRes.crcDocx.ok, zipRes.crcDocx);
+  ok('… le même fichier ouvert comme écrit de l’utilisateur : lisible', zipRes.crcOwn.ok && zipRes.crcOwn.value > 1000, zipRes.crcOwn);
+  ok('… partagé : rewriteDocxXml et citedHighlightIds le lisent', zipRes.crcRewrite.ok && zipRes.crcRewrite.value > 1000 && zipRes.crcCited.ok, { r: zipRes.crcRewrite, c: zipRes.crcCited });
+  ok('… fusion en collaboration (docxMerge) : lu', zipRes.crcMerge.ok && zipRes.crcMerge.value > 3, zipRes.crcMerge);
+  ok('lecture stricte (loadStrictZip, paquets reçus) : même somme fausse refusée, ZipCrcError en français', !zipRes.crcStrict.ok && zipRes.crcStrict.name === 'ZipCrcError' && /somme de contrôle/.test(zipRes.crcStrict.msg), zipRes.crcStrict);
+  ok('… archive juste en lecture stricte : lue', zipRes.crcStrictOk.ok, zipRes.crcStrictOk);
+  ok('… entrée stockée (sans compression) à somme fausse : refusée en lecture stricte, lue sinon', !zipRes.crcStored.ok && zipRes.crcStored.name === 'ZipCrcError' && zipRes.crcStoredLenient.value === 'bonjour', { s: zipRes.crcStored, l: zipRes.crcStoredLenient });
+  ok('taille annoncée fausse (« Bug : uncompressed data size mismatch » de JSZip) : ReaderError en français', !zipRes.sizeEpub.ok && fr(zipRes.sizeEpub) && /endommag/.test(zipRes.sizeEpub.msg), zipRes.sizeEpub);
+
+  // ── Tableau de la revue : variantes honnêtes d'EPUB / DOCX / ODT, comparées à 3.63 ──
+  // Chaque fixture réécrite à la main sous des formes qu'on trouve dans de vrais fichiers. Tout ce qui s'ouvrait
+  // en 3.63 s'ouvre (archive lue entrée par entrée, et import identique à celui de la fixture réécrite) ; ce que
+  // JSZip refusait déjà (méthode de compression inconnue, chiffrement) l'est toujours, avec un message exact.
+  console.log('Archives : variantes honnêtes (tableau 3.63)');
+  const variants = [];
+  for (const [fmt, fixture] of [['epub', 'discours.epub'], ['docx', 'discours.docx'], ['odt', 'temps-libre.odt']]) {
+    const E = await entriesOf(fixture);
+    const map = (fn) => E.map((e) => ({ ...e, ...(fn(e) || {}) }));
+    const isContent = (n) => (fmt === 'epub' ? /\.x?html$/.test(n) && !/nav|toc/.test(n) : fmt === 'docx' ? n === 'word/document.xml' : n === 'content.xml');
+    const aux = E.find((e) => !/\.(xml|x?html|opf|ncx|rels)$/.test(e.name) && e.name !== 'mimetype');
+    const image = E.find((e) => /\.(png|jpe?g|gif)$/i.test(e.name));
+    const v = (name, buf, expect = 'open') => variants.push({ name: `${fmt}--${name}`, fmt, b64: buf.toString('base64'), expect });
+    v('00-rewritten', writeZip(E));
+    v('01-badcrc-content', writeZip(map((e) => isContent(e.name) && { crcCentral: crc32(e.data) ^ 1, crcLocal: crc32(e.data) ^ 1 })));
+    v('02-badcrc-mimetype-stored', writeZip(map((e) => e.name === 'mimetype' && { crcCentral: 0x12345678 })));
+    if (aux) v('03-badcrc-aux', writeZip(map((e) => e === aux && { crcCentral: crc32(e.data) ^ 0xff })));
+    v('04-dd-bit3', writeZip(map((e) => e.name !== 'mimetype' && { dd: true })));
+    v('05-dd-central-crc0', writeZip(map((e) => e.name !== 'mimetype' && { dd: true, crcCentral: 0 })));
+    v('06-local-crc-wrong-central-ok', writeZip(map(() => ({ crcLocal: 0xdeadbeef }))));
+    v('07-zip64', writeZip(E, { zip64: true }));
+    v('08-all-stored', writeZip(map(() => ({ method: 0 }))));
+    if (aux) v('09-unknown-method-99-aux', writeZip(map((e) => e === aux && { method: 99 })), 'unsupported');
+    v('10-comment', writeZip(E, { comment: Buffer.from('Créé par OutilX v1.0') }));
+    v('12-prepended-sfx-abs-offsets', writeZip(E, { prepend: Buffer.alloc(4096, 0x4d) }));
+    v('13-prepended-sfx-rel-offsets', writeZip(E, { prepend: Buffer.alloc(4096, 0x4d), relOffsets: true }));
+    v('14-appended-garbage', writeZip(E, { append: Buffer.alloc(100, 0) }));
+    v('15-multidisk-fields', writeZip(E, { declaredThisDisk: 1 }));
+    v('16-cp437-names', writeZip(map((e) => ({ nameBytes: Buffer.from(e.name, 'latin1') })), { madeBy: 0 }));
+    v('17-utf8-flag', writeZip(map(() => ({ utf8: true }))));
+    if (aux) v('18-encrypted-bit-aux', writeZip(map((e) => e === aux && { flags: 1 })), 'encrypted');
+    v('19-declared-0', writeZip(E, { declared: 0 }));
+    v('20-declared-more', writeZip(E, { declared: E.length + 5 }));
+    v('21-zip64-with-prepend', writeZip(E, { zip64: true, prepend: Buffer.alloc(1000, 1) }));
+    if (image) v('24-badcrc-image', writeZip(map((e) => e === image && { crcCentral: crc32(e.data) ^ 0xff, crcLocal: crc32(e.data) ^ 0xff })));
+  }
+  const table = await page.evaluate(async (list) => {
+    const { parseBook } = await import('/src/features/reader/html/parse.ts');
+    const { odtToHtml } = await import('/src/lib/odtImport.ts');
+    const { checkImportedDocx } = await import('/src/features/editor/ooxml.ts');
+    const { draftOptionsFromFile } = await import('/src/lib/draftImport.ts');
+    const JSZip = await window.__jszip();
+    const dec = (b64) => window.__b64tou8(b64).buffer;
+    const errOf = (e) => ({ name: e && e.name, msg: String((e && e.message) || e) });
+    const out = {};
+    for (const { name, fmt, b64 } of list) {
+      const r = { fmt };
+      try {
+        const z = await JSZip.loadAsync(dec(b64));
+        let n = 0;
+        for (const f of Object.values(z.files)) if (!f.dir) (await f.async('uint8array'), n++);
+        r.zip = n;
+      } catch (e) {
+        r.zipErr = errOf(e);
+      }
+      // Import réel, et son empreinte (comparée à celle de la fixture réécrite).
+      try {
+        if (fmt === 'odt') {
+          const h = await odtToHtml(dec(b64));
+          r.imp = h.title + '|' + h.html.length;
+        } else {
+          const p = await parseBook({ id: 'x', format: fmt, fileName: 'source.' + fmt, title: 'L', author: '', size: 0 }, dec(b64));
+          for (const u of p.urls) URL.revokeObjectURL(u);
+          r.imp = p.chapters.length + '|' + p.chapters.map((c) => c.text).join('\u0001').length + '|' + p.urls.length;
+          if (fmt === 'docx') await checkImportedDocx(dec(b64));
+        }
+      } catch (e) {
+        r.impErr = errOf(e);
+      }
+      // Même fichier importé comme écrit (DOCX, ODT) : ce que voit l'utilisateur dans la boîte de réception.
+      if (fmt !== 'epub') {
+        try {
+          await draftOptionsFromFile('x.' + fmt, dec(b64));
+        } catch (e) {
+          r.draftErr = errOf(e);
+        }
+      }
+      out[name] = r;
+    }
+    return out;
+  }, variants.map(({ name, fmt, b64 }) => ({ name, fmt, b64 })));
+  const raw = (m) => /Corrupted|Encrypted zip|End of data|Bug :|unknown/i.test(m);
+  for (const { name, fmt, expect } of variants) {
+    const r = table[name];
+    const ref = table[`${fmt}--00-rewritten`];
+    if (expect === 'open') {
+      ok(`${name} : s’ouvre (archive lue, import identique)`, r.zip > 0 && !r.impErr && r.imp === ref.imp && !r.draftErr, r);
+    } else {
+      const want = expect === 'encrypted' ? /mot de passe/ : /méthode .*ne prend pas en charge/;
+      const msgs = [r.zipErr, r.impErr, r.draftErr].filter(Boolean).map((e) => e.msg);
+      ok(`${name} : refusé comme en 3.63, message exact et neutre (${expect})`, !!r.zipErr && !!r.impErr && msgs.every((m) => want.test(m) && !/piégé/.test(m) && !raw(m)), r);
+    }
+  }
+
+  // ── Contournement du plafond par les champs ZIP64 (JSZip n'en lit que les 32 bits de poids faible) ──
+  console.log('Archives : formes ZIP64 du contournement');
+  const z64 = {
+    hiOffset200k: writeZip(tinyEntries(200000), { zip64: true, declared: 5, z64OffsetHigh: true }),
+    hiOffset: writeZip(tinyEntries(65540), { zip64: true, declared: 5, z64OffsetHigh: true }),
+    hiSize: writeZip(tinyEntries(65540), { zip64: true, declared: 5, z64SizeHigh: true }),
+    honestDecl5: writeZip(tinyEntries(65540), { zip64: true, declared: 5 }),
+    // entrées annoncées, aucune à l'emplacement indiqué (et un vrai répertoire central ailleurs)
+    nowhere: writeZip(tinyEntries(3), { cdOffset: 0x10 }),
+    // enregistrement ZIP64 de 50 octets : un champ « extensible » de longueur -6 (JSZip y bouclait sans fin)
+    z64Ext: (() => {
+      const b = writeZip(tinyEntries(3), { zip64: true });
+      const z = b.lastIndexOf(Buffer.from([0x50, 0x4b, 6, 6]));
+      const loc = b.lastIndexOf(Buffer.from([0x50, 0x4b, 6, 7]));
+      const rec = Buffer.from(b.subarray(z, z + 56));
+      rec.writeBigUInt64LE(50n, 4);
+      const ext = Buffer.alloc(6);
+      ext.writeUInt16LE(1, 0);
+      ext.writeInt32LE(-6, 2);
+      return Buffer.concat([b.subarray(0, z), rec, ext, b.subarray(loc)]);
+    })(),
+    small64: writeZip(tinyEntries(3), { zip64: true }),
+  };
+  const byp = await page.evaluate(async (a) => {
+    const { parseBook } = await import('/src/features/reader/html/parse.ts');
+    const JSZip = await window.__jszip();
+    const fileAdd = JSZip.prototype.file;
+    const out = {};
+    for (const [k, b64] of Object.entries(a)) {
+      const buf = window.__b64tou8(b64).buffer;
+      let created = 0;
+      JSZip.prototype.file = function (...args) {
+        if (args.length > 1) created++;
+        return fileAdd.apply(this, args);
+      };
+      try {
+        out[k] = await window.__time(() => JSZip.loadAsync(buf).then((z) => Object.keys(z.files).length));
+      } finally {
+        JSZip.prototype.file = fileAdd;
+      }
+      out[k].created = created;
+      const r = await window.__time(() => parseBook({ id: 'x', format: 'epub', fileName: 'source.epub', title: 'L', author: '', size: 0 }, window.__b64tou8(b64).buffer));
+      out[k].reader = r.ok ? 'ok' : r.msg;
+    }
+    return out;
+  }, Object.fromEntries(Object.entries(z64).map(([k, v]) => [k, v.toString('base64')])));
+  for (const k of ['hiOffset200k', 'hiOffset', 'hiSize', 'honestDecl5'])
+    ok(`ZIP64 ${k} (5 annoncées, ${k === 'hiOffset200k' ? '200 000' : '65 540'} présentes) : refusé en < 200 ms, aucune entrée créée`, !byp[k].ok && byp[k].name === 'ZipTooManyEntriesError' && byp[k].ms < 200 && byp[k].created === 0 && /20 000 fichiers/.test(byp[k].reader), byp[k]);
+  ok('entrées annoncées, aucune à l’emplacement du répertoire central : refusé (ZipDamagedError), sans entrée créée', !byp.nowhere.ok && byp.nowhere.name === 'ZipDamagedError' && byp.nowhere.created === 0, byp.nowhere);
+  ok('ZIP64 à champ « extensible » de longueur négative : refusé en < 200 ms (JSZip bouclait sans fin)', !byp.z64Ext.ok && byp.z64Ext.name === 'ZipDamagedError' && byp.z64Ext.ms < 200, byp.z64Ext);
+  ok('ZIP64 honnête de 3 entrées : lu', byp.small64.ok && byp.small64.value === 3, byp.small64);
+
+  // ── Messages : partage de plus de 20 000 entrées, compte seulement annoncé ──
+  const msgs = await page.evaluate(async (a) => {
+    const sp = await import('/src/features/share/sharePackage.ts');
+    const { odtToHtml } = await import('/src/lib/odtImport.ts');
+    const { checkImportedDocx } = await import('/src/features/editor/ooxml.ts');
+    const out = {};
+    for (const k of ['many', 'liar']) {
+      const buf = window.__b64tou8(a[k]).buffer;
+      const t = performance.now();
+      try {
+        await sp.openSharePackage(buf);
+        out['share-' + k] = { ok: true };
+      } catch (e) {
+        out['share-' + k] = { ok: false, code: e.code, msg: String(e.message), ms: Math.round(performance.now() - t) };
+      }
+    }
+    out.odtDeclared = await window.__time(() => odtToHtml(window.__b64tou8(a.declared).buffer));
+    out.draftDeclared = await window.__time(() => checkImportedDocx(window.__b64tou8(a.declared).buffer));
+    return out;
+  }, { many: arch.many.toString('base64'), liar: arch.liar.toString('base64'), declared: arch.declared.toString('base64') });
+  for (const k of ['share-many', 'share-liar'])
+    ok(`paquet de partage de plus de 20 000 entrées (${k}) : « trop de fichiers » comme en 3.63, en < 200 ms`, !msgs[k].ok && msgs[k].code === 'too-big' && /trop de fichiers/.test(msgs[k].msg) && msgs[k].ms < 200, msgs[k]);
+  ok('compte seulement annoncé (30 000, 3 présentes) : le message le dit (« annonce »)', /annonce plus de 20 000 fichiers/.test(zipRes.declared.msg) && /annonce plus de 20 000 fichiers/.test(msgs.odtDeclared.msg) && /annonce plus de 20 000 fichiers/.test(msgs.draftDeclared.msg), { r: zipRes.declared.msg, o: msgs.odtDeclared.msg, d: msgs.draftDeclared.msg });
+  ok('compte réel au-delà (20 001 présentes, 3 annoncées) : « plus de 20 000 fichiers », sans « annonce »', /plus de 20 000 fichiers/.test(zipRes.liar.msg) && !/annonce/.test(zipRes.liar.msg), zipRes.liar.msg);
 
   // Médias : jamais soumis au plafond XML ; total par archive ; entrées relues comptées une fois.
   const media = await page.evaluate(async () => {

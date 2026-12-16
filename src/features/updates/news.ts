@@ -21,6 +21,26 @@ export interface NewsEntry {
 
 export const NEWS: NewsEntry[] = [
   {
+    version: '3.64',
+    items: [
+      {
+        icon: 'notes',
+        title: 'Éditeur : plus rien de perdu',
+        text: 'Le texte tapé dans une note de bas de page est maintenant toujours enregistré, y compris à la fermeture de la fenêtre. Échap ferme une note et vous rend la main dans le texte. Les guillemets français, la page coupée à gauche, la barre du haut qui débordait et la sélection peu visible sont corrigés.',
+      },
+      {
+        icon: 'map',
+        title: 'Plan replié dans une fenêtre étroite',
+        text: 'Quand la fenêtre est étroite, le plan se range derrière une languette « Afficher le plan » et s’ouvre par-dessus la page. Un clic sur un titre vous y conduit et le referme ; Échap ou la frappe le referme aussi.',
+      },
+      {
+        icon: 'sparkles',
+        title: 'Correcteur plus rapide, mascotte au repos',
+        text: 'Le correcteur orthographique, réécrit en Rust, occupe environ 22 Mo au lieu de 300 Mo et démarre presque aussitôt ; il revient à l’ancien s’il ne peut pas démarrer. Les archives mal formées sont refusées sans figer l’app. La mascotte se repose (plus aucun calcul) quand la fenêtre est en arrière-plan ou inactive.',
+      },
+    ],
+  },
+  {
     version: '3.63',
     items: [
       {

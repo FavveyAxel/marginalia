@@ -14,7 +14,6 @@ interface Exports {
   ms_out_ptr(): number;
   ms_out_len(): number;
   ms_add(ptr: number, len: number): number;
-  ms_remove(ptr: number, len: number): number;
 }
 
 const enc = new TextEncoder();
@@ -56,6 +55,7 @@ export class WasmSpeller implements Speller {
   }
 
   correct(word: string): boolean {
+    if (this.local.has(word)) return true;
     return this.call(word, (p, l) => this.x.ms_check(p, l)) === 1;
   }
 
@@ -69,11 +69,16 @@ export class WasmSpeller implements Speller {
     return list.filter((s) => !s.includes(' ') || s.split(' ').every((p) => p.length > 1 || /^[aàyô]$/i.test(p)));
   }
 
+  /** Ajoute `word` ; refusé par le moteur (espace, « \\ ») : accepté quand même, tel quel, côté JavaScript. */
   add(word: string): boolean {
-    return this.call(word, (p, l) => this.x.ms_add(p, l)) === 1;
+    const ok = this.call(word, (p, l) => this.x.ms_add(p, l)) === 1;
+    if (!ok) this.local.add(word);
+    return ok;
   }
 
-  remove(word: string): boolean {
-    return this.call(word, (p, l) => this.x.ms_remove(p, l)) === 1;
+  /** Mots acceptés côté JavaScript (refusés par le moteur : espace, « \\ », ou mot qui l'a fait planter). */
+  private local = new Set<string>();
+  addLocal(word: string): void {
+    this.local.add(word);
   }
 }

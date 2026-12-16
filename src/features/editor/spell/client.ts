@@ -150,7 +150,13 @@ class SpellClient {
           Object.assign(this.timings, { fetchMs: m.fetchMs, parseMs: m.parseMs, readyMs: Math.round(performance.now() - t0) });
           resolve();
         } else if (m.type === 'failed') reject(new Error(m.error));
-        else {
+        else if (m.type === 'reset') {
+          // le worker a recréé son moteur (ou est passé à nspell) : noms propres appris et cache repartent de zéro
+          this.timings.engine = m.engine;
+          this.epoch = 0;
+          this.cache.clear();
+          console.warn('[correcteur]', m.reason);
+        } else {
           const p = this.pending.get(m.id);
           if (!p) return;
           this.pending.delete(m.id);

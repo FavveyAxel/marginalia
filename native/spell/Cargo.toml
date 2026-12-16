@@ -4,10 +4,15 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 description = "Correcteur orthographique de Marginalia (spellbook, compilé en WebAssembly)"
-license = "MPL-2.0"
+# Pas de champ « license » : le dépôt n'en déclare aucune (ni fichier LICENSE ni champ dans package.json).
+# Avis des composants embarqués dans le .wasm : public/spell/NOTICE.txt.
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+[features]
+# Pannes simulées pour les tests (scripts/test-spell-wasm-faults.mjs) ; jamais dans le .wasm livré.
+fault-injection = []
 
 [dependencies]
 # Moteur compatible Hunspell (réécriture de Nuspell), no_std, dépend seulement de hashbrown/foldhash.

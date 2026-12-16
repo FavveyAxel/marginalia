@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
+    "check:spell-wasm": "bash scripts/build-spell-wasm.sh --check",
     "start": "electron .",
     "dist:mac": "vite build && electron-builder --mac --arm64 --x64 --publish never",
     "dist:win": "vite build && electron-builder --win --x64 --publish never && electron-builder --win --arm64 --publish never",

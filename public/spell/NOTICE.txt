@@ -1,0 +1,22 @@
+Correcteur orthographique (Marginalia) — composants tiers
+
+Moteur WebAssembly (assets/marginalia_spell-*.wasm, construit depuis native/spell par scripts/build-spell-wasm.sh) :
+
+  spellbook 0.4.2              Mozilla Public License 2.0 (LICENSE-MPL-2.0.txt)
+                               Code source : https://crates.io/crates/spellbook/0.4.2
+                               et https://github.com/helix-editor/spellbook (étiquette v0.4.2), non modifié.
+  hashbrown 0.17.2             MIT ou Apache-2.0 au choix (LICENSE-hashbrown-MIT.txt, LICENSE-APACHE-2.0.txt)
+  foldhash 0.2.0               Zlib (LICENSE-foldhash-Zlib.txt)
+  Bibliothèque standard Rust   MIT ou Apache-2.0 au choix (LICENSE-rust-std-MIT.txt, LICENSE-APACHE-2.0.txt) ;
+  1.97.0 (core, alloc, std)    tables Unicode de core : Unicode License v3 (LICENSE-Unicode-3.0.txt)
+
+Moteur JavaScript (assets/spell.worker-*.js) :
+
+  nspell 2.1.5                 MIT (LICENSE-nspell-MIT.txt)
+
+Dictionnaire (assets/index-*.aff, assets/index-*.dic) :
+
+  dictionary-fr 3.0.0          Dictionnaires orthographiques français 7.5 (Olivier R., Grammalecte),
+                               Mozilla Public License 2.0 (LICENSE-dictionary-fr.txt, LICENSE-MPL-2.0.txt)
+                               Code source : https://github.com/wooorm/dictionaries/tree/main/dictionaries/fr
+                               et https://grammalecte.net/, non modifié.

@@ -12,4 +12,6 @@ export type SpellResponse =
   | { type: 'failed'; error: string }
   | { type: 'error'; id: number; error: string }
   | { type: 'checked'; id: number; results: { id: string; misses: Miss[] }[]; ms: number; epoch: number }
-  | { type: 'suggested'; id: number; suggestions: string[]; ms: number };
+  | { type: 'suggested'; id: number; suggestions: string[]; ms: number }
+  /** Moteur recréé (erreur fatale du module WebAssembly) ou remplacé par nspell : résultats en cache périmés. */
+  | { type: 'reset'; engine: 'nspell' | 'wasm'; reason: string };

@@ -112,6 +112,14 @@ export class Checker {
   add(word: string): void {
     this.sp.add(word);
     this.cache.clear();
+    this.sugCache.clear();
+  }
+
+  /** Suggestions déjà calculées (clic droit répété, préchargement) ; vidé à chaque ajout de mot. */
+  private sugCache = new Map<string, string[]>();
+  /** Les suggestions de `word` sont-elles déjà en cache ? */
+  hasSuggestions(word: string, max = 5): boolean {
+    return this.sugCache.has(`${max}\u0000${word}`);
   }
 
   /** Le mot (sans élision ni trait d'union) est-il connu ? */
@@ -167,8 +175,13 @@ export class Checker {
 
   /** Vérifie plusieurs paragraphes : les noms propres vus dans l'un servent aux débuts de phrase des autres. */
   checkMany(texts: string[], opts: CheckOptions = {}): Miss[][] {
-    for (const t of texts) this.collect(t, tokenize(t));
+    this.prepare(texts);
     return texts.map((t) => this.checkText(t, opts));
+  }
+
+  /** Première passe de `checkMany` (noms propres vus en milieu de phrase), pour vérifier ensuite par morceaux. */
+  prepare(texts: string[]): void {
+    for (const t of texts) this.collect(t, tokenize(t));
   }
 
   private collect(text: string, toks: Token[]): void {
@@ -210,6 +223,16 @@ export class Checker {
   }
 
   suggest(word: string, max = 5): string[] {
+    const key = `${max}\u0000${word}`;
+    const hit = this.sugCache.get(key);
+    if (hit) return [...hit];
+    const out = this.suggestUncached(word, max);
+    if (this.sugCache.size >= 1000) this.sugCache.clear();
+    this.sugCache.set(key, out);
+    return [...out];
+  }
+
+  private suggestUncached(word: string, max: number): string[] {
     let list = this.sp.suggest(word);
     if (!list.length && APOS.test(word)) list = this.sp.suggest(normApos(word).replace(/’/g, "'"));
     // apostrophe typographique, comme le texte

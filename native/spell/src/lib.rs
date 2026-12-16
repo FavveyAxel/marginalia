@@ -14,11 +14,29 @@ thread_local! {
     static OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Pannes simulées (tests seulement) : panique pendant que le dictionnaire est emprunté, comme le ferait
+/// un bogue du moteur ; l'instance reste ensuite inutilisable (RefCell déjà emprunté).
+#[cfg(feature = "fault-injection")]
+fn fault(w: &str, trigger: &str) {
+    if w == trigger {
+        DICT.with(|c| {
+            let _b = c.borrow_mut();
+            panic!("panne simulée");
+        });
+    }
+}
+#[cfg(not(feature = "fault-injection"))]
+#[inline(always)]
+fn fault(_: &str, _: &str) {}
+
 /// Longueur maximale d'un mot vérifié ou ajouté (octets UTF-8) : au-delà, réponse immédiate.
 const MAX_WORD_BYTES: usize = 360;
 
 fn str_from<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
-    if ptr.is_null() && len != 0 {
+    if len == 0 {
+        return Some("");
+    }
+    if ptr.is_null() {
         return None;
     }
     // SAFETY : le tampon a été réservé par `ms_alloc` et rempli par l'appelant (len octets).
@@ -65,6 +83,7 @@ pub extern "C" fn ms_check(ptr: *const u8, len: usize) -> i32 {
     if w.len() > MAX_WORD_BYTES {
         return 0;
     }
+    fault(w, "zzcrash");
     DICT.with(|c| match c.borrow().as_ref() {
         Some(d) => d.check(w) as i32,
         None => -1,
@@ -75,6 +94,7 @@ pub extern "C" fn ms_check(ptr: *const u8, len: usize) -> i32 {
 #[no_mangle]
 pub extern "C" fn ms_suggest(ptr: *const u8, len: usize) -> i32 {
     let Some(w) = str_from(ptr, len) else { return 0 };
+    fault(w, "zzpiege");
     let mut list = Vec::new();
     let ok = DICT.with(|c| match c.borrow().as_ref() {
         Some(d) => {
@@ -125,21 +145,15 @@ fn dic_line(word: &str) -> Option<String> {
 #[no_mangle]
 pub extern "C" fn ms_add(ptr: *const u8, len: usize) -> i32 {
     let Some(line) = str_from(ptr, len).and_then(dic_line) else { return 0 };
+    fault(&line, "zzpoison");
     DICT.with(|c| match c.borrow_mut().as_mut() {
         Some(d) => d.add(&line).is_ok() as i32,
         None => 0,
     })
 }
 
-/// Retire un radical (le mot et ses formes fléchies ne sont plus acceptés). 1 = retiré.
-#[no_mangle]
-pub extern "C" fn ms_remove(ptr: *const u8, len: usize) -> i32 {
-    let Some(w) = str_from(ptr, len) else { return 0 };
-    DICT.with(|c| match c.borrow_mut().as_mut() {
-        Some(d) => d.remove_stem(w) as i32,
-        None => 0,
-    })
-}
+// Pas de retrait de mot : `Dictionary::remove_stem` ne défait pas un ajout, il marque le radical
+// comme interdit (le mot du dictionnaire et toutes ses formes deviendraient fautifs).
 
 #[cfg(test)]
 mod tests {
@@ -151,5 +165,12 @@ mod tests {
         assert_eq!(dic_line("deux mots"), None);
         assert_eq!(dic_line("x\\y"), None);
         assert_eq!(dic_line(""), None);
+    }
+
+    #[test]
+    fn pointeur_nul_longueur_nulle() {
+        assert_eq!(str_from(std::ptr::null(), 0), Some(""));
+        assert_eq!(str_from(std::ptr::null(), 3), None);
+        assert_eq!(ms_check(std::ptr::null(), 0), -1);
     }
 }
